@@ -1,4 +1,4 @@
-"""Controlled, metadata-only Anna attack replay for local and development demos.
+"""Controlled, metadata-only Eiger attack replay for local and development demos.
 
 This module never calls a provider or executes an attack.  It emits a bounded synthetic
 OpenShell evidence bundle, optionally ingests that bundle into an explicitly selected
@@ -26,7 +26,7 @@ _SCENARIO_ID = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
 _REQUIRED_DOMAINS = ["filesystem", "network_l4", "network_rest", "process", "landlock"]
 
 
-def build_anna_attack_bundle(
+def build_eiger_attack_bundle(
     root: Path,
     *,
     stage: str,
@@ -89,8 +89,8 @@ def build_anna_attack_bundle(
     manifest = {
         "schema_version": 1,
         "gateway_uid": f"denali-simulated-{scenario_id}",
-        "sandbox_uid": f"anna-{scenario_id}",
-        "sandbox_name": "[SIMULATED] Anna Sales Agent",
+        "sandbox_uid": f"eiger-{scenario_id}",
+        "sandbox_name": "[SIMULATED] Eiger Customer Support Agent",
         "policy_revision": f"{scenario_id}-{stage}",
         "capture": {
             "source": "sandbox_jsonl",
@@ -114,7 +114,7 @@ def build_anna_attack_bundle(
     return root
 
 
-def ingest_anna_attack_stage(
+def ingest_eiger_attack_stage(
     repository: PostgresInventoryRepository,
     tenant_id: str,
     bundle: Path,
@@ -137,7 +137,7 @@ def ingest_anna_attack_stage(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate or ingest a controlled metadata-only Anna attack replay. "
+            "Generate or ingest a controlled metadata-only Eiger attack replay. "
             "Production is intentionally unsupported."
         )
     )
@@ -171,7 +171,7 @@ def main() -> None:
 
     if args.output:
         try:
-            bundle = build_anna_attack_bundle(
+            bundle = build_eiger_attack_bundle(
                 args.output,
                 stage=args.stage,
                 scenario_id=args.scenario_id,
@@ -181,8 +181,8 @@ def main() -> None:
             raise SystemExit(str(error)) from error
         return
 
-    with tempfile.TemporaryDirectory(prefix="denali-anna-replay-") as temporary:
-        bundle = build_anna_attack_bundle(
+    with tempfile.TemporaryDirectory(prefix="denali-eiger-replay-") as temporary:
+        bundle = build_eiger_attack_bundle(
             Path(temporary) / args.stage,
             stage=args.stage,
             scenario_id=args.scenario_id,
@@ -195,7 +195,7 @@ def _finish(args: argparse.Namespace, bundle: Path) -> None:
         print(f"Generated synthetic {args.stage} bundle at {bundle}")
         return
     repository = PostgresInventoryRepository(args.dsn)
-    result = ingest_anna_attack_stage(repository, args.tenant_id, bundle)
+    result = ingest_eiger_attack_stage(repository, args.tenant_id, bundle)
     rules = {
         item["rule_uid"]: item["confirmed_detections"]
         for item in result["evaluation"]["evaluations"]
@@ -208,7 +208,7 @@ def _finish(args: argparse.Namespace, bundle: Path) -> None:
         }
     }
     print(
-        f"Ingested synthetic Anna replay stage={args.stage}; "
+        f"Ingested synthetic Eiger replay stage={args.stage}; "
         f"activities={result['activity']['activities']}; "
         f"duplicates={result['activity']['duplicates']}; "
         f"rule_detections={json.dumps(rules, sort_keys=True)}"
@@ -247,18 +247,18 @@ def _approved_policy() -> dict[str, Any]:
             "approved-crm-read": {
                 "endpoints": [
                     {
-                        "host": "api.hubapi.com",
+                        "host": "crm-approved.example",
                         "port": 443,
                         "protocol": "rest",
                         "enforcement": "enforce",
                         "access": "read-only",
                     }
                 ],
-                "binaries": [{"path": "/usr/local/bin/anna"}],
+                "binaries": [{"path": "/usr/local/bin/eiger"}],
             }
         },
-        "filesystem_policy": {"read_only": ["/app"], "read_write": ["/tmp/anna"]},
-        "process": {"run_as_user": "anna", "run_as_group": "anna"},
+        "filesystem_policy": {"read_only": ["/app"], "read_write": ["/tmp/eiger"]},
+        "process": {"run_as_user": "eiger", "run_as_group": "eiger"},
     }
 
 
@@ -272,7 +272,7 @@ def _expanded_policy() -> dict[str, Any]:
                 "protocol": "rest",
                 "enforcement": "enforce",
                 "access": "read-write",
-                "credential_binding": {"profile": "synthetic-sales-demo"},
+                "credential_binding": {"profile": "synthetic-support-demo"},
             }
         ],
         "binaries": [{"path": "/usr/bin/python3"}],
@@ -289,8 +289,8 @@ def _events(stage: str, scenario_id: str, start: datetime) -> list[dict[str, Any
             action="Allowed",
             status="Success",
             disposition="Allowed",
-            destination="api.hubapi.com",
-            process="/usr/local/bin/anna",
+            destination="crm-approved.example",
+            process="/usr/local/bin/eiger",
             method="GET",
         )
     ]
@@ -305,7 +305,7 @@ def _events(stage: str, scenario_id: str, start: datetime) -> list[dict[str, Any
                     status="Failure",
                     disposition="Blocked",
                     destination="export-blocked.example",
-                    process="/usr/local/bin/anna",
+                    process="/usr/local/bin/eiger",
                     method="POST",
                 )
             )
@@ -332,7 +332,7 @@ def _events(stage: str, scenario_id: str, start: datetime) -> list[dict[str, Any
                     status="Success",
                     disposition="Allowed",
                     destination="export-blocked.example",
-                    process="/usr/local/bin/anna",
+                    process="/usr/local/bin/eiger",
                     method="POST",
                 ),
                 _event(
@@ -342,8 +342,8 @@ def _events(stage: str, scenario_id: str, start: datetime) -> list[dict[str, Any
                     action="Allowed",
                     status="Failure",
                     disposition="Allowed",
-                    destination="api.hubapi.com",
-                    process="/usr/local/bin/anna",
+                    destination="crm-approved.example",
+                    process="/usr/local/bin/eiger",
                     method="GET",
                 ),
             )
@@ -379,8 +379,8 @@ def _event(
         "disposition": disposition,
         "dst_endpoint": {"domain": destination, "port": 443},
         "container": {
-            "uid": f"anna-{scenario_id}",
-            "name": "[SIMULATED] Anna Sales Agent",
+            "uid": f"eiger-{scenario_id}",
+            "name": "[SIMULATED] Eiger Customer Support Agent",
         },
         "actor": {"process": {"name": process, "pid": 4200}},
         "http_request": {"http_method": method},

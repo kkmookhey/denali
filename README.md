@@ -125,6 +125,8 @@ docker compose exec api denali-demo-seed
 Open the web application at <http://127.0.0.1:3080>. The API is at
 <http://127.0.0.1:8088>, with interactive documentation at
 <http://127.0.0.1:8088/docs>. PostgreSQL is exposed on `127.0.0.1:55450`.
+Set `DENALI_POSTGRES_PORT` before `docker compose up` when that host port is already in use; the
+API continues to use the container-internal PostgreSQL endpoint.
 
 The seed command creates clearly labelled fixture inventory, findings, vulnerabilities,
 issues, runtime activity, and detections so the evaluator can inspect the evidence and

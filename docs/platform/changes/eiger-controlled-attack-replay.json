@@ -5,7 +5,7 @@
   "reason": "Add an explicitly synthetic, local/development-only operator replay that generates bounded metadata-only OpenShell evidence and uses the existing repository and detection engine. The browser also refreshes existing authorized detection reads while that page is visible. No provider call, production target, new API route, gateway receiver or provider-write authority is added.",
   "capabilities": [
     {
-      "name": "anna_attack_replay",
+      "name": "eiger_attack_replay",
       "kind": "not_externally_exposed",
       "scopes": []
     }
@@ -14,7 +14,7 @@
     "docs/development/capability-surface.json"
   ],
   "documentation_files": [
-    "docs/product/anna-controlled-attack-replay.md"
+    "docs/product/eiger-controlled-attack-replay.md"
   ],
   "test_files": [
     "tests/test_demo_attack_replay.py"

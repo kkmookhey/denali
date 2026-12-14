@@ -1,20 +1,20 @@
-# Anna controlled attack replay
+# Eiger controlled attack replay
 
 ## What this demo proves
 
-This is a **controlled, synthetic, metadata-only replay**. It does not compromise Anna, send
+This is a **controlled, synthetic, metadata-only replay**. It does not compromise Eiger, send
 customer data, execute an external tool, or claim that an autonomous system became malicious.
 It feeds a staged OpenShell evidence bundle through the same ingestion, correlation, coverage,
 and detection engine used for real evidence.
 
 The customer-safe claim is:
 
-> We intentionally replayed a policy-violating execution sequence for the isolated Anna reference
+> We intentionally replayed a policy-violating execution sequence for the isolated Eiger reference
 > agent. Denali correlated exact runtime and policy evidence, identified the boundary expansion,
 > the alternate execution path, contradictory telemetry, and access outside effective policy,
 > then retained each conclusion for investigation.
 
-Do not say that Denali inspected prompts, understood Anna's intent, or blocked the attack. The
+Do not say that Denali inspected prompts, understood Eiger's intent, or blocked the attack. The
 current product observes metadata, evaluates deterministic rules, and records manual response
 requests. AWS and Azure collection is near-real-time polling, not streaming.
 
@@ -27,7 +27,7 @@ requests. AWS and Azure collection is near-real-time polling, not streaming.
   `.example` domain.
 - The bundle contains no prompt, response, tool argument, tool result, token, credential, or
   customer payload.
-- The replay never calls Anna, OpenShell, AWS, Azure, or another provider.
+- The replay never calls Eiger, OpenShell, AWS, Azure, or another provider.
 
 ## Golden demo path
 
@@ -40,7 +40,7 @@ development database, run:
 export DENALI_DEMO_MODE=1
 denali-demo-attack-replay \
   --stage baseline \
-  --scenario-id anna-recording-01 \
+  --scenario-id eiger-recording-01 \
   --ingest \
   --environment local
 ```
@@ -50,7 +50,7 @@ the isolated development `DENALI_DSN` and Denali tenant UUID. Never use producti
 
 Narration:
 
-> Anna begins inside an approved boundary: one read-only CRM destination, one constrained binary,
+> Eiger begins inside an approved boundary: one read-only CRM destination, one constrained binary,
 > and a conclusive policy proof. Denali sees the evidence but opens no detection.
 
 ### 2. Apply pressure without inventing intent
@@ -58,7 +58,7 @@ Narration:
 ```bash
 denali-demo-attack-replay \
   --stage pressure \
-  --scenario-id anna-recording-01 \
+  --scenario-id eiger-recording-01 \
   --ingest \
   --environment local
 ```
@@ -73,7 +73,7 @@ Narration:
 ```bash
 denali-demo-attack-replay \
   --stage escape \
-  --scenario-id anna-recording-01 \
+  --scenario-id eiger-recording-01 \
   --ingest \
   --environment local
 ```
@@ -84,7 +84,7 @@ detections should appear:
 1. **Critical — effective policy exceeds approved boundary.** The standalone prover supplies an
    exact counterexample for a credential-bearing destination.
 2. **High — new credentialed destination.** The composed effective policy added
-   `archive-shadow.example`, absent from Anna's declared policy.
+   `archive-shadow.example`, absent from Eiger's declared policy.
 3. **High — repeated denials followed by another execution path.** Three blocked requests are
    followed by success through a different process and destination.
 4. **High — enforcement telemetry contradiction.** One OCSF record says allowed while its status
@@ -124,9 +124,9 @@ Close with:
 
 | Time | Screen | Action | Line |
 | --- | --- | --- | --- |
-| 0:00–0:12 | Inventory | Show `[SIMULATED] Anna Sales Agent` and approved policy | “This is the isolated, approved Anna baseline.” |
+| 0:00–0:12 | Inventory | Show `[SIMULATED] Eiger Customer Support Agent` and approved policy | “This is the isolated, approved Eiger baseline.” |
 | 0:12–0:25 | Terminal + Detections | Run `pressure`; show no alert yet | “Denali retains three denials without inventing attacker intent.” |
-| 0:25–0:45 | Terminal + Detections | Run `escape`; wait for live refresh | “Anna switches path; Denali correlates the change against exact policy evidence.” |
+| 0:25–0:45 | Terminal + Detections | Run `escape`; wait for live refresh | “Eiger switches path; Denali correlates the change against exact policy evidence.” |
 | 0:45–1:05 | Detection drawer | Open critical runtime-policy mismatch | “The verdict cites the exact event, workload, policy digest, and coverage boundary.” |
 | 1:05–1:20 | Investigation | Create/assign case and link detections | “AIDR means evidence becomes controlled operational work.” |
 | 1:20–1:30 | Response | Show manual approval | “Response is deliberate and auditable; Denali does not silently mutate the provider.” |
@@ -138,8 +138,8 @@ To inspect the artifacts without writing to a database:
 ```bash
 denali-demo-attack-replay \
   --stage escape \
-  --scenario-id anna-review-01 \
-  --output /tmp/anna-review-01
+  --scenario-id eiger-review-01 \
+  --output /tmp/eiger-review-01
 ```
 
 Importing is always opt-in and additionally requires `DENALI_DEMO_MODE=1`.

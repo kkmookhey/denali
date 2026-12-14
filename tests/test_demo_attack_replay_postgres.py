@@ -5,8 +5,8 @@ from datetime import UTC, datetime
 import pytest
 
 from denali.demo_attack_replay import (
-    build_anna_attack_bundle,
-    ingest_anna_attack_stage,
+    build_eiger_attack_bundle,
+    ingest_eiger_attack_stage,
 )
 from denali.store.db import migrate
 from denali.store.repository import PostgresInventoryRepository
@@ -20,20 +20,20 @@ def test_staged_replay_opens_five_real_evidence_linked_detections(tmp_path) -> N
     migrate(DSN)
     repository = PostgresInventoryRepository(DSN)
     tenant = str(uuid.uuid4())
-    scenario = "anna-postgres-replay"
+    scenario = "eiger-postgres-replay"
     expected = {
         "baseline": 0,
         "pressure": 0,
         "escape": 5,
     }
     for index, stage in enumerate(("baseline", "pressure", "escape")):
-        bundle = build_anna_attack_bundle(
+        bundle = build_eiger_attack_bundle(
             tmp_path / stage,
             stage=stage,
             scenario_id=scenario,
             started_at=datetime(2026, 12, 9, 18, index, tzinfo=UTC),
         )
-        result = ingest_anna_attack_stage(repository, tenant, bundle)
+        result = ingest_eiger_attack_stage(repository, tenant, bundle)
         open_shell_confirmed = sum(
             item["confirmed_detections"]
             for item in result["evaluation"]["evaluations"]
