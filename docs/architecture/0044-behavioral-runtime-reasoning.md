@@ -74,7 +74,8 @@ links. It does not retain chain-of-thought.
 
 An authenticated organization administrator creates a tenant-scoped PostgreSQL job. The API sends
 only its UUID to a Modal worker. The worker claims a lease, loads the server-resolved tenant, runs
-bounded reasoning, and atomically persists append-only evaluations and linked candidates.
+bounded reasoning, and atomically persists append-only evaluations and linked candidates. The
+claimed attempt number fences completion and failure writes after a stale lease is reclaimed.
 Duplicate delivery, API replacement, worker failure, stale leases, retries, and terminal failure
 follow the existing durable-worker contract. Members can read status and results but cannot start
 an evaluation.

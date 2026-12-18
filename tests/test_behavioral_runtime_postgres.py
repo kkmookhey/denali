@@ -11,6 +11,7 @@ import psycopg
 import pytest
 
 from denali.behavioral_runtime import (
+    BEHAVIORAL_RULE_UID,
     ReasonerDecision,
     ReasonerVerdict,
     evaluate_behavioral_snapshot,
@@ -165,7 +166,9 @@ def test_behavioral_job_persists_provenance_candidate_and_tenant_boundary() -> N
     assert claimed is not None
     snapshot = repository.load_behavioral_detection_snapshot(tenant_id, window_hours=24)
     result = evaluate_behavioral_snapshot(snapshot, ViolationReasoner())
-    completed = repository.complete_runtime_behavior_job(str(job["id"]), result)
+    completed = repository.complete_runtime_behavior_job(
+        str(job["id"]), result, attempt_count=int(claimed["attempt_count"])
+    )
     assert completed["state"] == "succeeded"
 
     status = repository.runtime_behavior_job_status(tenant_id, str(job["id"]))
@@ -214,5 +217,62 @@ def test_expired_worker_lease_is_reclaimed_and_attempts_are_bounded() -> None:
         )
     reclaimed = repository.claim_runtime_behavior_job(job_id, lease_seconds=60)
     assert reclaimed is not None and reclaimed["attempt_count"] == 2
-    assert repository.record_runtime_behavior_job_failure(job_id, "retry", max_attempts=2) is False
+    stale_result = evaluate_behavioral_snapshot(
+        repository.load_behavioral_detection_snapshot(tenant_id, window_hours=24),
+        ViolationReasoner(),
+    )
+    with pytest.raises(RuntimeError, match="no longer claimable"):
+        repository.complete_runtime_behavior_job(
+            job_id,
+            stale_result,
+            attempt_count=int(first["attempt_count"]),
+        )
+    assert repository.runtime_behavior_job_status(tenant_id, job_id)["state"] == "running"
+    assert (
+        repository.record_runtime_behavior_job_failure(
+            job_id,
+            "stale worker failure",
+            attempt_count=int(first["attempt_count"]),
+            max_attempts=2,
+        )
+        is False
+    )
+    assert repository.runtime_behavior_job_status(tenant_id, job_id)["state"] == "running"
+    assert (
+        repository.record_runtime_behavior_job_failure(
+            job_id,
+            "retry",
+            attempt_count=int(reclaimed["attempt_count"]),
+            max_attempts=2,
+        )
+        is False
+    )
     assert repository.runtime_behavior_job_status(tenant_id, job_id)["state"] == "failed"
+
+
+def test_empty_behavioral_snapshot_is_unknown_not_complete() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_BehaviorEmpty{uuid.uuid4().hex}")
+    job, _ = repository.create_runtime_behavior_job(
+        tenant_id, window_hours=24, requested_by="user_admin"
+    )
+    job_id = str(job["id"])
+    claimed = repository.claim_runtime_behavior_job(job_id, lease_seconds=60)
+    assert claimed is not None
+    result = evaluate_behavioral_snapshot(
+        repository.load_behavioral_detection_snapshot(tenant_id, window_hours=24),
+        ViolationReasoner(),
+    )
+
+    repository.complete_runtime_behavior_job(
+        job_id,
+        result,
+        attempt_count=int(claimed["attempt_count"]),
+    )
+
+    evaluations = {
+        row["rule_uid"]: row for row in repository.latest_runtime_detection_evaluations(tenant_id)
+    }
+    assert evaluations[BEHAVIORAL_RULE_UID]["state"] == "unknown"

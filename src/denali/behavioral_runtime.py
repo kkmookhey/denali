@@ -270,8 +270,8 @@ class OpenAICompatibleSafeguardReasoner:
         revision = values.get(
             "DENALI_BEHAVIOR_REASONER_REVISION", DEFAULT_MODEL_REVISION
         ).strip()
-        if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
-            raise ValueError("behavior reasoner revision must be a pinned commit")
+        if revision != DEFAULT_MODEL_REVISION:
+            raise ValueError("behavior reasoner revision differs from the reviewed revision")
         return cls(
             endpoint,
             token=token,

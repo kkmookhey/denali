@@ -47,18 +47,20 @@ class MemoryRepository:
             raise ConnectionError("simulated database replacement")
         return DetectionSnapshot(activities=(), assets=())
 
-    def complete_runtime_behavior_job(self, job_id: str, result):
+    def complete_runtime_behavior_job(self, job_id: str, result, *, attempt_count: int):
         assert job_id == "job-1"
         assert self.state == "running"
+        assert attempt_count == self.attempt_count
         self.state = "succeeded"
         self.completed += 1
         self.result = result
         return {"id": job_id, "state": self.state}
 
     def record_runtime_behavior_job_failure(
-        self, job_id: str, summary: str, *, max_attempts: int
+        self, job_id: str, summary: str, *, attempt_count: int, max_attempts: int
     ) -> bool:
         assert job_id == "job-1"
+        assert attempt_count == self.attempt_count
         self.failure_summaries.append(summary)
         if self.attempt_count < max_attempts:
             self.state = "queued"

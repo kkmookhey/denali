@@ -175,7 +175,6 @@ if execution.is_active:
     @modal.concurrent(max_inputs=8)
     @modal.web_server(port=8000, startup_timeout=1800)
     def behavioral_reasoner_server() -> None:
-        import re
         import subprocess
 
         from denali.behavioral_runtime import DEFAULT_MODEL, DEFAULT_MODEL_REVISION
@@ -189,8 +188,8 @@ if execution.is_active:
         model_revision = os.environ.get(
             "DENALI_BEHAVIOR_REASONER_REVISION", DEFAULT_MODEL_REVISION
         )
-        if re.fullmatch(r"[0-9a-f]{40}", model_revision) is None:
-            raise RuntimeError("behavioral reasoner revision must be a pinned commit")
+        if model_revision != DEFAULT_MODEL_REVISION:
+            raise RuntimeError("behavioral reasoner revision differs from the reviewed revision")
         subprocess.Popen([
             "vllm", "serve", model_name,
             "--revision", model_revision,

@@ -229,7 +229,7 @@ def test_safeguard_adapter_validates_structured_output_and_abstains_on_malformed
     assert unsupported.reason_codes == ("reasoner_unavailable",)
 
 
-def test_environment_configuration_requires_reviewed_model_token_and_pinned_revision() -> None:
+def test_environment_configuration_requires_reviewed_model_token_and_exact_revision() -> None:
     assert isinstance(OpenAICompatibleSafeguardReasoner.from_values({}), DisabledReasoner)
     base = {
         "DENALI_BEHAVIOR_REASONER_URL": "https://reasoner.example",
@@ -242,9 +242,13 @@ def test_environment_configuration_requires_reviewed_model_token_and_pinned_revi
         OpenAICompatibleSafeguardReasoner.from_values(
             {**base, "DENALI_BEHAVIOR_REASONER_TOKEN": "short"}
         )
-    with pytest.raises(ValueError, match="pinned commit"):
+    with pytest.raises(ValueError, match="reviewed revision"):
         OpenAICompatibleSafeguardReasoner.from_values(
             {**base, "DENALI_BEHAVIOR_REASONER_REVISION": "main"}
+        )
+    with pytest.raises(ValueError, match="reviewed revision"):
+        OpenAICompatibleSafeguardReasoner.from_values(
+            {**base, "DENALI_BEHAVIOR_REASONER_REVISION": "f" * 40}
         )
     with pytest.raises(ValueError, match="reviewed model"):
         OpenAICompatibleSafeguardReasoner.from_values(

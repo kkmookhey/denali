@@ -351,9 +351,10 @@ sequenceDiagram
 
 The job record has `queued`, `running`, `succeeded`, and `failed` states. Only one active
 behavioral job is allowed per tenant. A worker claim acquires a lease; duplicate dispatch returns
-without duplicating results, and an expired lease can be reclaimed. A job retries up to three
-times in the runner before terminal failure. The current worker timeout is 1,200 seconds and its
-lease is 1,500 seconds, leaving a 300-second grace period.
+without duplicating results, and an expired lease can be reclaimed. The claimed attempt number is
+a fencing token: an older worker cannot complete or fail the job after a newer attempt takes over.
+A job retries up to three times in the runner before terminal failure. The current worker timeout
+is 1,200 seconds and its lease is 1,500 seconds, leaving a 300-second grace period.
 
 Completion is atomic. Either the job, its evaluations, exact evidence links, candidate detections,
 and coverage state commit together, or none of them do.

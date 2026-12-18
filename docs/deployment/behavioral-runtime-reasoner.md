@@ -16,7 +16,7 @@ Add these values to the environment's existing core Modal Secret (`denali-dev` i
 - `DENALI_BEHAVIOR_REASONER_REVISION=8a11e17b25c973a24099d4016bf2e17dd7ec1574`; and
 - optionally `DENALI_BEHAVIOR_REASONER_TIMEOUT_SECONDS` between 5 and 180 (default 90).
 
-The current release accepts only that reviewed model name and a full 40-character commit revision.
+The current release accepts only that reviewed model name and the exact reviewed commit revision.
 An incomplete or altered configuration reports `configured=false`, does not enqueue automatic
 analysis, and terminalizes an already-committed job with a sanitized configuration error.
 

@@ -1468,17 +1468,28 @@ class PostgresInventoryRepository:
         with self._connect(row_factory=dict_row) as connection:
             return self._load_detection_snapshot(connection, tenant_id)
 
-    def complete_runtime_behavior_job(self, job_id: str, result: BehavioralRun) -> dict[str, Any]:
+    def complete_runtime_behavior_job(
+        self,
+        job_id: str,
+        result: BehavioralRun,
+        *,
+        attempt_count: int,
+    ) -> dict[str, Any]:
         """Atomically persist append-only model provenance and review candidates."""
+
+        if not 1 <= attempt_count <= 5:
+            raise ValueError("behavioral reasoning attempt is invalid")
 
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 job = connection.execute(
                     """
                     SELECT * FROM runtime_behavior_job
-                    WHERE id = %s::uuid AND state = 'running' FOR UPDATE
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND attempt_count = %s AND lease_expires_at >= now()
+                    FOR UPDATE
                     """,
-                    (job_id,),
+                    (job_id, attempt_count),
                 ).fetchone()
                 if job is None:
                     raise RuntimeError("behavioral runtime job is no longer claimable")
@@ -1586,6 +1597,9 @@ class PostgresInventoryRepository:
                         )
 
                 coverage_state = (
+                    CoverageState.UNKNOWN
+                    if result.windows_considered == 0
+                    else
                     CoverageState.NOT_SUPPORTED
                     if reasoner_unavailable and result.windows_reasoned > 0
                     else CoverageState.PARTIAL
@@ -1593,7 +1607,9 @@ class PostgresInventoryRepository:
                     else CoverageState.COMPLETE
                 )
                 detail = (
-                    "The configured behavioral policy reasoner was unavailable."
+                    "No bounded runtime execution window was available for evaluation."
+                    if coverage_state is CoverageState.UNKNOWN
+                    else "The configured behavioral policy reasoner was unavailable."
                     if coverage_state is CoverageState.NOT_SUPPORTED
                     else "Model-assisted candidates require analyst confirmation; "
                     "model-only output cannot trigger containment."
@@ -1633,18 +1649,25 @@ class PostgresInventoryRepository:
                     UPDATE runtime_behavior_job
                     SET state = 'succeeded', result = %s::jsonb, error_summary = NULL,
                         lease_expires_at = NULL, completed_at = now()
-                    WHERE id = %s::uuid AND state = 'running'
+                    WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
                     RETURNING id, state, result, created_at, started_at, completed_at
                     """,
-                    (json.dumps(summary), job_id),
+                    (json.dumps(summary), job_id, attempt_count),
                 ).fetchone()
         if updated is None:
             raise RuntimeError("behavioral runtime job completion was not recorded")
         return dict(updated)
 
     def record_runtime_behavior_job_failure(
-        self, job_id: str, summary: str, *, max_attempts: int
+        self,
+        job_id: str,
+        summary: str,
+        *,
+        attempt_count: int,
+        max_attempts: int,
     ) -> bool:
+        if not 1 <= attempt_count <= 5:
+            raise ValueError("behavioral reasoning attempt is invalid")
         if not 1 <= max_attempts <= 5:
             raise ValueError("behavioral reasoning attempts must be between 1 and 5")
         with self._connect(row_factory=dict_row) as connection:
@@ -1656,10 +1679,17 @@ class PostgresInventoryRepository:
                     lease_expires_at = NULL,
                     completed_at = CASE WHEN attempt_count < %s THEN NULL ELSE now() END,
                     error_summary = %s
-                WHERE id = %s::uuid AND state = 'running'
+                WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
                 RETURNING state
                 """,
-                (max_attempts, max_attempts, max_attempts, summary[:500], job_id),
+                (
+                    max_attempts,
+                    max_attempts,
+                    max_attempts,
+                    summary[:500],
+                    job_id,
+                    attempt_count,
+                ),
             ).fetchone()
         return row is not None and row["state"] == "queued"
 

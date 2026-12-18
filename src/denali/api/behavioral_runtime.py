@@ -21,10 +21,12 @@ class BehavioralRuntimeRepository(Protocol):
         self, tenant_id: str, *, window_hours: int
     ) -> DetectionSnapshot: ...
 
-    def complete_runtime_behavior_job(self, job_id: str, result: object) -> dict[str, object]: ...
+    def complete_runtime_behavior_job(
+        self, job_id: str, result: object, *, attempt_count: int
+    ) -> dict[str, object]: ...
 
     def record_runtime_behavior_job_failure(
-        self, job_id: str, summary: str, *, max_attempts: int
+        self, job_id: str, summary: str, *, attempt_count: int, max_attempts: int
     ) -> bool: ...
 
 
@@ -45,6 +47,7 @@ def run_durable_behavioral_runtime_job(
         if job is None:
             return
         tenant_id = str(job["tenant_id"])
+        attempt_count = int(job["attempt_count"])
         try:
             window_hours = int(job["window_hours"])
             snapshot = repository.load_behavioral_detection_snapshot(
@@ -55,7 +58,11 @@ def run_durable_behavioral_runtime_job(
                 reasoner,
                 window_hours=window_hours,
             )
-            repository.complete_runtime_behavior_job(job_id, result)
+            repository.complete_runtime_behavior_job(
+                job_id,
+                result,
+                attempt_count=attempt_count,
+            )
             return
         except Exception as error:
             error_type = type(error).__name__
@@ -71,6 +78,7 @@ def run_durable_behavioral_runtime_job(
             retry = repository.record_runtime_behavior_job_failure(
                 job_id,
                 f"Behavioral runtime evaluation failed ({error_type}).",
+                attempt_count=attempt_count,
                 max_attempts=max_attempts,
             )
             if not retry:
