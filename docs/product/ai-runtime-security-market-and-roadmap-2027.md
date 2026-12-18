@@ -7,6 +7,9 @@ Funding window: 2026-09-19 through 2026-12-18, inclusive
 Status: product strategy and delivery plan; vendor capabilities are public vendor claims unless
 Denali has independently tested them
 
+Execution backlog and acceptance gates:
+[`ai-runtime-security-execution-plan-2027.md`](ai-runtime-security-execution-plan-2027.md)
+
 ## Executive decision
 
 Denali should become the independent **runtime identity, evidence, detection, and response plane
