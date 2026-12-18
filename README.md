@@ -28,7 +28,7 @@ Status terms in this README are deliberately independent:
 | Capability | Implementation | Acceptance evidence |
 | --- | --- | --- |
 | Evidence store, API, web UI, connectors, importers, issues, and runtime detections | **Shipped** | Locally verified by the automated and PostgreSQL suites and the production web build |
-| Self-service AWS connection | **Shipped** | **Locally accepted** against a live AWS account, including Quick Create, exact account binding, enabled-Region discovery, and independent plane validation |
+| Self-service AWS connection | **Shipped** | **Locally accepted** against a live AWS account, including Quick Create, exact account binding, enabled-Region discovery, and independent plane validation. A complete hosted create-to-delete lifecycle record remains open |
 | Self-service Microsoft Azure connection | **Shipped** | **Pending live acceptance**. Live subscription setup and healthy validation succeeded after RBAC propagation, but the final connected-browser, unselected-subscription, partial-state, disable, and delete pass remains open |
 | Self-service Google Cloud connection | **Shipped** | **Locally accepted** against three live projects, with a unique keyless principal and all declared project/plane validations passing |
 | Self-service Microsoft Entra connection | **Shipped** | **Pending live acceptance**. Production admin consent and validation were observed, but a complete retained lifecycle and collection record remains open |
@@ -37,7 +37,7 @@ Status terms in this README are deliberately independent:
 | Self-service Azure Repos connection | **Shipped** | **Hosted accepted** on 10 September 2026 for lifecycle and code-to-cloud behavior; a dedicated dated record using the complete P0 evidence template remains to be retained |
 | GCP and Azure code-to-cloud correlation | **Shipped** | **Locally accepted** against independently observed, private scale-to-zero fixtures with exact source identity, PostgreSQL reporting, and browser evidence |
 | AWS Lambda, ECS, EKS, and SageMaker code-to-cloud correlation | **Shipped** | **Locally accepted** against exact live account/Region validation and eight independent deployment collection planes |
-| AWS AgentCore runtime detection and response | **Shipped** | **Pending live acceptance**. Metadata-only CloudWatch span collection, five-minute durable polling, exact session correlation, drift/tool/sequence detections, and manual maker-checker response approval pass automated and PostgreSQL verification; hosted AWS create/update, collect, investigate, and approve remains required |
+| AWS AgentCore runtime detection and response | **Shipped** | **Production accepted** on [15 September 2026](docs/product/aws-agentcore-hosted-acceptance-2026-09-15.md) for isolated runtime create/update/invoke, validation, durable inventory and metadata-only activity collection, exact agent correlation, investigation/export, privacy inspection, and disable. The accepted session produced no detection; hosted response approval plus delete/post-delete retention remain open |
 | Azure Foundry runtime detection and response | **Shipped** | **Production accepted** on 14 September 2026 against the Anna reference agent: one durable metadata-only session, six agent/model/tool activities, complete Application Insights coverage, and zero prohibited content fields |
 | NVIDIA OpenShell evidence and cross-system detections | **Shipped** | **Automated and PostgreSQL verification only**. Bounded OCSF/policy/prover bundles retain loss-aware provenance and drive six exact-join rules; hosted gateway collection and live acceptance are not claimed |
 | eBPF/network runtime evidence and governed Skills | **Shipped** | **Automated verification only**. Bounded metadata-only OCSF process/network bundles retain loss-aware coverage and exact workload bindings; repository scans inventory digest-only `SKILL.md` assets. Continuous sensor transport and live production acceptance are not claimed |
@@ -259,16 +259,17 @@ Documented planned or deferred capabilities are not shipped:
   every enabled provider; the individual production records remain authoritative.
 - Complete the shared P0 operating gate in the
   [agent security roadmap](docs/product/agent-security-roadmap.md), including production
-  configuration enforcement, non-empty two-Organization isolation, split Neon roles,
-  alerts/backups, and a restore drill.
+  configuration enforcement, direct-API/member-role two-Organization isolation,
+  Neon alerts/backups, and a restore drill. The Neon runtime/migration role split and non-empty
+  hosted read isolation are complete.
 - GitHub branch-protection and pull-request posture through a separate, explicitly granted
   Administration-read plane.
 - GitHub installation/repository lifecycle reconciliation and GitHub Enterprise Server.
 - Slack and Jira onboarding after GitHub acceptance.
 - Application-wide typography and clearer elapsed-time context during bounded cloud-IAM
   propagation waits.
-- Broader exact runtime-to-inventory correlation for provider-native agents, models, tools, and
-  execution identities that currently remain unresolved references.
+- Broader exact runtime-to-inventory correlation beyond the supported AgentCore and Foundry forms;
+  provider events without the required stable identifiers remain unresolved references.
 
 Prompt- and response-content telemetry is neither shipped nor silently planned into the
 current cloud roles. It remains an explicit product-policy decision that would require
