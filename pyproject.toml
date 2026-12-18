@@ -44,7 +44,7 @@ denali-entra-scan = "denali.connectors.entra_ai:scan_main"
 
 [project.optional-dependencies]
 api = [
-  "clerk-backend-api>=6.0.0",
+  "clerk-backend-api>=7,<8",
   "fastapi>=0.115",
   "uvicorn[standard]>=0.30",
 ]
