@@ -464,7 +464,15 @@ def test_clerk_verifies_both_signing_keys_even_with_legacy_modal_config(
             "o": {"id": "org_alpha", "rol": "member"},
             **overrides,
         }
-        token = jwt.encode(claims, keys[size], algorithm="RS256", headers={"kid": str(kid or size)})
+        # Clerk SDK 7.3+ requires the issuer's session-token category header;
+        # older SDKs ignore it. Keep the synthetic JWT faithful to Clerk's
+        # current token contract instead of weakening production verification.
+        token = jwt.encode(
+            claims,
+            keys[size],
+            algorithm="RS256",
+            headers={"kid": str(kid or size), "cat": "cl_B7d4PD111AAA"},
+        )
         headers = [(b"authorization", f"Bearer {token}".encode())]
         return Request({"type": "http", "method": "GET", "path": "/", "headers": headers})
 
