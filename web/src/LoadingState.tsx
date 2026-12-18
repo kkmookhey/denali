@@ -24,7 +24,7 @@ function Rows({ count }: { count: number }) {
 function OverviewSkeleton() {
   return <>
     <div className="overview-metrics">
-      {Array.from({ length: 4 }, (_, index) => (
+      {Array.from({ length: 6 }, (_, index) => (
         <div className="panel skeleton-metric" key={index}><span /><span /><span /></div>
       ))}
     </div>

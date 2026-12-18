@@ -92,7 +92,7 @@ export function WorkspaceShell({
       <aside className="sidebar" id="workspace-menu">
         <div className="brand">
           <span className="brand-mark"><Mountain size={24} aria-hidden /></span>
-          <strong>Denali</strong>
+          <span className="brand-copy"><strong>Denali</strong><small>AI security</small></span>
           <button type="button" ref={closeButton} className="mobile-menu" onClick={() => setMenuOpen(false)} aria-label="Close menu"><X /></button>
         </div>
         <nav className="nav-stack" aria-label="Primary navigation">
