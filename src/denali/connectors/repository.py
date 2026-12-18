@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from denali.connectors.python_source import (
     MAX_PYTHON_SOURCE_BYTES,
@@ -44,7 +47,9 @@ CONNECTOR_ID = "denali.repository"
 CAPABILITIES = ConnectorCapabilities(inventory=True, relationships=True)
 INVENTORY_PLANE = "repository_inventory"
 RELATIONSHIP_PLANE = "repository_relationships"
+SKILL_PLANE = "repository_skills"
 MAX_SOURCE_BYTES = MAX_PYTHON_SOURCE_BYTES
+MAX_SKILL_BYTES = 512 * 1024
 
 _EXCLUDED_DIRS = frozenset(
     {
@@ -67,6 +72,7 @@ _EXCLUDED_DIRS = frozenset(
     }
 )
 _SOURCE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+_SKILL_HIDDEN_ROOTS = frozenset({".agents", ".claude", ".codex", ".github"})
 _TEST_FILE_RE = re.compile(
     r"^(test_.*|.*(?:_test|\.test|\.spec)|conftest)\.(?:py|[cm]?[jt]sx?)$", re.IGNORECASE
 )
@@ -126,6 +132,31 @@ _SENSITIVE_ASSIGNMENT_RE = re.compile(
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _LITERAL_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,299}$")
 _MAX_STRING_RESOLUTION_DEPTH = 8
+
+
+class _SkillMetadataLoader(yaml.SafeLoader):
+    def compose_node(self, parent: Any, index: Any) -> yaml.Node:
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("aliases are not supported")
+        return super().compose_node(parent, index)
+
+
+def _construct_skill_mapping(
+    loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    output: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in output:
+            raise yaml.YAMLError("duplicate mapping key")
+        output[key] = loader.construct_object(value_node, deep=deep)
+    return output
+
+
+_SkillMetadataLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_skill_mapping,
+)
 
 
 def _literal_model_id(value: str) -> bool:
@@ -466,6 +497,7 @@ class RepositoryConnector:
             tuple[AssetRef, AssetRef, RelationshipKind, AssertionType], RelationshipAssertion
         ] = {}
         warnings: list[str] = []
+        skill_warnings: list[str] = []
 
         assets[repo_ref] = AssetAssertion(
             asset=repo_ref,
@@ -570,10 +602,24 @@ class RepositoryConnector:
                 relationships,
             )
 
+        for skill_file in _skill_files(self.root):
+            relative = skill_file.relative_to(self.root).as_posix()
+            warning = self._discover_skill(
+                skill_file,
+                relative,
+                observed_at,
+                repo_ref,
+                assets,
+                relationships,
+            )
+            if warning:
+                skill_warnings.append(f"{relative}: {warning}")
+
         self._ensure_source_application(observed_at, repo_ref, assets, relationships)
 
-        coverage_state = CoverageState.PARTIAL if warnings else CoverageState.COMPLETE
-        detail = "; ".join(warnings[:10]) if warnings else None
+        all_warnings = [*warnings, *skill_warnings]
+        coverage_state = CoverageState.PARTIAL if all_warnings else CoverageState.COMPLETE
+        detail = "; ".join(all_warnings[:10]) if all_warnings else None
         return InventoryBatch(
             connector_id=self.connector_id,
             connection_id=connection,
@@ -583,10 +629,124 @@ class RepositoryConnector:
             coverage=(
                 Coverage(INVENTORY_PLANE, coverage_state, scope, detail),
                 Coverage(RELATIONSHIP_PLANE, coverage_state, scope, detail),
+                Coverage(SKILL_PLANE, coverage_state, scope, detail),
             ),
             assets=tuple(assets.values()),
             relationships=tuple(relationships.values()),
         )
+
+    def _discover_skill(
+        self,
+        skill_file: Path,
+        relative: str,
+        observed_at: datetime,
+        repo_ref: AssetRef,
+        assets: dict[AssetRef, AssetAssertion],
+        relationships: dict[
+            tuple[AssetRef, AssetRef, RelationshipKind, AssertionType], RelationshipAssertion
+        ],
+    ) -> str | None:
+        """Retain a SKILL.md identity and bounded declarations without its instructions."""
+
+        try:
+            size = skill_file.stat().st_size
+            if size > MAX_SKILL_BYTES:
+                return f"larger than {MAX_SKILL_BYTES} bytes"
+            raw = skill_file.read_bytes()
+        except OSError as error:
+            return error.__class__.__name__
+
+        digest = hashlib.sha256(raw).hexdigest()
+        metadata, warning = _skill_frontmatter(raw)
+        fallback = skill_file.parent.name if skill_file.parent != self.root else self.root.name
+        name = _skill_text(metadata.get("name"), 200) or fallback
+        description = _skill_text(metadata.get("description"), 1_000)
+        nested = metadata.get("metadata") if isinstance(metadata.get("metadata"), dict) else {}
+        version = _skill_text(metadata.get("version") or nested.get("version"), 128)
+        owner = _skill_text(
+            metadata.get("owner") or nested.get("owner") or nested.get("author"), 256
+        )
+        review_status = _skill_text(
+            metadata.get("review_status") or nested.get("review_status"), 64
+        )
+        license_name = _skill_text(metadata.get("license"), 128)
+        compatibility = _skill_text(metadata.get("compatibility"), 500)
+        declared_tools = _skill_string_list(
+            metadata.get("allowed-tools", metadata.get("allowed_tools")), 100, 256
+        )
+        declared_capabilities = _skill_string_list(metadata.get("capabilities"), 100, 256)
+        network_destinations = _skill_string_list(
+            metadata.get("network_destinations") or nested.get("network_destinations"),
+            100,
+            512,
+        )
+        metadata_status = "complete" if description and not warning else "partial"
+        attributes = {
+            "repository": self.repository_name,
+            "repository_revision": self.revision,
+            "source_path": relative,
+            "sha256": digest,
+            "instruction_bytes": len(raw),
+            "metadata_status": metadata_status,
+            "content_retention": "digest_and_declared_metadata_only",
+            **({"description": description} if description else {}),
+            **({"version": version} if version else {}),
+            **({"owner": owner} if owner else {}),
+            **({"review_status": review_status} if review_status else {}),
+            **({"license": license_name} if license_name else {}),
+            **({"compatibility": compatibility} if compatibility else {}),
+            **({"declared_tools": declared_tools} if declared_tools else {}),
+            **(
+                {"declared_capabilities": declared_capabilities}
+                if declared_capabilities
+                else {}
+            ),
+            **(
+                {"declared_network_destinations": network_destinations}
+                if network_destinations
+                else {}
+            ),
+        }
+        evidence = Evidence(
+            source_type="repository_skill_manifest",
+            locator=f"repo://{self.repository_name}@{self.revision}/{relative}",
+            observed_at=observed_at,
+            payload={
+                "path": relative,
+                "commit": self.commit,
+                "dirty": self.dirty,
+                "sha256": digest,
+                "instruction_bytes": len(raw),
+                "metadata_status": metadata_status,
+                "detector": "skill_manifest",
+            },
+        )
+        skill_ref = AssetRef(
+            AssetKind.AI_SKILL,
+            f"repository:{self.repository_name}:skill:{relative}",
+        )
+        assets[skill_ref] = AssetAssertion(
+            asset=skill_ref,
+            coverage_plane=SKILL_PLANE,
+            display_name=name,
+            assertion_type=AssertionType.DECLARED,
+            confidence=1.0,
+            evidence=evidence,
+            attributes=attributes,
+        )
+        key = (skill_ref, repo_ref, RelationshipKind.DEFINED_IN, AssertionType.DECLARED)
+        relationships[key] = RelationshipAssertion(
+            source=skill_ref,
+            target=repo_ref,
+            coverage_plane=RELATIONSHIP_PLANE,
+            kind=RelationshipKind.DEFINED_IN,
+            assertion_type=AssertionType.DECLARED,
+            confidence=1.0,
+            evidence=evidence,
+        )
+        if not description and warning is None:
+            warning = "frontmatter is missing a bounded description"
+        return warning
 
     def _discover_dependency_declarations(
         self,
@@ -1361,6 +1521,73 @@ def _source_files(root: Path) -> list[Path]:
             candidate = current / file_name
             if not candidate.is_symlink():
                 output.append(candidate)
+    return output
+
+
+def _skill_files(root: Path) -> list[Path]:
+    """Find skill manifests, including conventional hidden agent directories."""
+
+    output: list[Path] = []
+    for current_root, directory_names, file_names in os.walk(root):
+        directory_names[:] = sorted(
+            name
+            for name in directory_names
+            if name not in _EXCLUDED_DIRS
+            and (not name.startswith(".") or name in _SKILL_HIDDEN_ROOTS)
+        )
+        current = Path(current_root)
+        for file_name in sorted(file_names):
+            if file_name.casefold() != "skill.md":
+                continue
+            candidate = current / file_name
+            if not candidate.is_symlink():
+                output.append(candidate)
+    return output
+
+
+def _skill_frontmatter(raw: bytes) -> tuple[dict[str, Any], str | None]:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}, "is not UTF-8"
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, "is missing YAML frontmatter"
+    closing = next(
+        (position for position, line in enumerate(lines[1:501], start=1) if line.strip() == "---"),
+        None,
+    )
+    if closing is None:
+        return {}, "frontmatter is not closed within 500 lines"
+    header = "\n".join(lines[1:closing])
+    try:
+        value = yaml.load(header, Loader=_SkillMetadataLoader)
+    except yaml.YAMLError:
+        return {}, "frontmatter is not valid bounded YAML"
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        return {}, "frontmatter root must be a string-keyed object"
+    return value, None
+
+
+def _skill_text(value: Any, limit: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = " ".join(value.split())
+    return normalized[:limit] if normalized else None
+
+
+def _skill_string_list(value: Any, item_limit: int, text_limit: int) -> list[str]:
+    if isinstance(value, str):
+        raw_items = re.split(r"[,\n]", value) if "," in value or "\n" in value else value.split()
+    elif isinstance(value, list):
+        raw_items = value
+    else:
+        return []
+    output: list[str] = []
+    for item in raw_items[:item_limit]:
+        normalized = _skill_text(item, text_limit)
+        if normalized and normalized not in output:
+            output.append(normalized)
     return output
 
 

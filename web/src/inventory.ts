@@ -13,9 +13,10 @@ export const INVENTORY_CATEGORY_KINDS: Record<InventoryCategory, readonly string
     "ai_datastore",
     "ai_workload",
     "ai_framework",
+    "ai_skill",
     "application_endpoint",
   ],
-  supporting: ["code_repository", "cloud_resource", "identity"],
+  supporting: ["code_repository", "cloud_resource", "identity", "runtime_sensor"],
   components: ["software_component"],
 };
 

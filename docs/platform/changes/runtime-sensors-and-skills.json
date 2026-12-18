@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Add package-local, bounded runtime-sensor OCSF ingestion and repository Skill inventory using existing tenant-scoped inventory, activity and coverage projections. No hosted route, shared Platform capability, provider permission, login scope, gateway adapter or browser mutation is added.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "The new denali-runtime-sensor-import entrypoint is an operator-local evidence administration command, not a shared Platform CLI or MCP capability. Existing packaged Platform contracts and login scopes are unchanged."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No gateway receiver, public REST adapter or MCP schema is added. Sensor and Skill evidence appears through Denali's existing tenant-scoped inventory, activity and coverage reads."
+  }
+}
