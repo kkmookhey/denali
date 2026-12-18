@@ -39,9 +39,9 @@ def provider_routes(*, source_count=20, json_count=0):
     return values
 
 
-def assert_all_six_planes_partial(sink):
+def assert_all_seven_planes_partial(sink):
     assert len(sink.batches) == 4
-    assert sum(len(batch.coverage) for batch in sink.batches) == 6
+    assert sum(len(batch.coverage) for batch in sink.batches) == 7
     assert {coverage.state for batch in sink.batches for coverage in batch.coverage} == {
         CoverageState.PARTIAL
     }
@@ -70,7 +70,7 @@ def test_full_file_capacity_stops_json_inspection_before_default_request_cap():
     assert "analysis file limit reached" in detail
     assert "remaining candidates were not inspected" in detail
     assert "github_collection_retry_limit_reached" not in detail
-    assert_all_six_planes_partial(sink)
+    assert_all_seven_planes_partial(sink)
     # Already processed means no further provider read or re-ingestion on replay.
     replay = AppClient({})
     assert run(GitHubRepositoryCollector(replay), checkpoint)["state"] == "partial"
@@ -85,7 +85,7 @@ def test_file_capacity_reached_mid_batch_allows_only_bounded_speculative_json_re
     assert result["repositories"][0]["files"] == 3
     assert len([path for path in app.requests if "/git/blobs/" in path]) <= 3 + 7
     assert "remaining candidates were not inspected" in sink.batches[0].coverage[0].detail
-    assert_all_six_planes_partial(sink)
+    assert_all_seven_planes_partial(sink)
 
 
 @pytest.mark.parametrize("max_requests,verified_files", [(6, 1), (13, 8)])
@@ -103,7 +103,7 @@ def test_local_request_cap_keeps_verified_files_even_when_next_batch_is_all_stop
     assert "interruption_count" not in checkpoint["repositories"]["42"]
     assert "github_request_budget_reached" in sink.batches[0].coverage[0].detail
     assert "remaining candidates were not inspected" in sink.batches[0].coverage[0].detail
-    assert_all_six_planes_partial(sink)
+    assert_all_seven_planes_partial(sink)
 
 
 def test_local_cap_after_verified_non_analysis_json_also_avoids_identical_restarts():
@@ -119,7 +119,7 @@ def test_local_cap_after_verified_non_analysis_json_also_avoids_identical_restar
     assert result["repositories"][0]["files"] == 0
     assert result["repositories"][0]["ignored_inputs"] == {"non_analysis_json": 1}
     assert "interruption_count" not in checkpoint["repositories"]["42"]
-    assert_all_six_planes_partial(sink)
+    assert_all_seven_planes_partial(sink)
 
 
 def test_prior_two_interruptions_can_recover_into_analyzed_partial_without_third_restart():
@@ -137,7 +137,7 @@ def test_prior_two_interruptions_can_recover_into_analyzed_partial_without_third
     assert result["repositories"][0]["revision"] == COMMIT
     assert checkpoint["repositories"]["42"]["interruption_count"] == 2
     assert "github_collection_retry_limit_reached" not in repr(result)
-    assert_all_six_planes_partial(sink)
+    assert_all_seven_planes_partial(sink)
 
 
 @pytest.mark.parametrize("limit", ["file", "request"])
@@ -181,7 +181,7 @@ def test_critical_budget_gap_survives_snapshot_and_downstream_detail_trimming(mo
     )
     assert result["state"] == "partial"
     code = "analysis file limit reached" if limit == "file" else "github_request_budget_reached"
-    assert_all_six_planes_partial(sink)
+    assert_all_seven_planes_partial(sink)
     for batch in sink.batches:
         for coverage in batch.coverage:
             assert code in coverage.detail

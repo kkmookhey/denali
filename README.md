@@ -40,6 +40,7 @@ Status terms in this README are deliberately independent:
 | AWS AgentCore runtime detection and response | **Shipped** | **Pending live acceptance**. Metadata-only CloudWatch span collection, five-minute durable polling, exact session correlation, drift/tool/sequence detections, and manual maker-checker response approval pass automated and PostgreSQL verification; hosted AWS create/update, collect, investigate, and approve remains required |
 | Azure Foundry runtime detection and response | **Shipped** | **Production accepted** on 14 September 2026 against the Anna reference agent: one durable metadata-only session, six agent/model/tool activities, complete Application Insights coverage, and zero prohibited content fields |
 | NVIDIA OpenShell evidence and cross-system detections | **Shipped** | **Automated and PostgreSQL verification only**. Bounded OCSF/policy/prover bundles retain loss-aware provenance and drive six exact-join rules; hosted gateway collection and live acceptance are not claimed |
+| eBPF/network runtime evidence and governed Skills | **Shipped** | **Automated verification only**. Bounded metadata-only OCSF process/network bundles retain loss-aware coverage and exact workload bindings; repository scans inventory digest-only `SKILL.md` assets. Continuous sensor transport and live production acceptance are not claimed |
 | Shared EKS, GKE, and AKS workload correlation | **Shipped** | **Locally accepted** through a live, control-plane-only EKS fixture with exact workload UID/revision, service-account, image-digest, negative-case, persistence, API, and teardown evidence; GKE and AKS workload identities remain covered by automated contract tests |
 | GitHub source-to-cloud correlation | **Shipped** | **Locally accepted** against two immutable GitHub revisions, with all source/inventory/posture/correlation planes complete and two independently observed runtime links proven |
 | Two-application code-to-cloud Golden Path | **Shipped** | Anna on AWS and Summit on GCP are bounded by a versioned reset/verify manifest with exact source-to-runtime links, declared model/tool/action context, real Vertex activity, Entra discovery context, three image vulnerabilities, two correlated governance issues, and a dedicated dashboard story |
@@ -52,8 +53,8 @@ that provider collection ran or that inventory, findings, or a security verdict 
 Denali presents the following product surfaces in the web application and API:
 
 - AI inventory and evidence-backed relationships for agents, applications, models, MCP
-  servers and tools, guardrails, frameworks, pipelines, data stores, workloads,
-  repositories, identities, and software components.
+  servers and tools, Skills, guardrails, frameworks, pipelines, data stores, workloads,
+  repositories, identities, runtime sensors, and software components.
 - Atomic configuration and imported findings, scanner-neutral vulnerabilities, and
   deterministic issues assembled only from sufficient independent evidence.
 - GitHub-backed, immutable-revision source collection and code-to-cloud views that require
@@ -75,14 +76,14 @@ Implemented collection and import paths include:
 
 | Source | Current path |
 | --- | --- |
-| Source repositories | Local or GitHub App-backed static Python, TypeScript, JavaScript, Terraform, SAM/CloudFormation YAML and JSON, Cloud Run YAML, Kubernetes YAML, ARM JSON, and Bicep analysis; bounded repository posture; exact-identifier code-to-cloud correlation |
+| Source repositories | Local or GitHub App-backed static Python, TypeScript, JavaScript, Terraform, SAM/CloudFormation YAML and JSON, Cloud Run YAML, Kubernetes YAML, ARM JSON, Bicep, and digest-only `SKILL.md` analysis; bounded repository posture; exact-identifier code-to-cloud correlation |
 | MCP Streamable HTTP | Initialization and paginated `tools/list` observation without tool invocation |
 | AWS | Bedrock Agents Classic, AgentCore, bounded Lambda/ECS/EKS/SageMaker deployment inventory, CloudFormation-stack inventory and posture, Bedrock management activity from CloudTrail Event History, and metadata-only AgentCore OpenTelemetry/OpenInference spans from CloudWatch Logs |
 | Google Cloud | Cloud Run, Cloud Run functions Gen2, and GKE cluster inventory through Cloud Asset RESOURCE snapshots; Vertex AI audit activity from Cloud Logging |
 | Microsoft Azure | Container Apps, Function Apps, and AKS cluster inventory through Azure Resource Graph with exact Azure code-to-cloud identity; opt-in, metadata-only Foundry agent/model/tool spans through Application Insights; Entra activity remains a separate connector |
 | Microsoft Entra | AI application, permission, sign-in, and application-management collection through a separate Microsoft Graph connector |
 | External findings and scanners | OCSF findings, Syft SBOMs, and Grype vulnerability reports |
-| Runtime exports | AWS Bedrock CloudTrail, Google Cloud Vertex AI, Google Workspace Gemini, Microsoft Entra AI sign-in JSON, and bounded NVIDIA OpenShell OCSF/policy/prover evidence bundles; hosted AgentCore and Azure Foundry spans use their existing keyless or consent-based cloud connections instead of browser upload |
+| Runtime exports | AWS Bedrock CloudTrail, Google Cloud Vertex AI, Google Workspace Gemini, Microsoft Entra AI sign-in JSON, bounded NVIDIA OpenShell OCSF/policy/prover evidence, and metadata-only OCSF process/network sensor bundles; hosted AgentCore and Azure Foundry spans use their existing keyless or consent-based cloud connections instead of browser upload |
 
 Provider validation and collection remain separate boundaries. A healthy connection does not
 claim that collection ran. GitHub validation reads no source blobs; an explicit collection
@@ -99,6 +100,8 @@ Denali's implementation follows a few non-negotiable rules:
   cannot withdraw previously observed inventory or resolve findings by absence.
 - Findings and runtime events do not manufacture inventory assets or graph edges. Identity
   and correlation require exact, independently observed identifiers.
+- A provider API hostname proves an endpoint observation, not a model invocation, prompt,
+  response, or AI intent. Encrypted network metadata is never presented as content evidence.
 - Inventory is not a finding; a finding is not an issue; activity is not a detection; and
   none of these is automatically a risk verdict or confirmed incident.
 - Unsupported, unselected, unavailable, and unknown scope remains visible rather than
@@ -172,7 +175,7 @@ The installed entrypoints include `denali-repo-scan`, `denali-mcp-observe`,
 `denali-agentcore-scan`, `denali-aws-scan`, `denali-aws-stack-scan`,
 `denali-aws-stack-posture`, `denali-repository-posture`, `denali-code-to-cloud`,
 `denali-kubernetes-import`, `denali-ocsf-import`, `denali-syft-import`, `denali-grype-import`,
-`denali-activity-import`, `denali-aws-runtime`, `denali-gcp-vertex-runtime`,
+`denali-activity-import`, `denali-runtime-sensor-import`, `denali-aws-runtime`, `denali-gcp-vertex-runtime`,
 `denali-gcp-deployments-scan`, and
 `denali-entra-scan`. Use each command's `--help` output for its exact scope and inputs.
 
@@ -235,6 +238,7 @@ Start with the product and evidence boundaries, then follow only the slice being
   [runtime detections](docs/architecture/0017-evidence-led-runtime-detections.md), including
   [AWS AgentCore AIDR](docs/architecture/0035-aws-agentcore-runtime-detection-and-response.md)
   and [Azure Foundry AIDR](docs/architecture/0036-azure-foundry-runtime-detection-and-response.md)
+  plus [runtime sensors and governed Skills](docs/architecture/0043-runtime-sensors-and-governed-skills.md)
 
 Product-preview definitions remain available for
 [inventory](docs/product/inventory-preview.md),

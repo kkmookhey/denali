@@ -121,6 +121,7 @@ _EXCLUDED_PARTS = frozenset(
         "vendor",
     }
 )
+_SKILL_HIDDEN_PARTS = frozenset({".agents", ".claude", ".codex", ".github"})
 
 
 class InventorySink(Protocol):
@@ -1584,6 +1585,8 @@ def _empty_snapshot(
 def _analysis_priority(path: str) -> int:
     name = PurePosixPath(path).name
     suffix = PurePosixPath(path).suffix.lower()
+    if name.casefold() == "skill.md":
+        return 0
     if _is_dependency_manifest(name):
         return 0
     if suffix in {".tf", ".bicep", ".yaml", ".yml"}:
@@ -1923,6 +1926,8 @@ def _validated_tree_page(
 
 def _eligible_path(path: str) -> bool:
     parts = PurePosixPath(path).parts
+    if _skill_manifest_path(parts):
+        return True
     if any(part in _EXCLUDED_PARTS or part.startswith(".") for part in parts[:-1]):
         return False
     name = parts[-1]
@@ -1935,6 +1940,14 @@ def _eligible_path(path: str) -> bool:
         or _is_dependency_manifest(name)
         or name.lower().startswith("dockerfile")
         or name.endswith(".assets.json")
+    )
+
+
+def _skill_manifest_path(parts: tuple[str, ...]) -> bool:
+    return bool(parts) and parts[-1].casefold() == "skill.md" and all(
+        part not in _EXCLUDED_PARTS
+        and (not part.startswith(".") or part in _SKILL_HIDDEN_PARTS)
+        for part in parts[:-1]
     )
 
 

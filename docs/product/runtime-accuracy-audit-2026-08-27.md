@@ -53,7 +53,7 @@ The six demo observations retain `attributes.fixture = true`. Repository and API
 - Live GCP Vertex AI and Google Workspace runtime collection remains unverified while Google authentication is parked. Existing Google rows are transparent fixtures.
 - Entra AI catalog matching needs a curated exact application-ID catalog before it can be described as exact identification.
 - AWS coverage is currently CloudTrail management-plane activity. Bedrock invocation logging, application traces, and optional workload telemetry are separate future planes.
-- eBPF is not required for the current provider-runtime milestone. It should be considered later for self-hosted models, MCP servers, local agent processes, and network/process behavior that provider audit logs cannot answer.
+- Metadata from eBPF and network-flow pipelines is now accepted through the bounded OCSF runtime-sensor bundle for self-hosted models, MCP servers, local agent processes, and network/process behavior that provider audit logs cannot answer. Continuous sensor deployment and hosted streaming remain unaccepted future planes; an endpoint observation is not a model invocation or content claim.
 - Runtime observations remain separate from detections and issues. A failed call or an AI application sign-in is not itself a security verdict.
 
 ## Runtime detection audit

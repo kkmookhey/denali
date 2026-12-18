@@ -186,12 +186,14 @@ const KIND_META: Record<string, { label: string; plural: string; icon: LucideIco
   ai_tool: { label: "AI tool", plural: "AI tools", icon: Zap, color: "amber" },
   ai_guardrail: { label: "Guardrail", plural: "Guardrails", icon: ShieldCheck, color: "green" },
   ai_framework: { label: "AI framework", plural: "AI frameworks", icon: Boxes, color: "blue" },
+  ai_skill: { label: "AI skill", plural: "AI skills", icon: Sparkles, color: "violet" },
   ai_pipeline: { label: "AI pipeline", plural: "AI pipelines", icon: GitBranch, color: "blue" },
   ai_datastore: { label: "AI datastore", plural: "AI datastores", icon: Database, color: "green" },
   ai_workload: { label: "AI workload", plural: "AI workloads", icon: Activity, color: "coral" },
   code_repository: { label: "Code repository", plural: "Code repositories", icon: Code2, color: "slate" },
   cloud_resource: { label: "Cloud resource", plural: "Cloud resources", icon: CloudCog, color: "blue" },
   identity: { label: "Identity", plural: "Identities", icon: Fingerprint, color: "violet" },
+  runtime_sensor: { label: "Runtime sensor", plural: "Runtime sensors", icon: Network, color: "teal" },
   application_endpoint: { label: "Application endpoint", plural: "Application endpoints", icon: Link2, color: "teal" },
   software_component: { label: "Software component", plural: "Software components", icon: Package, color: "amber" },
 };
@@ -1213,7 +1215,7 @@ const INVENTORY_CATEGORY_COPY: Record<InventoryCategory, {
     label: "Supporting resources",
     countLabel: "supporting resources",
     title: "Supporting resources",
-    description: "Repositories, cloud resources, and identities retained as evidence and deployment context.",
+    description: "Repositories, cloud resources, identities, and runtime sensors retained as evidence and deployment context.",
     icon: CloudCog,
   },
   components: {

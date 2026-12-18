@@ -31,9 +31,11 @@ class AssetKind(StrEnum):
     AI_DATASTORE = "ai_datastore"
     AI_WORKLOAD = "ai_workload"
     AI_FRAMEWORK = "ai_framework"
+    AI_SKILL = "ai_skill"
     CODE_REPOSITORY = "code_repository"
     CLOUD_RESOURCE = "cloud_resource"
     IDENTITY = "identity"
+    RUNTIME_SENSOR = "runtime_sensor"
     APPLICATION_ENDPOINT = "application_endpoint"
     SOFTWARE_COMPONENT = "software_component"
 
@@ -58,12 +60,14 @@ ASSET_CATEGORY_KINDS: Mapping[InventoryCategory, tuple[AssetKind, ...]] = Mappin
             AssetKind.AI_DATASTORE,
             AssetKind.AI_WORKLOAD,
             AssetKind.AI_FRAMEWORK,
+            AssetKind.AI_SKILL,
             AssetKind.APPLICATION_ENDPOINT,
         ),
         InventoryCategory.SUPPORTING: (
             AssetKind.CODE_REPOSITORY,
             AssetKind.CLOUD_RESOURCE,
             AssetKind.IDENTITY,
+            AssetKind.RUNTIME_SENSOR,
         ),
         InventoryCategory.COMPONENTS: (AssetKind.SOFTWARE_COMPONENT,),
     }
