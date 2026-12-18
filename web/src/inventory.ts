@@ -52,3 +52,11 @@ export function inventoryKinds(
     .filter((kind) => (byKind[kind] ?? 0) > 0)
     .sort((left, right) => left.localeCompare(right));
 }
+
+// Filters describe Denali's supported inventory contract, not only the kinds
+// already present in the latest summary. Keeping zero-count kinds selectable
+// makes newly supported evidence (for example Skills) discoverable before the
+// first collection lands and avoids a stale-looking picker after a release.
+export function inventoryFilterKinds(category: InventoryCategory): string[] {
+  return [...INVENTORY_CATEGORY_KINDS[category]].sort((left, right) => left.localeCompare(right));
+}

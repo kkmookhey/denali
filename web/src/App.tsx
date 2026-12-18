@@ -77,6 +77,7 @@ import {
   inventoryCategory,
   inventoryCategoryCount,
   inventoryCategoryForKind,
+  inventoryFilterKinds,
   inventoryKinds,
   type InventoryCategory,
 } from "./inventory";
@@ -703,6 +704,7 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
               issues={issues}
               findingSummary={findingSummary ?? { total: 0, by_state: {}, open_by_severity: {} }}
               detectionSummary={detectionSummary ?? { total: 0, by_state: {}, open_by_severity: {} }}
+              detections={detections}
               vulnerabilitySummary={vulnerabilitySummary ?? {
                 total: 0,
                 by_state: {},
@@ -714,8 +716,8 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
               activitySummary={activitySummary ?? { total: 0, last_24h: 0, providers: 0, failures: 0, fixture_total: 0, by_category: {} }}
               activities={activities}
               deployments={deployments}
-              onOpenAsset={(id) => openDrawer("asset", id)}
               onOpenIssue={(id) => openDrawer("issue", id)}
+              onOpenDetection={(id) => openDrawer("detection", id)}
               onViewInventory={openInventory}
               onViewSources={() => navigate("sources")}
               onNavigate={navigate}
@@ -923,12 +925,13 @@ function Dashboard({
   issues,
   findingSummary,
   detectionSummary,
+  detections,
   vulnerabilitySummary,
   activitySummary,
   activities,
   deployments,
-  onOpenAsset,
   onOpenIssue,
+  onOpenDetection,
   onViewInventory,
   onViewSources,
   onNavigate,
@@ -940,12 +943,13 @@ function Dashboard({
   issues: Issue[];
   findingSummary: FindingSummary;
   detectionSummary: RuntimeDetectionSummary;
+  detections: RuntimeDetection[];
   vulnerabilitySummary: VulnerabilitySummary;
   activitySummary: RuntimeActivitySummary;
   activities: RuntimeActivity[];
   deployments: CodeToCloudDeployment[];
-  onOpenAsset: (id: string) => void;
   onOpenIssue: (id: string) => void;
+  onOpenDetection: (id: string) => void;
   onViewInventory: (kind?: string, governance?: "unreviewed") => void;
   onViewSources: () => void;
   onNavigate: (page: Page) => void;
@@ -981,7 +985,7 @@ function Dashboard({
     (item) => item.plane === "vulnerabilities" && !item.connector_id.includes("demo"),
   );
   const activityAssessed = coverage.some(
-    (item) => ["runtime_activity", "bedrock_management_activity", "vertex_cloud_audit_activity", "azure_ai_management_activity", "entra_ai_signins", "entra_ai_directory_audits"].includes(item.plane) && !item.connector_id.includes("demo"),
+    (item) => ["runtime_activity", "runtime_process", "runtime_network", "bedrock_management_activity", "vertex_cloud_audit_activity", "azure_ai_management_activity", "entra_ai_signins", "entra_ai_directory_audits"].includes(item.plane) && !item.connector_id.includes("demo"),
   );
   const timestamps = [
     ...assets.map((asset) => asset.last_seen_at),
@@ -998,6 +1002,11 @@ function Dashboard({
   const issueSignals = priorityIssue && priorityIssue.finding_count + priorityIssue.detection_count + priorityIssue.activity_count;
   const workloadsLabel = sampleOnly ? "In loaded resources" : "Awaiting review";
   const workloadCount = unreviewedWorkloads.toLocaleString();
+  const openIssues = issues.filter((issue) => issue.state === "open").length;
+  const completeCoverage = coverage.filter((item) => item.state === "complete").length;
+  const coveragePercent = coverage.length
+    ? completeCoverage === coverage.length ? 100 : Math.min(99, Math.round(completeCoverage * 100 / coverage.length))
+    : null;
   const priorityRows = [
     {
       icon: priorityIssue ? Network : openDetections ? Gauge : Network,
@@ -1034,24 +1043,35 @@ function Dashboard({
 
   return (
     <div className="page-stack dashboard-page">
-      <section className="overview-intro">
+      <section className="overview-intro command-center-intro">
         <div>
-          <h2>Security overview</h2>
+          <span className="command-eyebrow"><ShieldCheck size={14} /> AI security operations</span>
+          <h2>Security command center</h2>
           <p><Clock3 size={16} aria-hidden /> {freshest ? <>Latest evidence <time dateTime={freshest}>{formatTime(freshest)}</time></> : noEvidence ? "No evidence collected yet" : "Evidence time unavailable"}</p>
         </div>
-        <button className="primary-action" onClick={() => onNavigate("connections")}><CloudCog /> View connections</button>
+        <div className="command-center-actions">
+          <span className={`command-live-state ${freshest ? "observed" : "waiting"}`}><i />{freshest ? "Evidence online" : "Awaiting evidence"}</span>
+          <button className="primary-action" onClick={() => onNavigate("connections")}><CloudCog /> Manage sensors</button>
+        </div>
       </section>
 
-      <section className="overview-metrics" aria-label="Workspace metrics">
-        <MetricCard icon={Boxes} label="AI resources" value={aiResourceTotal} detail={`${kinds.length} resource type${kinds.length === 1 ? "" : "s"}`} onClick={() => onViewInventory()} />
-        <MetricCard icon={UserCheck} label="Workload reviews" value={unreviewedWorkloads} detail={workloadsLabel} onClick={viewWorkloads} />
-        <MetricCard icon={GitBranch} label="Verified deployments" value={provenDeployments} detail="Source linked to cloud identity" onClick={() => onNavigate("codeToCloud")} />
-        <MetricCard icon={Activity} label="Runtime events" value={activityAssessed ? activitySummary.total : null} detail={activityAssessed ? `${activitySummary.last_24h.toLocaleString()} in the last 24 hours` : "No live coverage"} onClick={() => onNavigate("runtime")} />
+      <section className="overview-metrics command-metrics" aria-label="Security operations metrics">
+        <MetricCard icon={Gauge} label="Open detections" value={openDetections} detail={detectionSeverityDetail || "Evaluated runtime conclusions"} tone={(detectionSummary.open_by_severity.critical ?? 0) + (detectionSummary.open_by_severity.high ?? 0) > 0 ? "danger" : "neutral"} onClick={() => onNavigate("detections")} />
+        <MetricCard icon={Network} label="Open issues" value={openIssues} detail={priorityIssue ? `${titleCase(priorityIssue.severity)} priority · ${Math.round(priorityIssue.confidence * 100)}% confidence` : "No correlated issue is open"} tone={priorityIssue?.severity === "critical" || priorityIssue?.severity === "high" ? "danger" : "neutral"} onClick={() => onNavigate("issues")} />
+        <MetricCard icon={CircleAlert} label="Posture findings" value={openFindings} detail={findingSeverityDetail || "No open configuration findings"} tone={(findingSummary.open_by_severity.critical ?? 0) + (findingSummary.open_by_severity.high ?? 0) > 0 ? "warning" : "neutral"} onClick={() => onNavigate("findings")} />
+        <MetricCard icon={Boxes} label="AI resources" value={aiResourceTotal} detail={`${kinds.length} observed resource type${kinds.length === 1 ? "" : "s"}`} onClick={() => onViewInventory()} />
+        <MetricCard icon={Activity} label="Runtime events" value={activityAssessed ? activitySummary.total : null} detail={activityAssessed ? `${activitySummary.last_24h.toLocaleString()} in the last 24 hours` : "No live runtime coverage"} onClick={() => onNavigate("runtime")} />
+        <MetricCard icon={Waypoints} label="Coverage complete" value={coveragePercent === null ? null : `${coveragePercent}%`} detail={coverage.length ? `${completeCoverage} of ${coverage.length} declared planes` : "No declared collection planes"} tone={coveragePercent !== null && coveragePercent < 80 ? "warning" : "positive"} onClick={onViewSources} />
       </section>
 
-      <div className="overview-grid">
+      <div className="command-primary-grid">
+        <RuntimeActivityTrend activities={activities} total={activitySummary.total} onOpen={() => onNavigate("runtime")} />
+        <RecentDetections detections={detections} onOpen={onOpenDetection} onViewAll={() => onNavigate("detections")} />
+      </div>
+
+      <div className="command-secondary-grid">
         <section className="panel review-panel">
-          <div className="overview-heading"><h3>{noEvidence ? "Getting started" : "Review priorities"}</h3></div>
+          <div className="overview-heading"><div><span>TRIAGE</span><h3>{noEvidence ? "Getting started" : "Review priorities"}</h3></div><button onClick={() => onNavigate("investigations")}>Investigations <ArrowUpRight size={16} /></button></div>
           {noEvidence ? (
             <ol className="overview-steps">
               <li><strong>Connect an evidence source</strong>{canWrite
@@ -1069,15 +1089,9 @@ function Dashboard({
             </button>
           ))}
         </section>
-        <CollectionCoverage coverage={coverage} onViewSources={onViewSources} onViewConnections={() => onNavigate("connections")} />
-      </div>
-
-      {deployments.length > 0 && <VerifiedDeployments deployments={deployments} onOpen={() => onNavigate("codeToCloud")} />}
-
-      {(kinds.length > 0 || assets.length > 0) && <div className="overview-grid">
         <section className="panel inventory-map-panel">
           <div className="overview-heading">
-            <h3>Resource distribution</h3>
+            <div><span>DISCOVERY</span><h3>AI asset footprint</h3></div>
             <button onClick={() => onViewInventory()}>Inventory <ArrowUpRight size={16} /></button>
           </div>
           {kinds.length === 0 && <div className="overview-empty"><Boxes /><strong>No AI resources yet</strong><span>Collected AI resources will appear here by type.</span></div>}
@@ -1092,27 +1106,136 @@ function Dashboard({
             );
           })}
         </section>
-        <section className="panel recent-panel">
-          <div className="overview-heading"><h3>Inventory highlights</h3></div>
-          {assets.length === 0 && <div className="overview-empty"><Database /><strong>No inventory to show</strong><span>Check the collection status of your connected sources.</span></div>}
-          {assets.slice(0, 5).map((asset) => <AssetMiniRow key={asset.id} asset={asset} onClick={() => onOpenAsset(asset.id)} />)}
-        </section>
-      </div>}
+        <CollectionCoverage coverage={coverage} onViewSources={onViewSources} onViewConnections={() => onNavigate("connections")} />
+      </div>
+
+      {deployments.length > 0 && <VerifiedDeployments deployments={deployments} onOpen={() => onNavigate("codeToCloud")} />}
       <p className="fixture-note"><CircleHelp size={16} /> Counts reflect available evidence. Gaps in collection can leave risks unobserved.</p>
     </div>
   );
 }
 
-function MetricCard({ icon: Icon, label, value, detail, onClick }: {
-  icon: LucideIcon; label: string; value: number | null; detail: string; onClick: () => void;
+function MetricCard({ icon: Icon, label, value, detail, tone = "neutral", onClick }: {
+  icon: LucideIcon;
+  label: string;
+  value: number | string | null;
+  detail: string;
+  tone?: "neutral" | "danger" | "warning" | "positive";
+  onClick: () => void;
 }) {
   return (
-    <button className="panel overview-metric" type="button" onClick={onClick}>
-      <span><Icon size={18} aria-hidden />{label}</span>
-      <strong>{value === null ? "N/A" : value.toLocaleString()}</strong>
+    <button className={`panel overview-metric metric-${tone}`} type="button" onClick={onClick}>
+      <span className="metric-label"><Icon size={16} aria-hidden />{label}</span>
+      <strong>{value === null ? "N/A" : typeof value === "number" ? value.toLocaleString() : value}</strong>
       <small>{detail}</small>
       <ArrowUpRight className="metric-arrow" size={16} aria-hidden />
     </button>
+  );
+}
+
+function runtimeTrendBuckets(activities: RuntimeActivity[]) {
+  const valid = activities
+    .map((activity) => ({ activity, timestamp: Date.parse(activity.occurred_at) }))
+    .filter(({ timestamp }) => Number.isFinite(timestamp));
+  const anchor = valid.length ? Math.max(...valid.map(({ timestamp }) => timestamp)) : Date.now();
+  const anchorDate = new Date(anchor);
+  const anchorDay = Date.UTC(anchorDate.getUTCFullYear(), anchorDate.getUTCMonth(), anchorDate.getUTCDate());
+  const buckets = Array.from({ length: 14 }, (_, index) => {
+    const timestamp = anchorDay - (13 - index) * 86_400_000;
+    const date = new Date(timestamp);
+    return {
+      key: date.toISOString().slice(0, 10),
+      label: new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" }).format(date),
+      total: 0,
+      failures: 0,
+    };
+  });
+  const byKey = new Map(buckets.map((bucket) => [bucket.key, bucket]));
+  for (const { activity } of valid) {
+    const bucket = byKey.get(new Date(activity.occurred_at).toISOString().slice(0, 10));
+    if (!bucket) continue;
+    bucket.total++;
+    if (activity.outcome === "failure") bucket.failures++;
+  }
+  return buckets;
+}
+
+function RuntimeActivityTrend({ activities, total, onOpen }: {
+  activities: RuntimeActivity[];
+  total: number;
+  onOpen: () => void;
+}) {
+  const buckets = runtimeTrendBuckets(activities);
+  const width = 760;
+  const height = 238;
+  const inset = { top: 22, right: 20, bottom: 34, left: 34 };
+  const plotWidth = width - inset.left - inset.right;
+  const plotHeight = height - inset.top - inset.bottom;
+  const max = Math.max(1, ...buckets.map((bucket) => bucket.total));
+  const point = (value: number, index: number) => ({
+    x: inset.left + (index / (buckets.length - 1)) * plotWidth,
+    y: inset.top + plotHeight - (value / max) * plotHeight,
+  });
+  const totalPoints = buckets.map((bucket, index) => point(bucket.total, index));
+  const failurePoints = buckets.map((bucket, index) => point(bucket.failures, index));
+  const line = (points: Array<{ x: number; y: number }>) => points.map(({ x, y }) => `${x},${y}`).join(" ");
+  const area = `${inset.left},${inset.top + plotHeight} ${line(totalPoints)} ${inset.left + plotWidth},${inset.top + plotHeight}`;
+  const observed = buckets.reduce((sum, bucket) => sum + bucket.total, 0);
+  return (
+    <section className="panel command-trend-panel">
+      <div className="overview-heading">
+        <div><span>RUNTIME TELEMETRY</span><h3>Observed AI activity</h3></div>
+        <button onClick={onOpen}>Explore activity <ArrowUpRight size={16} /></button>
+      </div>
+      <div className="command-chart-summary">
+        <div><strong>{observed.toLocaleString()}</strong><span>events in displayed window</span></div>
+        <div className="command-chart-legend"><span><i className="all" />All activity</span><span><i className="failed" />Failed outcomes</span></div>
+      </div>
+      <svg className="command-line-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`Runtime activity over 14 days. ${observed} displayed events from ${total} retained events.`}>
+        <title>Runtime activity over the 14-day window ending at the latest observation</title>
+        <defs><linearGradient id="activity-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="currentColor" stopOpacity=".24" /><stop offset="100%" stopColor="currentColor" stopOpacity="0" /></linearGradient></defs>
+        {[0, .25, .5, .75, 1].map((ratio) => <line key={ratio} className="chart-grid-line" x1={inset.left} x2={width - inset.right} y1={inset.top + plotHeight * ratio} y2={inset.top + plotHeight * ratio} />)}
+        <polygon className="chart-area" points={area} />
+        <polyline className="chart-line total" points={line(totalPoints)} />
+        <polyline className="chart-line failures" points={line(failurePoints)} />
+        {totalPoints.map(({ x, y }, index) => buckets[index].total > 0 && <circle key={buckets[index].key} className="chart-point" cx={x} cy={y} r="3.5"><title>{buckets[index].label}: {buckets[index].total} events, {buckets[index].failures} failed</title></circle>)}
+        {[0, 4, 9, 13].map((index) => <text key={buckets[index].key} className="chart-axis-label" x={point(0, index).x} y={height - 8} textAnchor={index === 0 ? "start" : index === 13 ? "end" : "middle"}>{buckets[index].label}</text>)}
+        <text className="chart-axis-label" x={inset.left - 8} y={inset.top + 4} textAnchor="end">{max}</text>
+        <text className="chart-axis-label" x={inset.left - 8} y={inset.top + plotHeight + 4} textAnchor="end">0</text>
+      </svg>
+      {observed === 0 && <div className="command-chart-empty">No runtime observations fall inside the displayed evidence window.</div>}
+    </section>
+  );
+}
+
+function RecentDetections({ detections, onOpen, onViewAll }: {
+  detections: RuntimeDetection[];
+  onOpen: (id: string) => void;
+  onViewAll: () => void;
+}) {
+  const recent = [...detections]
+    .sort((left, right) => Date.parse(right.last_seen_at) - Date.parse(left.last_seen_at))
+    .slice(0, 5);
+  return (
+    <section className="panel command-detections-panel">
+      <div className="overview-heading">
+        <div><span>DETECTION QUEUE</span><h3>Latest detections</h3></div>
+        <button onClick={onViewAll}>View all <ArrowUpRight size={16} /></button>
+      </div>
+      <div className="command-detection-list">
+        {recent.map((detection) => {
+          const actor = stringValue(detection.attributes.actor_display_name) ?? stringValue(detection.attributes.actor_uid) ?? "Actor unavailable";
+          return <button key={detection.id} className="command-detection-row" onClick={() => onOpen(detection.id)}>
+            <span className={`command-severity-indicator ${detection.severity}`}><CircleAlert size={15} /></span>
+            <span className="command-detection-copy"><strong>{detection.title}</strong><small>{actor} · {detection.activity_count} activit{detection.activity_count === 1 ? "y" : "ies"}</small></span>
+            <span className={`severity-badge ${detection.severity}`}>{titleCase(detection.severity)}</span>
+            <time dateTime={detection.last_seen_at}>{formatTime(detection.last_seen_at)}</time>
+            <ChevronRight size={15} />
+          </button>;
+        })}
+        {recent.length === 0 && <div className="overview-empty"><Gauge /><strong>No retained detections</strong><span>Review rule coverage before interpreting this as an absence of risk.</span></div>}
+      </div>
+    </section>
   );
 }
 
@@ -1284,7 +1407,7 @@ function Inventory({
     }
   }, [loading, navigation, offset, result.total]);
 
-  const kinds = inventoryKinds(summary.by_kind, category);
+  const kinds = inventoryFilterKinds(category);
   const copy = INVENTORY_CATEGORY_COPY[category];
   const categoryTotal = inventoryCategoryCount(summary.by_kind, category);
   const pageLoading = loading || result.category !== category;

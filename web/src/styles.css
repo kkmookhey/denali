@@ -2567,3 +2567,68 @@ fieldset.connector-access-options > .connector-evidence-picker { margin-top: 4px
 }
 .provenance-callout code, .deployment-card-head p, .artifact-findings > p,
 .deployment-evidence-grid :is(span, small) { color: var(--muted); }
+
+/* Security operations shell: persistent dark chrome, dense workspace, quiet content canvas. */
+.app-shell { --sidebar-width: 224px; --gutter: 20px; }
+.sidebar {
+  background: #0d1015;
+  border-right-color: #292d35;
+  color: #d6d9df;
+}
+.brand {
+  min-height: 60px;
+  padding-inline: 16px;
+  border-bottom: 1px solid #292d35;
+}
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 4px;
+  background: #7c5ce1;
+}
+.brand-mark svg { width: 18px; height: 18px; }
+.brand-copy { min-width: 0; display: grid; gap: 1px; }
+.brand-copy strong { color: #f7f7f8; font-size: 14px; letter-spacing: -.02em; }
+.brand-copy small { color: #777e8c; font-size: 8px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; }
+.nav-stack { padding: 10px 8px; }
+.nav-heading { margin: 16px 9px 5px; color: #666d79; font-size: 8px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; }
+.nav-button {
+  min-height: 35px;
+  border-radius: 4px;
+  padding: 7px 10px;
+  color: #a5abb5;
+  font-size: 11px;
+}
+.nav-button svg { width: 16px; height: 16px; color: #727986; }
+.nav-button:hover { background: #181c23; color: #f2f3f5; }
+.nav-button[aria-current] { background: #24202e; color: #c9b9ff; box-shadow: inset 2px 0 #9c7cff; }
+.nav-button[aria-current] svg { color: #a98cff; }
+.sidebar-footer { border-top-color: #292d35; color: #686f7c; }
+.sidebar-footer strong { color: #aeb3bd; }
+
+.topbar {
+  min-height: 54px;
+  padding-inline: var(--gutter);
+  border-bottom-color: #292d35;
+  background: #0d1015;
+  color: #d6d9df;
+}
+.topbar .page-trail { color: #727986; }
+.topbar .page-trail h1 { color: #f2f3f5; font-size: 12px; font-weight: 600; }
+.topbar .page-trail > svg { color: #565d69; }
+.topbar .icon-button,
+.topbar .mobile-menu { height: 34px; min-width: 34px; border-radius: 4px; color: #9ba1ac; }
+.topbar .icon-button:hover:not(:disabled),
+.topbar .mobile-menu:hover { background: #1c2028; color: #c5b4ff; }
+.topbar .account-controls { border-left-color: #30343c; }
+.topbar .identity-control :is(.cl-organizationSwitcherTrigger,.cl-organizationPreviewMainIdentifier,.cl-organizationSwitcherTriggerIcon) { color: #e1e3e7; }
+
+.workspace { max-width: 1800px; padding: 18px var(--gutter) 48px; }
+html.light .app-shell { --canvas: #f4f4f7; }
+html.light .main-shell { background: #f4f4f7; }
+html.dark .main-shell { background: #101218; }
+html.dark .workspace { background: #101218; }
+
+@media (min-width: 961px) {
+  [data-compact="true"] .brand-copy { display: none; }
+}

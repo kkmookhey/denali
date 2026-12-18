@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Redesign the authenticated browser dashboard as a denser AI security command center using only existing tenant-scoped inventory, detection, finding, issue, activity and coverage reads. The dashboard derives every count and trend from current product evidence, does not invent a risk score, and preserves existing routes, response schemas, authorization, scopes and drill-down behavior. The inventory type picker now exposes every supported AI resource kind, including Skills before the first Skill is collected, without changing inventory semantics or manufacturing inventory records.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "The change is limited to the existing browser client. Shared CLI operations, packaged contracts, consent scopes and release requirements are unchanged."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No Platform adapter, MCP schema, receiver, route or externally exposed operation changes. The browser continues to consume Denali's existing authorized reads."
+  }
+}

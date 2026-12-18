@@ -5,6 +5,7 @@ import {
   inventoryCategory,
   inventoryCategoryCount,
   inventoryCategoryForKind,
+  inventoryFilterKinds,
   inventoryKinds,
 } from "../src/inventory.ts";
 
@@ -32,4 +33,11 @@ test("category counts and available kinds use complete summary counts", () => {
   assert.equal(inventoryCategoryCount(byKind, "supporting"), 4);
   assert.equal(inventoryCategoryCount(byKind, "components"), 365);
   assert.deepEqual(inventoryKinds(byKind, "ai"), ["ai_agent", "ai_workload"]);
+});
+
+test("inventory filters expose supported kinds before evidence exists", () => {
+  const kinds = inventoryFilterKinds("ai");
+  assert.ok(kinds.includes("ai_skill"));
+  assert.ok(kinds.includes("ai_agent"));
+  assert.ok(kinds.includes("mcp_server"));
 });
