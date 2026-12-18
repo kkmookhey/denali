@@ -36,6 +36,9 @@ import type {
   RuntimeDetectionDetail,
   RuntimeDetectionEvaluation,
   RuntimeDetectionSummary,
+  BehavioralRuntimeEvaluation,
+  BehavioralRuntimeJob,
+  BehavioralRuntimeStatus,
   RuntimeInvestigation,
   RuntimeInvestigationDetail,
   RuntimeInvestigationSummary,
@@ -718,6 +721,21 @@ export const api = {
   detections: () => request<{ items: RuntimeDetection[] }>("/v1/detections?limit=500"),
   detectionEvaluations: () =>
     request<{ items: RuntimeDetectionEvaluation[] }>("/v1/detections/evaluations"),
+  behavioralRuntimeStatus: () =>
+    request<BehavioralRuntimeStatus>("/v1/detections/behavior/status"),
+  behavioralRuntimeEvaluations: () =>
+    request<{ items: BehavioralRuntimeEvaluation[] }>(
+      "/v1/detections/behavior/evaluations?limit=100",
+    ),
+  startBehavioralRuntimeEvaluation: (windowHours = 24) =>
+    request<{ id: string; state: BehavioralRuntimeJob["state"]; created: boolean }>(
+      "/v1/detections/behavior/evaluations",
+      { method: "POST", body: JSON.stringify({ window_hours: windowHours }) },
+    ),
+  behavioralRuntimeJob: (id: string) =>
+    request<BehavioralRuntimeJob>(
+      `/v1/detections/behavior/evaluations/${encodeURIComponent(id)}`,
+    ),
   detection: (id: string) =>
     request<RuntimeDetectionDetail>(`/v1/detections/${id}`),
   createRuntimeResponse: (

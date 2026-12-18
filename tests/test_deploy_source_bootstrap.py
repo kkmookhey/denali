@@ -31,11 +31,15 @@ class App:
         return lambda function: function
 
 sys.modules['modal'] = SimpleNamespace(
-    Image=SimpleNamespace(debian_slim=lambda **kwargs: Image()),
+    Image=SimpleNamespace(debian_slim=lambda **kwargs: Image(),
+                          from_registry=lambda *args, **kwargs: Image()),
     Secret=SimpleNamespace(from_name=lambda *args, **kwargs: object(),
                            from_dict=lambda *args: object()),
+    Volume=SimpleNamespace(from_name=lambda *args, **kwargs: object()),
     App=lambda *args: App(), Period=lambda **kwargs: object(),
     asgi_app=lambda **kwargs: lambda function: function,
+    concurrent=lambda **kwargs: lambda function: function,
+    web_server=lambda **kwargs: lambda function: function,
 )
 module = runpy.run_path('modal_app.py')
 from denali import worker_limits
@@ -44,6 +48,7 @@ assert Path(worker_limits.__file__).resolve() == expected.resolve()
 assert module['VALIDATION_WORKER_TIMEOUT_SECONDS'] == 2400
 assert module['COLLECTION_WORKER_TIMEOUT_SECONDS'] == 2400
 assert module['VULNERABILITY_IMPORT_WORKER_TIMEOUT_SECONDS'] == 1200
+assert module['BEHAVIOR_WORKER_TIMEOUT_SECONDS'] == 1200
 """
 
 
