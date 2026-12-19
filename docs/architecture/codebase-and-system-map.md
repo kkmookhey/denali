@@ -220,7 +220,13 @@ The migration sequence is append-only:
 | `013`–`018` | Durable provider collection, vulnerability evidence, Google Workspace, and Azure Repos jobs. |
 | `019` | AWS AgentCore span/session fields, runtime collection jobs, and approval-gated manual response requests. |
 | `020` | Azure Foundry runtime scope and durable collection-job kind. |
-| `021` | Deferred same-tenant runtime-entity links after authoritative inventory arrives. |
+| `021`–`025` | Named capability-gateway governance, runtime-response, connection-job, connection-action, and vulnerability-import actions. |
+| `026` | Grant-bounded, two-admin resource-write remediation previews, execution, and reconciliation. |
+| `027`–`029` | Durable connection-onboarding workflows, repository onboarding context, and GitHub collection continuations. |
+| `030` | Deferred same-tenant runtime-entity links after authoritative inventory arrives. |
+| `031` | Azure Foundry project-scoped model references. |
+| `032` | Persistent runtime investigation cases, detection links, comments, and append-only history. |
+| `033` | Durable behavioral-runtime reasoning jobs, append-only evaluations, and exact activity/asset provenance. |
 
 Never edit an applied migration. Add a new numbered migration. `src/denali/store/db.py` runs each
 migration once under a transaction-scoped PostgreSQL advisory lock. Hosted API startup never
@@ -402,7 +408,10 @@ separately.
 - Azure Foundry runtime collection is production accepted. Exact project, agent, model-deployment,
   and declared-tool inventory is implemented but still needs hosted lifecycle acceptance; runtime
   execution identity remains dependent on a provider-native identifier being present in telemetry.
-- The Neon runtime role is not yet split to least privilege and restore operations are untested.
+- The Neon runtime and migration roles are split and the obsolete owner CRUD compatibility grant
+  has been removed. Managed backup/PITR inspection and a restore drill remain untested because the
+  current operator account lacks production-project access; see the
+  [P0 closeout](../product/p0-closeout-2026-09-17.md).
 - Entra sign-in logs depend on tenant licensing and retention; coverage must remain explicit.
 - The local Golden Path is reproducible by manifest and documented collection order, but not yet a
   one-command, secret-free hosted demo snapshot.

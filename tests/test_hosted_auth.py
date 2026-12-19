@@ -455,7 +455,13 @@ def test_clerk_verifies_both_signing_keys_even_with_legacy_modal_config(
     monkeypatch.setattr(httpx.Client, "get", get_keys)
     now = int(time.time())
 
-    def session(size: int, *, kid: int | None = None, **overrides: Any) -> Request:
+    def session(
+        size: int,
+        *,
+        kid: int | None = None,
+        category: str | None = "cl_B7d4PD111AAA",
+        **overrides: Any,
+    ) -> Request:
         claims = {
             "sub": "user_alpha",
             "sid": "sess_example",
@@ -464,14 +470,15 @@ def test_clerk_verifies_both_signing_keys_even_with_legacy_modal_config(
             "o": {"id": "org_alpha", "rol": "member"},
             **overrides,
         }
-        # Clerk SDK 7.3+ requires the issuer's session-token category header;
-        # older SDKs ignore it. Keep the synthetic JWT faithful to Clerk's
-        # current token contract instead of weakening production verification.
+        token_headers = {"kid": str(kid or size)}
+        if category is not None:
+            # Clerk marks session JWTs so the SDK can reject JWT-template tokens.
+            token_headers["cat"] = category
         token = jwt.encode(
             claims,
             keys[size],
             algorithm="RS256",
-            headers={"kid": str(kid or size), "cat": "cl_B7d4PD111AAA"},
+            headers=token_headers,
         )
         headers = [(b"authorization", f"Bearer {token}".encode())]
         return Request({"type": "http", "method": "GET", "path": "/", "headers": headers})
@@ -487,5 +494,7 @@ def test_clerk_verifies_both_signing_keys_even_with_legacy_modal_config(
     ):
         with pytest.raises(AuthenticationError):
             authenticator.authenticate(invalid)
+    with pytest.raises(AuthenticationError, match="TOKEN_TYPE_MISMATCH"):
+        authenticator.authenticate(session(3072, category=None))
     with pytest.raises(AuthorizationError, match="select an organization"):
         authenticator.authenticate(session(3072, o={}))
