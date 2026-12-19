@@ -226,6 +226,7 @@ The migration sequence is append-only:
 | `030` | Deferred same-tenant runtime-entity links after authoritative inventory arrives. |
 | `031` | Azure Foundry project-scoped model references. |
 | `032` | Persistent runtime investigation cases, detection links, comments, and append-only history. |
+| `033` | Durable behavioral-runtime reasoning jobs, append-only evaluations, and exact activity/asset provenance. |
 
 Never edit an applied migration. Add a new numbered migration. `src/denali/store/db.py` runs each
 migration once under a transaction-scoped PostgreSQL advisory lock. Hosted API startup never

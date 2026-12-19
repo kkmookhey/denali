@@ -182,6 +182,11 @@ def test_members_can_read_but_only_admins_can_mutate() -> None:
                 "justification": "Members cannot propose response actions.",
             },
         )
+        denied_behavior = client.post(
+            "/v1/detections/behavior/evaluations",
+            headers={"Authorization": "Bearer alpha-member"},
+            json={"window_hours": 24},
+        )
         allowed = client.patch(
             f"/v1/inventory/assets/{ASSET_ID}/governance",
             headers={"Authorization": "Bearer alpha-admin"},
@@ -191,6 +196,7 @@ def test_members_can_read_but_only_admins_can_mutate() -> None:
     assert read.status_code == 200
     assert denied.status_code == 403
     assert denied_response.status_code == 403
+    assert denied_behavior.status_code == 403
     assert allowed.status_code == 200
     assert repository.governance_updates == 1
 

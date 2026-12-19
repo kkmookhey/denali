@@ -40,13 +40,19 @@ def load_graph(monkeypatch, mode, *, publisher="false"):
             return decorate
 
     monkeypatch.setitem(sys.modules, "modal", SimpleNamespace(
-        Image=SimpleNamespace(debian_slim=lambda **_kwargs: Image()),
+        Image=SimpleNamespace(
+            debian_slim=lambda **_kwargs: Image(),
+            from_registry=lambda *_args, **_kwargs: Image(),
+        ),
         App=App, Secret=SimpleNamespace(
             from_name=lambda *args, **_kwargs: args,
             from_dict=lambda value: deepcopy(value),
         ),
+        Volume=SimpleNamespace(from_name=lambda *args, **_kwargs: args),
         Period=lambda **kwargs: kwargs,
         asgi_app=lambda **_kwargs: lambda function: function,
+        concurrent=lambda **_kwargs: lambda function: function,
+        web_server=lambda **_kwargs: lambda function: function,
     ))
     monkeypatch.setenv("DENALI_DEPLOYMENT_EXECUTION_MODE", mode)
     monkeypatch.setenv("DENALI_NATIVE_CONNECTION_SETTINGS_PUBLISH_ENABLED", publisher)
@@ -145,17 +151,60 @@ def test_standby_manual_and_duplicate_workers_never_claim_or_initialize_provider
     for _delivery in range(2):
         for name in (
             "validation_worker", "collection_worker", "vulnerability_import_worker",
+            "behavioral_runtime_worker",
             "resource_write_worker",
         ):
             assert graph[name](JOB) is None
         for name in (
             "_dispatch_validation", "_dispatch_collection", "_dispatch_vulnerability_import",
+            "_dispatch_behavioral_runtime",
             "_dispatch_resource_write",
         ):
             assert graph[name](JOB) is None
     graph["_queue_collection"](object(), "tenant", JOB, "github_source")
     graph["_queue_primary_collection"]("tenant", JOB, "aws")
     graph["_after_collection_succeeded"]("tenant", JOB, "aws_deployments", {})
+
+
+def test_successful_runtime_collection_dispatches_one_configured_behavior_job(monkeypatch):
+    monkeypatch.setenv("DENALI_BEHAVIOR_REASONER_URL", "https://reasoner.example")
+    monkeypatch.setenv("DENALI_BEHAVIOR_REASONER_TOKEN", "x" * 32)
+    monkeypatch.setenv("DENALI_DSN", "postgresql://synthetic")
+    graph = load_graph(monkeypatch, "active")
+    import denali.store.repository as store
+
+    calls = []
+
+    class Repository:
+        def evaluate_runtime_detections(self, tenant_id):
+            calls.append(("detections", tenant_id))
+
+        def evaluate_issues(self, tenant_id):
+            calls.append(("issues", tenant_id))
+
+        def create_runtime_behavior_job(self, tenant_id, *, window_hours, requested_by):
+            calls.append(("create", tenant_id, window_hours, requested_by))
+            return {"id": JOB}, True
+
+        def set_runtime_behavior_call_id(self, job_id, call_id):
+            calls.append(("dispatched", job_id, call_id))
+
+        def fail_runtime_behavior_job(self, *_args):
+            pytest.fail("configured worker dispatch should succeed")
+
+    monkeypatch.setattr(store, "PostgresInventoryRepository", lambda _dsn: Repository())
+    graph["_after_collection_succeeded"].__globals__["behavioral_runtime_worker"] = SimpleNamespace(
+        spawn=lambda job_id: SimpleNamespace(object_id=f"call:{job_id}")
+    )
+
+    graph["_after_collection_succeeded"]("tenant", "connection", "aws_agent_runtime", {})
+
+    assert calls == [
+        ("detections", "tenant"),
+        ("issues", "tenant"),
+        ("create", "tenant", 24, "system:runtime-collection"),
+        ("dispatched", JOB, f"call:{JOB}"),
+    ]
 
 
 @pytest.mark.parametrize("mode", ["standby", "draining", "canary"])
@@ -452,7 +501,8 @@ def test_hosted_api_honors_source_database_pin_before_any_database_access(monkey
 
 @pytest.mark.parametrize("name,arguments", [
     ("validation_worker", [JOB]), ("collection_worker", [JOB]),
-    ("vulnerability_import_worker", [JOB]), ("resource_write_worker", [JOB]),
+    ("vulnerability_import_worker", [JOB]), ("behavioral_runtime_worker", [JOB]),
+    ("resource_write_worker", [JOB]),
     ("resume_github_source_collections", []), ("schedule_aws_agent_runtime_collection", []),
     ("schedule_azure_agent_runtime_collection", []), ("native_connection_settings_tick", []),
     ("migration_runtime_safety", []), ("api", []),

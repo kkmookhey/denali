@@ -4,7 +4,7 @@
 
 Accepted and deployed for the invitation-only pilot on 2026-09-01. The last dated production
 migration record is through migration 020 on 2026-09-14; the repository's append-only schema now
-continues through migration 032. Capabilities backed by later migrations require the protected
+continues through migration 033. Capabilities backed by later migrations require the protected
 migration workflow and their own deployment and acceptance evidence before they are described as
 live. The web application, same-origin API proxy, Clerk Organization authorization, Modal API,
 durable connection-validation worker, durable provider-collection workers, and Neon system of
