@@ -478,9 +478,10 @@ def test_sensor_auth_mutations_fail_generically_without_identity_oracles(
     if mutation == "body_digest":
         request_body = body + b" "
     elif mutation == "signature":
-        headers["Authorization"] = headers["Authorization"][:-1] + (
-            "A" if headers["Authorization"][-1] != "A" else "B"
-        )
+        prefix, encoded_signature = headers["Authorization"].rsplit(".", 1)
+        signature = bytearray(base64.urlsafe_b64decode(encoded_signature + "=="))
+        signature[0] ^= 1
+        headers["Authorization"] = f"{prefix}.{_b64url(bytes(signature))}"
     elif mutation == "contract":
         request_body = _raw_upload_body(contract="openshell")
         headers = _upload_headers(request_body)
