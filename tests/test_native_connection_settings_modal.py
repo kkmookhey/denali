@@ -42,6 +42,24 @@ def test_dark_shared_origin_masks_stale_core_value_before_remote_reimport(monkey
     assert len(local["runtime_secrets"]) == len(remote["runtime_secrets"]) == 3
 
 
+def test_runtime_evidence_bucket_uses_existing_deploy_time_overlay(monkeypatch):
+    bucket = "denali-runtime-evidence-331145994818-us-east-1"
+    monkeypatch.setenv("DENALI_RUNTIME_EVIDENCE_BUCKET", bucket)
+    local = runpy.run_path(str(ROOT / "modal_app.py"))
+    assert local["shared_connections_config"]["DENALI_RUNTIME_EVIDENCE_BUCKET"] == bucket
+    assert len(local["runtime_secrets"]) == 3
+
+    for name, value in local["shared_connections_config"].items():
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    monkeypatch.delenv("DENALI_MODAL_APP_NAME", raising=False)
+    monkeypatch.setenv("MODAL_IS_REMOTE", "1")
+    monkeypatch.setenv("MODAL_ENVIRONMENT", "denali-prod")
+    remote = runpy.run_path(str(ROOT / "modal_app.py"))
+    assert remote["shared_connections_config"] == local["shared_connections_config"]
+    assert len(remote["runtime_secrets"]) == 3
+
+
 def test_local_deployment_cannot_enable_shared_bridge_from_runtime_variable(monkeypatch):
     monkeypatch.delenv("DENALI_MODAL_SHARED_CONNECTIONS_ORIGIN", raising=False)
     monkeypatch.delenv("MODAL_IS_REMOTE", raising=False)
@@ -206,6 +224,9 @@ def test_protected_workflows_keep_native_schedule_default_off(workflow):
     deploy = document["jobs"]["deploy"]
     assert deploy["env"]["DENALI_NATIVE_CONNECTION_SETTINGS_PUBLISH_ENABLED"] == (
         "${{ vars.DENALI_NATIVE_CONNECTION_SETTINGS_PUBLISH_ENABLED || 'false' }}"
+    )
+    assert deploy["env"]["DENALI_RUNTIME_EVIDENCE_BUCKET"] == (
+        "${{ vars.DENALI_RUNTIME_EVIDENCE_BUCKET }}"
     )
     assert "secrets.CLERK_SECRET_KEY" not in source
     assert "secrets.DENALI_NATIVE_CONNECTION_SETTINGS" not in source

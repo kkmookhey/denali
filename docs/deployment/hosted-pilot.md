@@ -179,6 +179,10 @@ encryption, exposes object checksums to `HeadObject`, and grants the Modal OIDC 
 lifecycle expiry as a backstop; PostgreSQL cleanup jobs remain the correctness mechanism. The
 presigned PUT binds content type, content length, cache control, AES256 encryption, and SHA-256.
 See [runtime evidence sensor protocol v1](../architecture/runtime-evidence-sensor-protocol-v1.md).
+Production supplies this non-secret bucket name from the protected GitHub `production`
+environment variable of the same name. The deploy script pins the reviewed production bucket
+and carries it through Modal's existing deploy-time configuration overlay; do not replace the
+opaque core Secret or mount another persistent Secret merely to change this identifier.
 
 The normal hosted path is automatic submission from a selected repository's default-branch
 deployment workflow. Give that job `id-token: write`, set the non-secret GitHub Actions repository

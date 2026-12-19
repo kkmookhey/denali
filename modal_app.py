@@ -80,6 +80,7 @@ shared_connections_origin = os.environ.get("DENALI_MODAL_SHARED_CONNECTIONS_ORIG
 if shared_connections_origin is None and os.environ.get("MODAL_IS_REMOTE") == "1":
     shared_connections_origin = os.environ.get("DENALI_PLATFORM_CONNECTIONS_ORIGIN")
 shared_connections_allowed_org_ids = os.environ.get("DENALI_PLATFORM_ALLOWED_CLERK_ORG_IDS")
+runtime_evidence_bucket = os.environ.get("DENALI_RUNTIME_EVIDENCE_BUCKET", "").strip()
 shared_connections_config = {
     **execution.runtime_configuration(),
     "DENALI_DEPLOYMENT_CORE_SECRET": SECRET_NAME,
@@ -94,6 +95,11 @@ shared_connections_config = {
     "DENALI_NATIVE_CONNECTION_SETTINGS_SOURCE": native_settings_source,
     "DENALI_NATIVE_CONNECTION_SETTINGS_ENVIRONMENT": native_settings_environment,
 }
+if runtime_evidence_bucket:
+    # The bucket name is reviewed public deployment configuration. Carry it in
+    # the existing deploy-time overlay so updating it never replaces the opaque
+    # core Secret or introduces another persistent Modal Secret.
+    shared_connections_config["DENALI_RUNTIME_EVIDENCE_BUCKET"] = runtime_evidence_bucket
 for native_setting_name in (
     "DENALI_NATIVE_CONNECTION_SETTINGS_ALLOWED_CLERK_ORG_IDS",
     "DENALI_NATIVE_CONNECTION_SETTINGS_ALLOWED_CONNECTION_IDS",

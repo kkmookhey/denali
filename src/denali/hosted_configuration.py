@@ -13,6 +13,7 @@ CONFIGURATION_REQUIREMENTS: dict[str, tuple[str, ...]] = {
         "CLERK_SECRET_KEY",
         "CLERK_AUTHORIZED_PARTIES",
     ),
+    "runtime_evidence": ("DENALI_RUNTIME_EVIDENCE_BUCKET",),
     "aws": (
         "DENALI_MODAL_AWS_ROLE_ARN",
         "DENALI_AWS_ONBOARDING_BUCKET",
