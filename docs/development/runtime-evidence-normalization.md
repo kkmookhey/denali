@@ -27,7 +27,11 @@ evaluation; REG-005 owns the atomic evaluation chain.
    links are attached to the server-owned binding and conflicting links fail closed. The existing
    OpenShell or runtime-sensor connector then normalizes the bundle under a hosted privacy profile:
    loss reasons are closed enums, finding prose is removed, sender identifiers are hashed where
-   identity is unnecessary, and coverage detail is synthesized rather than copied.
+   identity is unnecessary, and coverage detail is synthesized rather than copied. Activity and
+   finding identities are privacy-safe hashes of their stable source identities; the independent
+   record SHA-256 remains observation provenance so repeated identities can be compared safely.
+   A runtime sensor's canonical asset, scope, and activity entity always use the authenticated
+   server sensor UUID; the manifest's sender-controlled `sensor.uid` is never persisted.
 8. Every canonical evidence locator becomes a stable `runtime-evidence://receipts/...` locator.
    Evidence includes the receipt, sensor, sensor epoch, key/version, schema resolution, batch
    digest, sequence interval, source-observed interval, and server receipt time. It never includes
@@ -36,11 +40,18 @@ evaluation; REG-005 owns the atomic evaluation chain.
    checkpoint freshness, and cleanup scheduling commit in one PostgreSQL transaction under the
    live job-generation fence. Failure at any stage exposes none of the normalized evidence.
    Exact activity duplicates link the new receipt to the existing immutable event; reusing a
-   source identity with a different digest is a terminal integrity conflict.
+   source event identity with a different digest is a terminal integrity conflict. A stable
+   finding identity instead preserves its lifecycle while each changed observation remains in the
+   finding timeline. Publication also verifies that every batch run, stable locator, and embedded
+   provenance object exactly matches the active immutable receipt before the first write.
 10. Each Modal invocation makes exactly one normalization or cleanup attempt. PostgreSQL stores a
     due time with bounded exponential backoff; the reconciler dispatches only due jobs. Cleanup
     uses a separate 600-second lease around a 300-second worker timeout. S3 deletion is idempotent,
     and the object locator is cleared only after the current cleanup generation records success.
+11. Current inventory and finding snapshots are monotonic by `(server_received_at, receipt_id)`.
+    An older worker may still preserve an immutable activity or finding observation, but it cannot
+    overwrite, withdraw, revive, or manufacture current inventory state after a newer coverage
+    snapshot has committed.
 
 ## Failure and recovery truth
 
@@ -67,7 +78,10 @@ The REG-004 gate includes:
 - PostgreSQL generation fencing against a stale writer;
 - atomic rollback after injected inventory/activity/finding failures;
 - exact workload binding and signed capture-interval enforcement;
+- authenticated sensor identity replacing every sender-controlled sensor identity;
 - exact-duplicate receipt linkage and divergent source-identity rejection;
+- reverse-order finding lifecycle and inventory/prover reconciliation;
+- exact receipt run, locator, and provenance validation before atomic writes;
 - path escape, link, duplicate member, undeclared file, central-directory, and decompression-bound
   rejection before unbounded archive allocation;
 - hosted-profile canaries proving free-form finding and loss content is not persisted;

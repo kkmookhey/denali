@@ -23,6 +23,7 @@ from denali.api.runtime_evidence_worker import (
 from denali.store.repository import (
     RuntimeEvidenceClaimLost,
     RuntimeEvidenceObservationConflict,
+    RuntimeEvidenceProvenanceMismatch,
 )
 
 TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -39,11 +40,14 @@ def _runtime_sensor_archive(
     loss_signals: list[str] | None = None,
     workload_natural_key: str | None = None,
     canary: str | None = None,
+    metadata_uid: str = "network-1",
+    event_action: str = "allowed",
+    sensor_uid: str = "sensor-eiger-01",
 ) -> bytes:
     manifest = {
         "schema_version": 1,
         "sensor": {
-            "uid": "sensor-eiger-01",
+            "uid": sensor_uid,
             "name": canary or "Eiger runtime sensor",
             "type": "hybrid",
             "product_name": canary,
@@ -76,7 +80,7 @@ def _runtime_sensor_archive(
         "class_uid": 4001,
         "time_dt": "2026-12-19T18:00:01Z",
         "metadata": {
-            "uid": "network-1",
+            "uid": metadata_uid,
             "version": "1.5.0",
             "product": {"name": canary, "version": canary} if canary else {},
         },
@@ -84,7 +88,7 @@ def _runtime_sensor_archive(
         "actor": {"process": {"uid": "exec-1", "name": "/usr/bin/python3", "pid": 17}},
         "dst_endpoint": {"domain": "api.openai.com", "port": 443},
         "protocol_name": "tcp",
-        "action": "allowed",
+        "action": event_action,
         "class_name": canary,
         "activity_name": canary,
         "status_detail": canary,
@@ -111,6 +115,8 @@ def _openshell_archive(
     ended_at: str = "2026-12-19T18:00:05Z",
     loss_signals: list[str] | None = None,
     canary: str | None = None,
+    finding_uid: str = "openshell.policy.denied",
+    finding_status: str = "New",
 ) -> bytes:
     policy = b"""version: 1
 network_policies:
@@ -158,11 +164,11 @@ network_policies:
             "class_name": "Detection Finding",
             "severity_id": 4,
             "severity": "High",
-            "status": "New",
+            "status": finding_status,
             "time": 1_795_000_000_001,
             "container": {"uid": "sandbox-eiger", "name": "eiger-agent"},
             "finding_info": {
-                "uid": "openshell.policy.denied",
+                "uid": finding_uid,
                 "title": canary or "OpenShell denied a prohibited destination",
                 "desc": canary,
             },
@@ -286,13 +292,14 @@ class MemoryRepository:
         *,
         source_contract: str = "runtime_sensor",
         workload_natural_key: str | None = None,
+        sensor_id: str = SENSOR_ID,
     ):
         now = datetime(2026, 12, 19, 18, 0, 10, tzinfo=UTC)
         self.job: dict[str, Any] = {
             "id": "job-1",
             "tenant_id": TENANT_ID,
             "receipt_id": RECEIPT_ID,
-            "sensor_id": SENSOR_ID,
+            "sensor_id": sensor_id,
             "key_id": KEY_ID,
             "sensor_epoch": 1,
             "key_version": 2,
@@ -646,6 +653,95 @@ def test_hosted_profile_rejects_free_form_loss_and_drops_finding_free_text() -> 
     assert canary not in repr(repository.findings)
 
 
+def test_hosted_activity_identity_is_stable_across_observation_changes() -> None:
+    original = _runtime_sensor_archive(
+        metadata_uid="stable-network-event",
+        event_action="allowed",
+    )
+    repeated = _runtime_sensor_archive(
+        metadata_uid="stable-network-event",
+        event_action="allowed",
+    )
+    changed = _runtime_sensor_archive(
+        metadata_uid="stable-network-event",
+        event_action="denied",
+    )
+
+    records = []
+    for body in (original, repeated, changed):
+        repository = MemoryRepository(body)
+        assert run_durable_runtime_evidence_job(
+            repository, MemoryObjectStore(body), "job-1"
+        ) == "cleanup-1"
+        records.append(repository.activities[0].activities[0])
+
+    expected_uid = "runtime-event:" + hashlib.sha256(
+        b"stable-network-event"
+    ).hexdigest()
+    assert [record.source_uid for record in records] == [expected_uid] * 3
+    assert records[0].evidence.payload["record_sha256"] == records[1].evidence.payload[
+        "record_sha256"
+    ]
+    assert records[0].evidence.payload["record_sha256"] != records[2].evidence.payload[
+        "record_sha256"
+    ]
+
+
+def test_runtime_sensor_identity_is_server_bound_and_sender_uid_is_not_persisted() -> None:
+    sender_uid = "CANARY_SENDER_CONTROLLED_SENSOR_UID"
+    body = _runtime_sensor_archive(sensor_uid=sender_uid)
+    first_sensor_id = "11111111-1111-4111-8111-111111111111"
+    second_sensor_id = "66666666-6666-4666-8666-666666666666"
+    repositories = []
+
+    for sensor_id in (first_sensor_id, second_sensor_id):
+        repository = MemoryRepository(body, sensor_id=sensor_id)
+        assert run_durable_runtime_evidence_job(
+            repository, MemoryObjectStore(body), "job-1"
+        ) == "cleanup-1"
+        repositories.append(repository)
+
+    first_asset = repositories[0].inventory[0].assets[0]
+    second_asset = repositories[1].inventory[0].assets[0]
+    assert first_asset.asset.natural_key == f"runtime-sensor:{first_sensor_id}"
+    assert second_asset.asset.natural_key == f"runtime-sensor:{second_sensor_id}"
+    assert first_asset.asset != second_asset.asset
+    assert repositories[0].inventory[0].scope_key == first_asset.asset.natural_key
+    assert repositories[1].inventory[0].scope_key == second_asset.asset.natural_key
+    for repository in repositories:
+        assert sender_uid not in repr(repository.inventory)
+        assert sender_uid not in repr(repository.activities)
+
+
+def test_hosted_finding_identity_is_stable_across_lifecycle_changes() -> None:
+    opened = _openshell_archive(
+        finding_uid="stable-policy-finding",
+        finding_status="New",
+    )
+    resolved = _openshell_archive(
+        finding_uid="stable-policy-finding",
+        finding_status="Resolved",
+    )
+
+    records = []
+    for body in (opened, resolved):
+        repository = MemoryRepository(body, source_contract="openshell")
+        assert run_durable_runtime_evidence_job(
+            repository, MemoryObjectStore(body), "job-1"
+        ) == "cleanup-1"
+        records.append(repository.findings[0].findings[0])
+
+    expected_uid = "runtime-finding:" + hashlib.sha256(
+        b"stable-policy-finding"
+    ).hexdigest()
+    assert [record.source_uid for record in records] == [expected_uid] * 2
+    assert records[0].state.value == "open"
+    assert records[1].state.value == "resolved"
+    assert records[0].evidence.payload["record_sha256"] != records[1].evidence.payload[
+        "record_sha256"
+    ]
+
+
 def test_object_integrity_mismatch_is_terminal_and_not_availability() -> None:
     body = _runtime_sensor_archive()
     repository = MemoryRepository(body)
@@ -744,6 +840,21 @@ def test_divergent_source_uid_is_a_terminal_integrity_failure() -> None:
         repository, MemoryObjectStore(body), "job-1"
     ) is None
     assert repository.failures == [("source_uid_conflict", False)]
+    assert repository.cleanup["state"] == "queued"
+
+
+def test_receipt_provenance_mismatch_is_a_terminal_integrity_failure() -> None:
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body)
+
+    def mismatch(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeEvidenceProvenanceMismatch("private mismatch detail")
+
+    repository.publish_runtime_evidence_job = mismatch  # type: ignore[method-assign]
+    assert run_durable_runtime_evidence_job(
+        repository, MemoryObjectStore(body), "job-1"
+    ) is None
+    assert repository.failures == [("receipt_provenance_mismatch", False)]
     assert repository.cleanup["state"] == "queued"
 
 

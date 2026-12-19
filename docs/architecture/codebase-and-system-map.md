@@ -159,9 +159,10 @@ Hosted OpenShell and runtime-sensor receipts use the same durable boundary throu
 `src/denali/api/runtime_evidence_worker.py` and migrations `034_runtime_evidence_gateway.sql` and
 `036_runtime_evidence_normalization_hardening.sql`. Only a job UUID crosses Modal dispatch;
 atomic generation-fenced publication, preflight-bounded ZIP extraction, exact binding and interval
-checks, receipt-to-activity provenance, paced stale-lease recovery, and a separately leased
-object-cleanup job make normalization restart-safe without turning receipt into a detection or
-safety conclusion.
+checks, authenticated sensor identity replacement, exact receipt provenance validation, monotonic
+out-of-order reconciliation, receipt-to-activity provenance, paced stale-lease recovery, and a
+separately leased object-cleanup job make normalization restart-safe without turning receipt into
+a detection or safety conclusion.
 
 ## Connector and importer inventory
 

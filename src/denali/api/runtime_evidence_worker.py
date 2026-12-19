@@ -46,6 +46,7 @@ from denali.domain import (
 from denali.store.repository import (
     RuntimeEvidenceClaimLost,
     RuntimeEvidenceObservationConflict,
+    RuntimeEvidenceProvenanceMismatch,
 )
 from denali.worker_limits import (
     RUNTIME_EVIDENCE_CLEANUP_WORKER_LEASE_SECONDS,
@@ -68,6 +69,7 @@ _PERMANENT_FAILURE_CODES = frozenset(
         "normalization_failed",
         "object_integrity_mismatch",
         "privacy_boundary_violation",
+        "receipt_provenance_mismatch",
         "receipt_interval_mismatch",
         "schema_unsupported",
         "source_uid_conflict",
@@ -238,6 +240,8 @@ def run_durable_runtime_evidence_job(
         return None
     except RuntimeEvidenceObservationConflict:
         error_code = "source_uid_conflict"
+    except RuntimeEvidenceProvenanceMismatch:
+        error_code = "receipt_provenance_mismatch"
     except RuntimeEvidenceWorkerFailure as error:
         error_code = error.code
     except Exception as error:  # storage/database/runtime failure, never source text
@@ -727,10 +731,20 @@ def _apply_hosted_privacy_profile(
     source_contract = str(job["source_contract"])
     sensor_name = job.get("sensor_display_name")
 
-    def coverage(items):
+    sensor_id = str(job.get("sensor_id", ""))
+    if not sensor_id:
+        raise RuntimeEvidenceWorkerFailure("privacy_boundary_violation")
+    canonical_sensor_ref = AssetRef(
+        AssetKind.RUNTIME_SENSOR,
+        f"runtime-sensor:{sensor_id}",
+    )
+    canonical_sensor_scope = canonical_sensor_ref.natural_key
+
+    def coverage(items, *, bind_sensor_scope: bool = False):
         return tuple(
             replace(
                 item,
+                scope=canonical_sensor_scope if bind_sensor_scope else item.scope,
                 detail=(
                     None
                     if item.state is CoverageState.COMPLETE
@@ -743,10 +757,23 @@ def _apply_hosted_privacy_profile(
     inventory_assets = []
     for assertion in normalized.inventory.assets:
         attributes = dict(assertion.attributes)
+        asset = assertion.asset
+        assertion_evidence = assertion.evidence
         if source_contract == "runtime_sensor":
             attributes.pop("capture_source", None)
             attributes.pop("product_name", None)
             attributes.pop("product_version", None)
+            if asset.kind is AssetKind.RUNTIME_SENSOR:
+                asset = canonical_sensor_ref
+                payload = dict(assertion_evidence.payload)
+                assertion_evidence = replace(
+                    assertion_evidence,
+                    payload={
+                        key: payload[key]
+                        for key in ("schema_version", "sha256")
+                        if key in payload
+                    },
+                )
             display_name = (
                 str(sensor_name)
                 if isinstance(sensor_name, str) and sensor_name.strip()
@@ -762,8 +789,33 @@ def _apply_hosted_privacy_profile(
                 else "OpenShell workload"
             )
         inventory_assets.append(
-            replace(assertion, display_name=display_name, attributes=attributes)
+            replace(
+                assertion,
+                asset=asset,
+                display_name=display_name,
+                evidence=assertion_evidence,
+                attributes=attributes,
+            )
         )
+
+    inventory_relationships = tuple(
+        replace(
+            relationship,
+            source=(
+                canonical_sensor_ref
+                if source_contract == "runtime_sensor"
+                and relationship.source.kind is AssetKind.RUNTIME_SENSOR
+                else relationship.source
+            ),
+            target=(
+                canonical_sensor_ref
+                if source_contract == "runtime_sensor"
+                and relationship.target.kind is AssetKind.RUNTIME_SENSOR
+                else relationship.target
+            ),
+        )
+        for relationship in normalized.inventory.relationships
+    )
 
     activity_records = []
     allowed_activity_attributes = {
@@ -798,22 +850,52 @@ def _apply_hosted_privacy_profile(
             for key in ("class_uid", "file_sha256", "record_sha256")
             if key in payload
         }
-        safe_entities = tuple(
-            replace(
-                entity,
-                display_name=(
-                    entity.external_uid
-                    if entity.role in {ActivityEntityRole.RESOURCE, ActivityEntityRole.WORKLOAD}
-                    else None
-                ),
+        safe_entities = []
+        for entity in activity.entities:
+            if (
+                source_contract == "runtime_sensor"
+                and entity.asset is not None
+                and entity.asset.kind is AssetKind.RUNTIME_SENSOR
+            ):
+                safe_entities.append(
+                    replace(
+                        entity,
+                        external_uid=canonical_sensor_scope,
+                        display_name=(
+                            str(sensor_name)
+                            if isinstance(sensor_name, str) and sensor_name.strip()
+                            else "Runtime evidence sensor"
+                        ),
+                        asset=canonical_sensor_ref,
+                    )
+                )
+                continue
+            external_uid = entity.external_uid
+            if source_contract == "runtime_sensor" and entity.role is ActivityEntityRole.ACTOR:
+                external_uid = (
+                    "runtime-actor:"
+                    + hashlib.sha256(entity.external_uid.encode()).hexdigest()
+                )
+            safe_entities.append(
+                replace(
+                    entity,
+                    external_uid=external_uid,
+                    display_name=(
+                        external_uid
+                        if entity.role
+                        in {ActivityEntityRole.RESOURCE, ActivityEntityRole.WORKLOAD}
+                        else None
+                    ),
+                )
             )
-            for entity in activity.entities
-        )
         class_uid = safe_payload.get("class_uid", 0)
         activity_records.append(
             replace(
                 activity,
-                source_uid=f"runtime-event:{record_digest}",
+                source_uid=(
+                    "runtime-event:"
+                    + hashlib.sha256(activity.source_uid.encode()).hexdigest()
+                ),
                 title=f"{source_contract.replace('_', ' ').title()} OCSF activity {class_uid}",
                 session_uid=_opaque_identifier("session", activity.session_uid),
                 trace_uid=_opaque_identifier("trace", activity.trace_uid),
@@ -822,7 +904,7 @@ def _apply_hosted_privacy_profile(
                     "span", activity.parent_span_uid
                 ),
                 evidence=replace(activity.evidence, payload=safe_payload),
-                entities=safe_entities,
+                entities=tuple(safe_entities),
                 attributes={
                     key: value
                     for key, value in dict(activity.attributes).items()
@@ -843,7 +925,10 @@ def _apply_hosted_privacy_profile(
             sanitized.append(
                 replace(
                     finding,
-                    source_uid=f"runtime-finding:{digest}",
+                    source_uid=(
+                        "runtime-finding:"
+                        + hashlib.sha256(finding.source_uid.encode()).hexdigest()
+                    ),
                     rule_uid=f"runtime-rule:{hashlib.sha256(finding.rule_uid.encode()).hexdigest()}",
                     title=f"OpenShell OCSF finding {class_uid}",
                     description=None,
@@ -873,12 +958,29 @@ def _apply_hosted_privacy_profile(
     return _NormalizedEvidence(
         replace(
             normalized.inventory,
-            coverage=coverage(normalized.inventory.coverage),
+            scope_key=(
+                canonical_sensor_scope
+                if source_contract == "runtime_sensor"
+                else normalized.inventory.scope_key
+            ),
+            coverage=coverage(
+                normalized.inventory.coverage,
+                bind_sensor_scope=source_contract == "runtime_sensor",
+            ),
             assets=tuple(inventory_assets),
+            relationships=inventory_relationships,
         ),
         replace(
             normalized.activity,
-            coverage=coverage(normalized.activity.coverage),
+            scope_key=(
+                canonical_sensor_scope
+                if source_contract == "runtime_sensor"
+                else normalized.activity.scope_key
+            ),
+            coverage=coverage(
+                normalized.activity.coverage,
+                bind_sensor_scope=source_contract == "runtime_sensor",
+            ),
             activities=tuple(activity_records),
         ),
         findings,

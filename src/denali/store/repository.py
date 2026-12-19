@@ -139,6 +139,7 @@ _RUNTIME_EVIDENCE_ERROR_SUMMARIES = {
     "object_integrity_mismatch": "The staged object did not match its accepted receipt.",
     "object_unavailable": "The private evidence object was unavailable.",
     "privacy_boundary_violation": "The evidence bundle crossed the metadata privacy boundary.",
+    "receipt_provenance_mismatch": "Canonical evidence did not match its immutable receipt.",
     "receipt_interval_mismatch": "The bundle interval did not match its signed receipt.",
     "schema_unsupported": "The evidence schema version is unsupported.",
     "source_uid_conflict": "A source identifier conflicted with prior immutable evidence.",
@@ -165,6 +166,10 @@ class RuntimeEvidenceClaimLost(RuntimeError):
 
 class RuntimeEvidenceObservationConflict(RuntimeError):
     """One immutable source UID was reused for different runtime evidence."""
+
+
+class RuntimeEvidenceProvenanceMismatch(RuntimeError):
+    """Canonical evidence did not retain the exact active receipt provenance."""
 
 
 def _runtime_evidence_retry_seconds(attempt_count: int, *, cleanup: bool = False) -> int:
@@ -606,10 +611,21 @@ class PostgresInventoryRepository:
         job_id, attempt_count = self._runtime_evidence_claim
         current = connection.execute(
             """
-            SELECT job.receipt_id, receipt.sensor_id, receipt.sensor_epoch
+            SELECT job.receipt_id, receipt.sensor_id, receipt.sensor_epoch,
+                   receipt.key_id, sensor_key.key_version,
+                   receipt.source_contract, receipt.requested_schema_version,
+                   receipt.resolved_schema_version, receipt.batch_digest,
+                   receipt.sequence_start, receipt.sequence_end,
+                   receipt.source_observed_started_at,
+                   receipt.source_observed_ended_at,
+                   receipt.server_received_at
             FROM runtime_evidence_normalization_job job
             JOIN runtime_evidence_receipt receipt
               ON receipt.tenant_id = job.tenant_id AND receipt.id = job.receipt_id
+            JOIN runtime_sensor_key sensor_key
+              ON sensor_key.tenant_id = receipt.tenant_id
+             AND sensor_key.sensor_id = receipt.sensor_id
+             AND sensor_key.id = receipt.key_id
             WHERE job.id = %s::uuid AND job.tenant_id = %s::uuid
               AND job.state = 'running' AND job.attempt_count = %s
               AND job.lease_expires_at > now()
@@ -748,8 +764,16 @@ class PostgresInventoryRepository:
         batch: InventoryBatch,
     ) -> dict[str, int]:
         self._insert_run(connection, tenant_id, batch)
+        current_planes = self._current_inventory_planes(
+            connection,
+            tenant_id,
+            batch,
+        )
         asset_ids: dict[AssetRef, str] = {}
+        persisted_assets = 0
         for assertion in batch.assets:
+            if assertion.coverage_plane not in current_planes:
+                continue
             asset_id = self._ensure_asset(
                 connection,
                 tenant_id,
@@ -758,8 +782,12 @@ class PostgresInventoryRepository:
             )
             asset_ids[assertion.asset] = asset_id
             self._upsert_asset_assertion(connection, tenant_id, batch, asset_id, assertion)
+            persisted_assets += 1
 
+        persisted_relationships = 0
         for assertion in batch.relationships:
+            if assertion.coverage_plane not in current_planes:
+                continue
             source_id = asset_ids.get(assertion.source)
             if source_id is None:
                 source_id = self._ensure_asset(
@@ -788,11 +816,15 @@ class PostgresInventoryRepository:
                 principal_id,
                 agent_id,
             )
+            persisted_relationships += 1
 
         withdrawn_assets = 0
         withdrawn_relationships = 0
         for coverage in batch.coverage:
-            if coverage.state is not CoverageState.COMPLETE:
+            if (
+                coverage.state is not CoverageState.COMPLETE
+                or coverage.plane not in current_planes
+            ):
                 continue
             withdrawn_assets += self._withdraw_missing_assets(
                 connection, tenant_id, batch, coverage.plane
@@ -805,11 +837,45 @@ class PostgresInventoryRepository:
         self._refresh_vulnerability_asset_links(connection, tenant_id)
         self._refresh_activity_entity_asset_links(connection, tenant_id)
         return {
-            "assets": len(batch.assets),
-            "relationships": len(batch.relationships),
+            "assets": persisted_assets,
+            "relationships": persisted_relationships,
             "withdrawn_assets": withdrawn_assets,
             "withdrawn_relationships": withdrawn_relationships,
         }
+
+    @staticmethod
+    def _current_inventory_planes(
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        batch: InventoryBatch,
+    ) -> set[str]:
+        current: set[str] = set()
+        for coverage in batch.coverage:
+            newer = connection.execute(
+                """
+                SELECT 1
+                FROM collection_coverage
+                WHERE tenant_id = %s::uuid
+                  AND connector_id = %s
+                  AND connection_id = %s
+                  AND plane = %s
+                  AND scope = %s
+                  AND (collected_at, run_id) > (%s, %s)
+                LIMIT 1
+                """,
+                (
+                    tenant_id,
+                    batch.connector_id,
+                    batch.connection_id,
+                    coverage.plane,
+                    coverage.scope,
+                    batch.collected_at,
+                    batch.run_id,
+                ),
+            ).fetchone()
+            if newer is None:
+                current.add(coverage.plane)
+        return current
 
     def ingest_findings(self, tenant_id: str, batch: FindingBatch) -> dict[str, int]:
         """Persist finding observations without manufacturing inventory assets."""
@@ -834,25 +900,26 @@ class PostgresInventoryRepository:
                 connection, tenant_id, batch, finding
             ):
                 continue
-            finding_id = self._upsert_finding(
+            finding_id, current_updated = self._upsert_finding(
                 connection,
                 tenant_id,
                 batch,
                 finding,
             )
             persisted_findings += 1
-            self._replace_finding_resources(
-                connection,
-                tenant_id,
-                finding_id,
-                finding,
-            )
-            self._replace_finding_compliance(
-                connection,
-                tenant_id,
-                finding_id,
-                finding,
-            )
+            if current_updated:
+                self._replace_finding_resources(
+                    connection,
+                    tenant_id,
+                    finding_id,
+                    finding,
+                )
+                self._replace_finding_compliance(
+                    connection,
+                    tenant_id,
+                    finding_id,
+                    finding,
+                )
             self._insert_finding_observation(
                 connection,
                 tenant_id,
@@ -875,6 +942,7 @@ class PostgresInventoryRepository:
                   AND connection_id = %s
                   AND scope_key = %s
                   AND last_observed_run_id <> %s
+                  AND (last_seen_at, last_observed_run_id) < (%s, %s)
                   AND state IN ('open', 'unknown')
                 """,
                 (
@@ -883,6 +951,8 @@ class PostgresInventoryRepository:
                     batch.connector_id,
                     batch.connection_id,
                     batch.scope_key,
+                    batch.run_id,
+                    batch.collected_at,
                     batch.run_id,
                 ),
             )
@@ -7694,7 +7764,7 @@ class PostgresInventoryRepository:
         intent_id: str,
         *,
         reason: str,
-    ) -> str:
+    ) -> tuple[str, bool]:
         row = connection.execute(
             """
             INSERT INTO runtime_evidence_object_cleanup_job
@@ -8134,6 +8204,7 @@ class PostgresInventoryRepository:
                 claim = scoped._assert_runtime_evidence_claim(
                     connection, tenant_id, inventory.connection_id
                 )
+                scoped._assert_runtime_evidence_batch_provenance(claim, batches)
                 _lock_tenant_evidence_mutation(connection, tenant_id)
                 inventory_result = scoped._ingest_inventory_with_connection(
                     connection, tenant_id, inventory
@@ -8163,6 +8234,52 @@ class PostgresInventoryRepository:
                     job_id,
                     persisted,
                     attempt_count=attempt_count,
+                )
+
+    @staticmethod
+    def _assert_runtime_evidence_batch_provenance(claim: Any, batches: tuple[Any, ...]) -> None:
+        expected_run_id = f"runtime-evidence:{claim['receipt_id']}"
+        if any(batch.run_id != expected_run_id for batch in batches):
+            raise RuntimeEvidenceProvenanceMismatch(
+                "runtime evidence batch run does not match the active receipt"
+            )
+        expected = {
+            "receipt_id": str(claim["receipt_id"]),
+            "sensor_id": str(claim["sensor_id"]),
+            "sensor_epoch": int(claim["sensor_epoch"]),
+            "key_id": str(claim["key_id"]),
+            "key_version": int(claim["key_version"]),
+            "source_contract": str(claim["source_contract"]),
+            "requested_schema_version": str(claim["requested_schema_version"]),
+            "resolved_schema_version": str(claim["resolved_schema_version"]),
+            "batch_digest": str(claim["batch_digest"]),
+            "sequence_start": int(claim["sequence_start"]),
+            "sequence_end": int(claim["sequence_end"]),
+            "source_observed_started_at": claim[
+                "source_observed_started_at"
+            ].isoformat(),
+            "source_observed_ended_at": claim["source_observed_ended_at"].isoformat(),
+            "server_received_at": claim["server_received_at"].isoformat(),
+        }
+        expected_locator_prefix = (
+            f"runtime-evidence://receipts/{claim['receipt_id']}/"
+        )
+        evidence_values = [
+            *(item.evidence for item in batches[0].assets),
+            *(item.evidence for item in batches[0].relationships),
+            *(item.evidence for item in batches[1].activities),
+        ]
+        if len(batches) == 3:
+            evidence_values.extend(item.evidence for item in batches[2].findings)
+        for evidence in evidence_values:
+            provenance = evidence.payload.get("runtime_receipt")
+            if (
+                not isinstance(provenance, dict)
+                or provenance != expected
+                or not evidence.locator.startswith(expected_locator_prefix)
+            ):
+                raise RuntimeEvidenceProvenanceMismatch(
+                    "canonical evidence provenance does not match the active receipt"
                 )
 
     def _complete_runtime_evidence_job_with_connection(
@@ -10802,7 +10919,9 @@ class PostgresInventoryRepository:
               resolution_reason = EXCLUDED.resolution_reason,
               last_seen_at = EXCLUDED.last_seen_at,
               last_observed_run_id = EXCLUDED.last_observed_run_id
-            RETURNING id
+            WHERE (finding.last_seen_at, finding.last_observed_run_id)
+                <= (EXCLUDED.last_seen_at, EXCLUDED.last_observed_run_id)
+            RETURNING id, true AS current_updated
             """,
             (
                 tenant_id,
@@ -10831,7 +10950,24 @@ class PostgresInventoryRepository:
                 batch.run_id,
             ),
         ).fetchone()
-        return str(row["id"])
+        if row is not None:
+            return str(row["id"]), bool(row["current_updated"])
+        current = connection.execute(
+            """
+            SELECT id FROM finding
+            WHERE tenant_id = %s::uuid AND connector_id = %s
+              AND connection_id = %s AND source_uid = %s
+            """,
+            (
+                tenant_id,
+                batch.connector_id,
+                batch.connection_id,
+                finding.source_uid,
+            ),
+        ).fetchone()
+        if current is None:
+            raise RuntimeError("finding identity disappeared during monotonic upsert")
+        return str(current["id"]), False
 
     @staticmethod
     def _replace_finding_resources(
@@ -11330,6 +11466,8 @@ class PostgresInventoryRepository:
                           last_seen_at = EXCLUDED.last_seen_at,
                           last_observed_run_id = EXCLUDED.last_observed_run_id,
                           withdrawn_at = NULL
+            WHERE (asset_assertion.last_seen_at, asset_assertion.last_observed_run_id)
+                <= (EXCLUDED.last_seen_at, EXCLUDED.last_observed_run_id)
             """,
             (
                 tenant_id,
@@ -11381,6 +11519,10 @@ class PostgresInventoryRepository:
                           last_seen_at = EXCLUDED.last_seen_at,
                           last_observed_run_id = EXCLUDED.last_observed_run_id,
                           withdrawn_at = NULL
+            WHERE (
+                    relationship_assertion.last_seen_at,
+                    relationship_assertion.last_observed_run_id
+                  ) <= (EXCLUDED.last_seen_at, EXCLUDED.last_observed_run_id)
             """,
             (
                 tenant_id,
@@ -11415,6 +11557,7 @@ class PostgresInventoryRepository:
             WHERE tenant_id = %s::uuid AND connector_id = %s AND connection_id = %s
               AND scope_key = %s AND coverage_plane = %s AND withdrawn_at IS NULL
               AND last_observed_run_id <> %s
+              AND (last_seen_at, last_observed_run_id) < (%s, %s)
             """,
             (
                 batch.collected_at,
@@ -11423,6 +11566,8 @@ class PostgresInventoryRepository:
                 batch.connection_id,
                 batch.scope_key,
                 plane,
+                batch.run_id,
+                batch.collected_at,
                 batch.run_id,
             ),
         )
@@ -11439,6 +11584,7 @@ class PostgresInventoryRepository:
             WHERE tenant_id = %s::uuid AND connector_id = %s AND connection_id = %s
               AND scope_key = %s AND coverage_plane = %s AND withdrawn_at IS NULL
               AND last_observed_run_id <> %s
+              AND (last_seen_at, last_observed_run_id) < (%s, %s)
             """,
             (
                 batch.collected_at,
@@ -11447,6 +11593,8 @@ class PostgresInventoryRepository:
                 batch.connection_id,
                 batch.scope_key,
                 plane,
+                batch.run_id,
+                batch.collected_at,
                 batch.run_id,
             ),
         )

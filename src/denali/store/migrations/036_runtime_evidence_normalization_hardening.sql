@@ -17,7 +17,8 @@ CREATE INDEX runtime_evidence_cleanup_claim_idx
     WHERE state IN ('queued', 'running');
 
 ALTER TABLE activity_event
-    ADD CONSTRAINT activity_event_tenant_id_unique UNIQUE (tenant_id, id);
+    ADD CONSTRAINT activity_event_tenant_id_unique
+    UNIQUE USING INDEX activity_event_tenant_id_id_idx;
 
 CREATE TABLE runtime_evidence_activity_link (
     tenant_id uuid NOT NULL,

@@ -2,7 +2,7 @@
   "version": 1,
   "product": "denali",
   "change": "no_external_change",
-  "reason": "Implement the internal REG-004 worker path that normalizes already authenticated runtime-evidence receipts under durable leases, atomic fenced publication, paced retries, bounded archive parsing, complete receipt provenance, and idempotent object cleanup. Migration 036 adds internal retry scheduling and immutable receipt-to-activity linkage. It adds no browser operation, generic capability, CLI command, MCP tool, provider permission, or authentication scope.",
+  "reason": "Implement the internal REG-004 worker path that normalizes already authenticated runtime-evidence receipts under durable leases, server-bound sensor identity, monotonic out-of-order reconciliation, atomic fenced publication, paced retries, bounded archive parsing, exact receipt provenance, and idempotent object cleanup. Migration 036 adds internal retry scheduling and immutable receipt-to-activity linkage by attaching the existing tenant/activity unique index as a metadata-only constraint. It adds no browser operation, generic capability, CLI command, MCP tool, provider permission, or authentication scope.",
   "capabilities": [],
   "contract_files": [],
   "documentation_files": [],
