@@ -137,18 +137,18 @@ runtime-sensor normalizer. Ingest remains tenant-scoped and preserves the source
 digest, sensor/key version, schema version, sequence interval, observed interval, and server
 receipt time.
 
-REG-004 implements this boundary with generation-fenced evidence transactions, receipt-stable run
-identities, hostile-ZIP and undeclared-file rejection, a separately leased idempotent object-cleanup
-worker, and a one-minute durable redispatch reconciler. The operational contract and failure states
-are documented in
+REG-004 implements this boundary with one atomic generation-fenced publication transaction,
+receipt-stable identities and links, preflight-bounded hostile-ZIP and undeclared-file rejection,
+paced durable retries, a separately leased idempotent object-cleanup worker, and a one-minute
+redispatch reconciler. The operational contract and failure states are documented in
 [runtime evidence normalization and cleanup](../development/runtime-evidence-normalization.md).
 
-Successful normalization durably schedules issue and deterministic detection evaluation exactly
-once. The reviewed behavioral reasoner is optional and may create a review candidate only. Its
-unavailability, abstention, unsupported domain, or inconclusive verdict remains explicit coverage
-and cannot block deterministic conclusions. Failure, timeout, retry, stale lease, and worker
-replacement use bounded attempts and fenced completion. A terminal normalization failure retains
-the receipt and incomplete coverage while deleting the transient payload.
+REG-004 deliberately ends successful normalization with `evaluation_state=not_requested`; REG-005
+will durably schedule issue and deterministic detection evaluation exactly once. The reviewed
+behavioral reasoner remains optional and may create a review candidate only. Failure, timeout,
+retry, stale lease, and worker replacement use one attempt per invocation, durable exponential
+backoff, and fenced atomic publication. A terminal normalization failure retains the receipt and
+incomplete coverage while deleting the transient payload.
 
 ### Persistence contract
 

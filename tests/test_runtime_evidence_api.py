@@ -644,7 +644,10 @@ def test_sensor_route_bypasses_clerk_only_for_exact_machine_path() -> None:
 def test_s3_adapter_binds_checksum_length_type_encryption_cache_and_download(
     tmp_path: Path,
 ) -> None:
-    from denali.api.runtime_evidence import S3RuntimeEvidenceObjectStore
+    from denali.api.runtime_evidence import (
+        RuntimeEvidenceObjectIntegrityError,
+        S3RuntimeEvidenceObjectStore,
+    )
 
     class S3:
         generated: dict[str, Any] | None = None
@@ -697,6 +700,17 @@ def test_s3_adapter_binds_checksum_length_type_encryption_cache_and_download(
         expected_sha256=client.digest,
     )
     assert destination.read_bytes() == client.body
+
+    client.body = b"b" * 1024
+    mismatched = tmp_path / "mismatched.zip"
+    with pytest.raises(RuntimeEvidenceObjectIntegrityError):
+        store.download_object(
+            object_key=object_key,
+            destination=mismatched,
+            expected_bytes=1024,
+            expected_sha256=client.digest,
+        )
+    assert not mismatched.exists()
 
 
 def test_protocol_rejects_noncanonical_uuid_and_base64url() -> None:

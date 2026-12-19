@@ -11,9 +11,22 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 
-from denali.domain import Coverage, CoverageState, InventoryBatch
+from denali.domain import (
+    ActivityBatch,
+    ActivityCategory,
+    ActivityOutcome,
+    ActivityRecord,
+    Coverage,
+    CoverageState,
+    Evidence,
+    InventoryBatch,
+)
 from denali.store.db import migrate
-from denali.store.repository import PostgresInventoryRepository, RuntimeEvidenceClaimLost
+from denali.store.repository import (
+    PostgresInventoryRepository,
+    RuntimeEvidenceClaimLost,
+    RuntimeEvidenceObservationConflict,
+)
 
 DSN = os.environ.get("DENALI_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="DENALI_TEST_DSN is not set")
@@ -733,6 +746,26 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
         attempt_count=int(cleanup["attempt_count"]),
         error_code="object_delete_failed",
     )
+    assert repository.claim_runtime_evidence_cleanup_job(
+        cleanup_job_id, lease_seconds=60
+    ) is None
+    with psycopg.connect(DSN) as connection:
+        available_at = connection.execute(
+            """
+            SELECT available_at FROM runtime_evidence_object_cleanup_job
+            WHERE id = %s::uuid
+            """,
+            (cleanup_job_id,),
+        ).fetchone()[0]
+        assert available_at > datetime.now(UTC)
+        connection.execute(
+            """
+            UPDATE runtime_evidence_object_cleanup_job
+            SET available_at = now() - interval '1 second'
+            WHERE id = %s::uuid
+            """,
+            (cleanup_job_id,),
+        )
     retried_cleanup = repository.claim_runtime_evidence_cleanup_job(
         cleanup_job_id, lease_seconds=60
     )
@@ -809,6 +842,18 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
     assert {str(item["id"]): item["state"] for item in cleanup_reconciled}[
         teardown_cleanup_id
     ] == "queued"
+    assert repository.claim_runtime_evidence_cleanup_job(
+        teardown_cleanup_id, lease_seconds=60
+    ) is None
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            """
+            UPDATE runtime_evidence_object_cleanup_job
+            SET available_at = now() - interval '1 second'
+            WHERE id = %s::uuid
+            """,
+            (teardown_cleanup_id,),
+        )
     teardown_cleanup_second = repository.claim_runtime_evidence_cleanup_job(
         teardown_cleanup_id, lease_seconds=60
     )
@@ -1608,6 +1653,28 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
         )
         is None
     )
+    reconciled = repository.reconcile_runtime_evidence_jobs(limit=10)
+    assert reconciled == [
+        {"id": uuid.UUID(job_id), "state": "queued", "cleanup_job_id": None}
+    ]
+    assert repository.claim_runtime_evidence_job(job_id, lease_seconds=60) is None
+    with psycopg.connect(DSN) as connection:
+        available_at = connection.execute(
+            """
+            SELECT available_at FROM runtime_evidence_normalization_job
+            WHERE id = %s::uuid
+            """,
+            (job_id,),
+        ).fetchone()[0]
+        assert available_at > datetime.now(UTC)
+        connection.execute(
+            """
+            UPDATE runtime_evidence_normalization_job
+            SET available_at = now() - interval '1 second'
+            WHERE id = %s::uuid
+            """,
+            (job_id,),
+        )
     reclaimed = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
     assert reclaimed is not None and reclaimed["attempt_count"] == 2
     with pytest.raises(RuntimeEvidenceClaimLost, match="no longer current"):
@@ -1730,3 +1797,205 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
         generation=int(completed_cleanup["generation"]),
         attempt_count=int(completed_cleanup["attempt_count"]),
     )
+
+
+def _runtime_publish_batches(
+    connection_id: str, run_id: str, record_digest: str
+) -> tuple[InventoryBatch, ActivityBatch]:
+    now = datetime.now(UTC)
+    inventory = InventoryBatch(
+        connector_id="test.runtime-evidence.atomic.inventory",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="runtime-evidence-atomic",
+        collected_at=now,
+        coverage=(
+            Coverage(
+                "runtime_evidence_atomic_inventory",
+                CoverageState.UNKNOWN,
+                "runtime-evidence-atomic",
+            ),
+        ),
+    )
+    activity = ActivityBatch(
+        connector_id="test.runtime-evidence.atomic.activity",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="runtime-evidence-atomic",
+        collected_at=now,
+        coverage=(
+            Coverage(
+                "runtime_evidence_atomic_activity",
+                CoverageState.COMPLETE,
+                "runtime-evidence-atomic",
+            ),
+        ),
+        activities=(
+            ActivityRecord(
+                source_uid="runtime-event:stable-source",
+                category=ActivityCategory.DATA_ACCESS,
+                activity_name="runtime_sensor.ocsf.network",
+                title="Runtime sensor OCSF activity 4001",
+                occurred_at=now,
+                observed_at=now,
+                outcome=ActivityOutcome.SUCCESS,
+                provider="runtime_sensor",
+                evidence=Evidence(
+                    source_type="runtime_sensor_ocsf_jsonl",
+                    locator="runtime-evidence://receipts/test/events.jsonl#line=1",
+                    observed_at=now,
+                    payload={"class_uid": 4001, "record_sha256": record_digest},
+                ),
+            ),
+        ),
+    )
+    return inventory, activity
+
+
+def test_runtime_evidence_publication_is_atomic_and_links_exact_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeAtomic{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+    _, _, receipt_id, job_id = _reserve_and_accept(
+        repository,
+        identity,
+        label="atomic-first",
+        sequence_start=1,
+        sequence_end=1,
+        observed_at=observed_at,
+    )
+    claim = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
+    assert claim is not None
+    connection_id = f"runtime-evidence:{identity['sensor_id']}:epoch:1"
+    digest = _digest("immutable-runtime-record")
+    inventory, activity = _runtime_publish_batches(
+        connection_id, f"runtime-evidence:{receipt_id}", digest
+    )
+    result = {
+        "normalized_activities": 1,
+        "normalized_assets": 0,
+        "normalized_findings": 0,
+        "normalized_issues": 0,
+        "normalized_detections": 0,
+        "evaluation_state": "not_requested",
+        "coverage_state": "complete",
+    }
+    original = PostgresInventoryRepository._ingest_activity_with_connection
+
+    def fail_after_inventory(*_args, **_kwargs):
+        raise RuntimeError("injected activity persistence failure")
+
+    monkeypatch.setattr(
+        PostgresInventoryRepository,
+        "_ingest_activity_with_connection",
+        fail_after_inventory,
+    )
+    with pytest.raises(RuntimeError, match="injected activity"):
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=inventory,
+            activity=activity,
+            findings=None,
+            result=result,
+        )
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM collection_run WHERE tenant_id = %s::uuid AND run_id = %s",
+            (tenant_id, inventory.run_id),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT count(*) FROM activity_event WHERE tenant_id = %s::uuid",
+            (tenant_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT state FROM runtime_evidence_normalization_job WHERE id = %s::uuid",
+            (job_id,),
+        ).fetchone()[0] == "running"
+
+    monkeypatch.setattr(
+        PostgresInventoryRepository,
+        "_ingest_activity_with_connection",
+        original,
+    )
+    published = repository.publish_runtime_evidence_job(
+        job_id,
+        tenant_id,
+        attempt_count=int(claim["attempt_count"]),
+        inventory=inventory,
+        activity=activity,
+        findings=None,
+        result=result,
+    )
+    assert published["result"]["normalized_activities"] == 1
+
+    _, _, duplicate_receipt, duplicate_job = _reserve_and_accept(
+        repository,
+        identity,
+        label="atomic-duplicate",
+        sequence_start=2,
+        sequence_end=2,
+        observed_at=observed_at + timedelta(seconds=2),
+    )
+    duplicate_claim = repository.claim_runtime_evidence_job(
+        duplicate_job, lease_seconds=60
+    )
+    assert duplicate_claim is not None
+    duplicate_inventory, duplicate_activity = _runtime_publish_batches(
+        connection_id, f"runtime-evidence:{duplicate_receipt}", digest
+    )
+    duplicate_result = repository.publish_runtime_evidence_job(
+        duplicate_job,
+        tenant_id,
+        attempt_count=int(duplicate_claim["attempt_count"]),
+        inventory=duplicate_inventory,
+        activity=duplicate_activity,
+        findings=None,
+        result=result,
+    )
+    assert duplicate_result["result"]["normalized_activities"] == 0
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            """
+            SELECT count(*) FROM runtime_evidence_activity_link
+            WHERE tenant_id = %s::uuid AND record_sha256 = %s
+            """,
+            (tenant_id, digest),
+        ).fetchone()[0] == 2
+
+    _, _, conflict_receipt, conflict_job = _reserve_and_accept(
+        repository,
+        identity,
+        label="atomic-conflict",
+        sequence_start=3,
+        sequence_end=3,
+        observed_at=observed_at + timedelta(seconds=4),
+    )
+    conflict_claim = repository.claim_runtime_evidence_job(conflict_job, lease_seconds=60)
+    assert conflict_claim is not None
+    conflict_inventory, conflict_activity = _runtime_publish_batches(
+        connection_id,
+        f"runtime-evidence:{conflict_receipt}",
+        _digest("divergent-runtime-record"),
+    )
+    with pytest.raises(RuntimeEvidenceObservationConflict):
+        repository.publish_runtime_evidence_job(
+            conflict_job,
+            tenant_id,
+            attempt_count=int(conflict_claim["attempt_count"]),
+            inventory=conflict_inventory,
+            activity=conflict_activity,
+            findings=None,
+            result=result,
+        )
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM runtime_evidence_activity_link WHERE tenant_id = %s::uuid",
+            (tenant_id,),
+        ).fetchone()[0] == 2

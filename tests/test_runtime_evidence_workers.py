@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import stat
+import struct
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,13 +13,17 @@ from typing import Any
 import pytest
 
 from denali.api import runtime_evidence_worker as worker_module
+from denali.api.runtime_evidence import RuntimeEvidenceObjectIntegrityError
 from denali.api.runtime_evidence_worker import (
     extract_runtime_evidence_archive,
     reconcile_and_dispatch_runtime_evidence,
     run_durable_runtime_evidence_cleanup_job,
     run_durable_runtime_evidence_job,
 )
-from denali.store.repository import RuntimeEvidenceClaimLost
+from denali.store.repository import (
+    RuntimeEvidenceClaimLost,
+    RuntimeEvidenceObservationConflict,
+)
 
 TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 SENSOR_ID = "11111111-1111-4111-8111-111111111111"
@@ -26,34 +31,63 @@ KEY_ID = "22222222-2222-4222-8222-222222222222"
 RECEIPT_ID = "33333333-3333-4333-8333-333333333333"
 
 
-def _runtime_sensor_archive(*, extra: dict[str, bytes] | None = None) -> bytes:
+def _runtime_sensor_archive(
+    *,
+    extra: dict[str, bytes] | None = None,
+    started_at: str = "2026-12-19T18:00:00Z",
+    ended_at: str = "2026-12-19T18:00:05Z",
+    loss_signals: list[str] | None = None,
+    workload_natural_key: str | None = None,
+    canary: str | None = None,
+) -> bytes:
     manifest = {
         "schema_version": 1,
         "sensor": {
             "uid": "sensor-eiger-01",
-            "name": "Eiger runtime sensor",
+            "name": canary or "Eiger runtime sensor",
             "type": "hybrid",
+            "product_name": canary,
+            "product_version": canary,
         },
         "capture": {
-            "source": "tetragon",
-            "started_at": "2026-12-19T18:00:00Z",
-            "ended_at": "2026-12-19T18:00:05Z",
+            "source": canary or "tetragon",
+            "started_at": started_at,
+            "ended_at": ended_at,
             "complete": True,
-            "loss_signals": [],
+            "loss_signals": loss_signals or [],
             "planes": ["network"],
         },
         "events": "events.jsonl",
-        "workload_bindings": [],
+        "workload_bindings": (
+            [
+                {
+                    "selector": {"container_uid": "eiger-container"},
+                    "asset": {
+                        "kind": "ai_workload",
+                        "natural_key": workload_natural_key,
+                    },
+                }
+            ]
+            if workload_natural_key is not None
+            else []
+        ),
     }
     event = {
         "class_uid": 4001,
         "time_dt": "2026-12-19T18:00:01Z",
-        "metadata": {"uid": "network-1", "version": "1.5.0"},
+        "metadata": {
+            "uid": "network-1",
+            "version": "1.5.0",
+            "product": {"name": canary, "version": canary} if canary else {},
+        },
         "container": {"uid": "eiger-container"},
         "actor": {"process": {"uid": "exec-1", "name": "/usr/bin/python3", "pid": 17}},
         "dst_endpoint": {"domain": "api.openai.com", "port": 443},
         "protocol_name": "tcp",
         "action": "allowed",
+        "class_name": canary,
+        "activity_name": canary,
+        "status_detail": canary,
         "http_request": {
             "headers": [{"name": "authorization", "value": "must-not-persist"}],
             "url": {"query_string": "token=must-not-persist"},
@@ -71,7 +105,13 @@ def _runtime_sensor_archive(*, extra: dict[str, bytes] | None = None) -> bytes:
     return output.getvalue()
 
 
-def _openshell_archive() -> bytes:
+def _openshell_archive(
+    *,
+    started_at: str = "2026-12-19T18:00:00Z",
+    ended_at: str = "2026-12-19T18:00:05Z",
+    loss_signals: list[str] | None = None,
+    canary: str | None = None,
+) -> bytes:
     policy = b"""version: 1
 network_policies:
   example:
@@ -89,11 +129,12 @@ network_policies:
             "category_uid": 4,
             "category_name": "Network Activity",
             "class_uid": 4001,
-            "class_name": "Network Activity",
+            "class_name": canary or "Network Activity",
             "activity_id": 1,
-            "activity_name": "Open",
+            "activity_name": canary or "Open",
             "action": "Denied",
-            "status": "Failure",
+            "status": canary or "Failure",
+            "status_detail": canary,
             "severity_id": 1,
             "severity": "Informational",
             "time": 1_795_000_000_000,
@@ -119,10 +160,14 @@ network_policies:
             "severity": "High",
             "status": "New",
             "time": 1_795_000_000_001,
+            "container": {"uid": "sandbox-eiger", "name": "eiger-agent"},
             "finding_info": {
                 "uid": "openshell.policy.denied",
-                "title": "OpenShell denied a prohibited destination",
+                "title": canary or "OpenShell denied a prohibited destination",
+                "desc": canary,
             },
+            "risk_details": canary,
+            "remediation": {"desc": canary, "references": [canary]} if canary else {},
             "metadata": {
                 "uid": "openshell-finding-1",
                 "event_code": "openshell.policy.denied",
@@ -159,10 +204,10 @@ network_policies:
         "policy_revision": "eiger-v1",
         "capture": {
             "source": "sandbox_jsonl",
-            "started_at": "2026-12-19T18:00:00Z",
-            "ended_at": "2026-12-19T18:00:05Z",
+            "started_at": started_at,
+            "ended_at": ended_at,
             "complete": True,
-            "loss_signals": [],
+            "loss_signals": loss_signals or [],
         },
         "required_prover_domains": [
             "filesystem",
@@ -195,9 +240,18 @@ network_policies:
 
 
 class MemoryObjectStore:
-    def __init__(self, body: bytes, *, failures: int = 0):
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        failures: int = 0,
+        delete_failures: int = 0,
+        integrity_failure: bool = False,
+    ):
         self.body = body
         self.failures = failures
+        self.delete_failures = delete_failures
+        self.integrity_failure = integrity_failure
         self.deleted: list[str] = []
 
     def download_object(
@@ -212,16 +266,27 @@ class MemoryObjectStore:
         if self.failures:
             self.failures -= 1
             raise TimeoutError("private storage detail")
+        if self.integrity_failure:
+            raise RuntimeEvidenceObjectIntegrityError("private integrity detail")
         assert expected_bytes == len(self.body)
         assert expected_sha256 == hashlib.sha256(self.body).hexdigest()
         destination.write_bytes(self.body)
 
     def delete_object(self, object_key: str) -> None:
+        if self.delete_failures:
+            self.delete_failures -= 1
+            raise TimeoutError("private delete detail")
         self.deleted.append(object_key)
 
 
 class MemoryRepository:
-    def __init__(self, body: bytes, *, source_contract: str = "runtime_sensor"):
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        source_contract: str = "runtime_sensor",
+        workload_natural_key: str | None = None,
+    ):
         now = datetime(2026, 12, 19, 18, 0, 10, tzinfo=UTC)
         self.job: dict[str, Any] = {
             "id": "job-1",
@@ -247,6 +312,16 @@ class MemoryRepository:
             ),
             "state": "queued",
             "attempt_count": 0,
+            "sensor_display_name": "Eiger runtime sensor",
+            "workload_asset_id": (
+                "55555555-5555-4555-8555-555555555555"
+                if workload_natural_key is not None
+                else None
+            ),
+            "workload_asset_kind": (
+                "ai_workload" if workload_natural_key is not None else None
+            ),
+            "workload_asset_natural_key": workload_natural_key,
         }
         self.cleanup = {
             "id": "cleanup-1",
@@ -290,6 +365,29 @@ class MemoryRepository:
         assert tenant_id == TENANT_ID
         self.findings.append(batch)
         return {"findings": len(batch.findings)}
+
+    def publish_runtime_evidence_job(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        attempt_count: int,
+        inventory: Any,
+        activity: Any,
+        findings: Any,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        assert job_id == "job-1"
+        assert tenant_id == TENANT_ID
+        assert attempt_count == self.job["attempt_count"]
+        self.inventory.append(inventory)
+        self.activities.append(activity)
+        if findings is not None:
+            self.findings.append(findings)
+        self.job["state"] = "succeeded"
+        self.result = result
+        self.cleanup["state"] = "queued"
+        return {"state": "succeeded", "cleanup_job_id": "cleanup-1", "result": result}
 
     def complete_runtime_evidence_job(
         self, job_id: str, result: dict[str, Any], *, attempt_count: int
@@ -420,10 +518,15 @@ def test_transient_object_failure_retries_without_leaking_source_detail() -> Non
 
     run_durable_runtime_evidence_job(repository, store, "job-1")
 
-    assert repository.job["attempt_count"] == 2
-    assert repository.job["state"] == "succeeded"
+    assert repository.job["attempt_count"] == 1
+    assert repository.job["state"] == "queued"
+    assert repository.cleanup["state"] == "absent"
     assert repository.failures == [("object_unavailable", True)]
     assert "private storage detail" not in repr(repository.failures)
+
+    run_durable_runtime_evidence_job(repository, store, "job-1")
+    assert repository.job["attempt_count"] == 2
+    assert repository.job["state"] == "succeeded"
 
 
 def test_openshell_contract_normalizes_inventory_activity_findings_and_provenance() -> None:
@@ -444,9 +547,133 @@ def test_openshell_contract_normalizes_inventory_activity_findings_and_provenanc
     assert repository.result["coverage_state"] == "complete"
     [finding] = repository.findings[0].findings
     assert finding.evidence.locator == (
-        f"runtime-evidence://receipts/{RECEIPT_ID}/events.jsonl#line=2"
+        f"runtime-evidence://receipts/{RECEIPT_ID}/events.jsonl#item=2"
     )
     assert finding.evidence.payload["runtime_receipt"]["source_contract"] == "openshell"
+
+
+def test_authoritative_runtime_sensor_workload_binding_is_injected_and_conflicts_fail() -> None:
+    expected = "workload:eiger"
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body, workload_natural_key=expected)
+
+    assert run_durable_runtime_evidence_job(
+        repository, MemoryObjectStore(body), "job-1"
+    ) == "cleanup-1"
+    [activity] = repository.activities[0].activities
+    [workload] = [
+        entity for entity in activity.entities if entity.role.value == "workload"
+    ]
+    assert workload.asset is not None
+    assert workload.asset.natural_key == expected
+    assert workload.attributes["enrollment_binding"] is True
+
+    conflicting_body = _runtime_sensor_archive(workload_natural_key="workload:other")
+    conflicting = MemoryRepository(
+        conflicting_body,
+        workload_natural_key=expected,
+    )
+    assert run_durable_runtime_evidence_job(
+        conflicting, MemoryObjectStore(conflicting_body), "job-1"
+    ) is None
+    assert conflicting.failures == [("workload_binding_mismatch", False)]
+    assert conflicting.inventory == conflicting.activities == []
+
+
+def test_authoritative_openshell_workload_binding_must_match_derived_identity() -> None:
+    body = _openshell_archive()
+    derived = "openshell:gateway-eiger:sandbox:sandbox-eiger"
+    matching = MemoryRepository(
+        body,
+        source_contract="openshell",
+        workload_natural_key=derived,
+    )
+    assert run_durable_runtime_evidence_job(
+        matching, MemoryObjectStore(body), "job-1"
+    ) == "cleanup-1"
+
+    conflicting = MemoryRepository(
+        body,
+        source_contract="openshell",
+        workload_natural_key="workload:other",
+    )
+    assert run_durable_runtime_evidence_job(
+        conflicting, MemoryObjectStore(body), "job-1"
+    ) is None
+    assert conflicting.failures == [("workload_binding_mismatch", False)]
+
+
+@pytest.mark.parametrize("source_contract", ["runtime_sensor", "openshell"])
+def test_signed_receipt_interval_must_match_bundle(source_contract: str) -> None:
+    body = (
+        _runtime_sensor_archive(started_at="2026-12-19T18:00:01Z")
+        if source_contract == "runtime_sensor"
+        else _openshell_archive(started_at="2026-12-19T18:00:01Z")
+    )
+    repository = MemoryRepository(body, source_contract=source_contract)
+
+    assert run_durable_runtime_evidence_job(
+        repository, MemoryObjectStore(body), "job-1"
+    ) is None
+    assert repository.failures == [("receipt_interval_mismatch", False)]
+    assert repository.inventory == repository.activities == []
+
+
+def test_hosted_profile_rejects_free_form_loss_and_drops_finding_free_text() -> None:
+    rejected_body = _runtime_sensor_archive(loss_signals=["secret=canary"])
+    rejected = MemoryRepository(rejected_body)
+    assert run_durable_runtime_evidence_job(
+        rejected, MemoryObjectStore(rejected_body), "job-1"
+    ) is None
+    assert rejected.failures == [("privacy_boundary_violation", False)]
+
+    canary = "CANARY_SECRET_DO_NOT_PERSIST"
+    sensor_body = _runtime_sensor_archive(canary=canary)
+    sensor = MemoryRepository(sensor_body)
+    assert run_durable_runtime_evidence_job(
+        sensor, MemoryObjectStore(sensor_body), "job-1"
+    ) == "cleanup-1"
+    assert canary not in repr(sensor.inventory)
+    assert canary not in repr(sensor.activities)
+
+    body = _openshell_archive(canary=canary)
+    repository = MemoryRepository(body, source_contract="openshell")
+    assert run_durable_runtime_evidence_job(
+        repository, MemoryObjectStore(body), "job-1"
+    ) == "cleanup-1"
+    assert canary not in repr(repository.inventory)
+    assert canary not in repr(repository.activities)
+    assert canary not in repr(repository.findings)
+
+
+def test_object_integrity_mismatch_is_terminal_and_not_availability() -> None:
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body)
+
+    assert run_durable_runtime_evidence_job(
+        repository,
+        MemoryObjectStore(body, integrity_failure=True),
+        "job-1",
+    ) is None
+    assert repository.failures == [("object_integrity_mismatch", False)]
+    assert repository.cleanup["state"] == "queued"
+
+
+def test_cleanup_attempts_are_spaced_across_invocations() -> None:
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body)
+    repository.cleanup["state"] = "queued"
+    store = MemoryObjectStore(body, delete_failures=2)
+
+    run_durable_runtime_evidence_cleanup_job(repository, store, "cleanup-1")
+    assert repository.cleanup["attempt_count"] == 1
+    assert repository.cleanup["state"] == "queued"
+    run_durable_runtime_evidence_cleanup_job(repository, store, "cleanup-1")
+    assert repository.cleanup["attempt_count"] == 2
+    assert repository.cleanup["state"] == "queued"
+    run_durable_runtime_evidence_cleanup_job(repository, store, "cleanup-1")
+    assert repository.cleanup["attempt_count"] == 3
+    assert repository.cleanup["state"] == "succeeded"
 
 
 def test_reconciler_recovers_api_replacement_with_identifier_only_dispatch() -> None:
@@ -494,15 +721,30 @@ def test_stale_worker_cannot_record_failure_or_complete_newer_attempt() -> None:
     repository = MemoryRepository(body)
     store = MemoryObjectStore(body)
 
-    def stale_ingest(_tenant_id: str, _batch: Any) -> dict[str, int]:
+    def stale_publish(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise RuntimeEvidenceClaimLost("newer attempt owns the job")
 
-    repository.ingest = stale_ingest  # type: ignore[method-assign]
+    repository.publish_runtime_evidence_job = stale_publish  # type: ignore[method-assign]
 
     assert run_durable_runtime_evidence_job(repository, store, "job-1") is None
     assert repository.job["state"] == "running"
     assert repository.failures == []
     assert repository.result is None
+
+
+def test_divergent_source_uid_is_a_terminal_integrity_failure() -> None:
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body)
+
+    def conflict(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeEvidenceObservationConflict("private divergent detail")
+
+    repository.publish_runtime_evidence_job = conflict  # type: ignore[method-assign]
+    assert run_durable_runtime_evidence_job(
+        repository, MemoryObjectStore(body), "job-1"
+    ) is None
+    assert repository.failures == [("source_uid_conflict", False)]
+    assert repository.cleanup["state"] == "queued"
 
 
 @pytest.mark.parametrize("name", ["../escape", "/absolute", "nested\\escape"])
@@ -538,3 +780,40 @@ def test_archive_rejects_links_casefold_duplicates_and_expansion(
     monkeypatch.setattr(worker_module, "MAX_EXPANDED_ARCHIVE_BYTES", 3)
     with pytest.raises(ValueError, match="expanded limit"):
         extract_runtime_evidence_archive(expanded_archive, tmp_path / "expanded-output")
+
+
+@pytest.mark.parametrize(
+    ("field_offset", "value", "message"),
+    [
+        (8, 10_001, "multi-disk"),
+        (10, 10_001, "member count"),
+        (12, 20 * 1024 * 1024, "central directory is too large"),
+    ],
+)
+def test_archive_preflight_rejects_hostile_central_directory_before_zipfile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field_offset: int,
+    value: int,
+    message: str,
+) -> None:
+    archive_path = tmp_path / f"preflight-{field_offset}.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("manifest.json", b"{}")
+    body = bytearray(archive_path.read_bytes())
+    eocd = body.rfind(b"PK\x05\x06")
+    assert eocd >= 0
+    if field_offset in {8, 10}:
+        struct.pack_into("<H", body, eocd + field_offset, value)
+        if field_offset == 10:
+            struct.pack_into("<H", body, eocd + 8, value)
+    else:
+        struct.pack_into("<L", body, eocd + field_offset, value)
+    archive_path.write_bytes(body)
+
+    def forbidden_zipfile(*_args: Any, **_kwargs: Any):
+        raise AssertionError("ZipFile must not parse an unbounded central directory")
+
+    monkeypatch.setattr(worker_module.zipfile, "ZipFile", forbidden_zipfile)
+    with pytest.raises(ValueError, match=message):
+        extract_runtime_evidence_archive(archive_path, tmp_path / "output")

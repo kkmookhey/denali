@@ -15,34 +15,42 @@ evaluation; REG-005 owns the atomic evaluation chain.
    seconds, preserving the shared 300-second stale-worker safety margin.
 4. The worker streams the object to a private temporary file and verifies its accepted byte count
    and SHA-256 again. The object key never crosses the dispatch boundary or enters a log.
-5. ZIP extraction rejects absolute or parent paths, backslashes, links, special files, encryption,
-   unsupported compression, case-insensitive duplicate paths, more than 10,000 members, paths over
-   1,024 bytes or 32 components, a member over 250 MiB, or total expansion over 300 MiB.
+5. Before Python materializes ZIP entries, a bounded EOCD preflight rejects multi-disk and ZIP64
+   archives, more than 10,000 members, and a central directory over 16 MiB. Streaming extraction
+   then rejects absolute or parent paths, backslashes, links, special files, encryption,
+   unsupported compression, case-insensitive duplicate paths, paths over 1,024 bytes or 32
+   components, a member over 250 MiB, or total expansion over 300 MiB.
 6. The manifest may reference only the reviewed OpenShell artifacts or runtime-sensor event file.
    An undeclared file is a terminal privacy-boundary violation. Raw archive bytes remain transient.
-7. The existing OpenShell or runtime-sensor connector normalizes the extracted bundle. Prompts,
-   responses, command arguments, environment variables, URLs, headers, packet bodies, credentials,
-   tokens, and arbitrary event content are not persisted by those metadata allowlists.
+7. The signed manifest interval must exactly equal the immutable receipt interval. When enrollment
+   has an exact workload binding, every normalized workload identity must match it; missing event
+   links are attached to the server-owned binding and conflicting links fail closed. The existing
+   OpenShell or runtime-sensor connector then normalizes the bundle under a hosted privacy profile:
+   loss reasons are closed enums, finding prose is removed, sender identifiers are hashed where
+   identity is unnecessary, and coverage detail is synthesized rather than copied.
 8. Every canonical evidence locator becomes a stable `runtime-evidence://receipts/...` locator.
    Evidence includes the receipt, sensor, sensor epoch, key/version, schema resolution, batch
    digest, sequence interval, source-observed interval, and server receipt time. It never includes
    the tenant UUID, object key, presigned URL, signature, nonce, token, or raw payload.
-9. Inventory, activity, and findings use a receipt-stable run ID and sensor-epoch connection ID.
-   Each transaction locks and validates the live job generation before writing. A stale worker
-   cannot commit after a newer attempt claims the job; a retry replays the same idempotent run and
-   source identities.
-10. Fenced completion records bounded counts and coverage, updates sensor normalization freshness,
-    and creates one durable cleanup job. Cleanup uses a separate 600-second lease around a
-    300-second worker timeout. S3 deletion is idempotent, and the object locator is cleared only
-    after the current cleanup generation records success.
+9. Inventory, activity, findings, receipt-to-activity links, persisted counts, job completion,
+   checkpoint freshness, and cleanup scheduling commit in one PostgreSQL transaction under the
+   live job-generation fence. Failure at any stage exposes none of the normalized evidence.
+   Exact activity duplicates link the new receipt to the existing immutable event; reusing a
+   source identity with a different digest is a terminal integrity conflict.
+10. Each Modal invocation makes exactly one normalization or cleanup attempt. PostgreSQL stores a
+    due time with bounded exponential backoff; the reconciler dispatches only due jobs. Cleanup
+    uses a separate 600-second lease around a 300-second worker timeout. S3 deletion is idempotent,
+    and the object locator is cleared only after the current cleanup generation records success.
 
 ## Failure and recovery truth
 
-Permanent archive, schema, normalization, and privacy failures terminalize immediately and queue
-cleanup. Storage or worker unavailability is retried up to the job's bounded maximum. A crash or
-hard timeout leaves the running lease to expire; the reconciler returns the job to queued state or
-terminally fails an exhausted job and queues cleanup. Errors persist only one of the reviewed
-codes and its fixed summary. Source values and exception text are not stored.
+Permanent archive, schema, normalization, object-integrity, receipt-interval, workload-binding,
+source-identity, and privacy failures terminalize immediately and queue cleanup. Storage or worker
+unavailability is retried up to the job's bounded maximum without consuming multiple attempts in
+one invocation. A crash or hard timeout leaves the running lease to expire; the reconciler returns
+the job to queued state with backoff or terminally fails an exhausted job and queues cleanup.
+Errors persist only one reviewed code and its fixed summary. Source values and exception text are
+not stored.
 
 Normalization success deliberately records `evaluation_state=not_requested`, with zero issue and
 detection counts. This prevents REG-004 from implying that receipt or parsing is a safety result.
@@ -57,7 +65,12 @@ The REG-004 gate includes:
 - duplicate delivery and duplicate worker dispatch;
 - retry, terminal failure, hard-timeout/expired lease recovery, and API-container replacement;
 - PostgreSQL generation fencing against a stale writer;
-- path escape, link, duplicate member, undeclared file, and decompression-bound rejection;
+- atomic rollback after injected inventory/activity/finding failures;
+- exact workload binding and signed capture-interval enforcement;
+- exact-duplicate receipt linkage and divergent source-identity rejection;
+- path escape, link, duplicate member, undeclared file, central-directory, and decompression-bound
+  rejection before unbounded archive allocation;
+- hosted-profile canaries proving free-form finding and loss content is not persisted;
 - checksum/size verification during both receipt and worker download;
 - durable cleanup success, retry, generation fencing, and object-locator removal; and
 - full Python, PostgreSQL, Ruff, frontend install/build, deployment-graph, and platform-delivery

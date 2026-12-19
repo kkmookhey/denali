@@ -156,10 +156,12 @@ and Modal dispatch. All provider collection uses the same durable design through
 kind expansion in migration `014_provider_collection_jobs.sql`.
 
 Hosted OpenShell and runtime-sensor receipts use the same durable boundary through
-`src/denali/api/runtime_evidence_worker.py` and migration `034_runtime_evidence_gateway.sql`.
-Only a job UUID crosses Modal dispatch; generation-fenced ingestion, bounded ZIP extraction,
-receipt provenance, stale-lease reconciliation, and a separately leased object-cleanup job make
-normalization restart-safe without turning receipt into a detection or safety conclusion.
+`src/denali/api/runtime_evidence_worker.py` and migrations `034_runtime_evidence_gateway.sql` and
+`036_runtime_evidence_normalization_hardening.sql`. Only a job UUID crosses Modal dispatch;
+atomic generation-fenced publication, preflight-bounded ZIP extraction, exact binding and interval
+checks, receipt-to-activity provenance, paced stale-lease recovery, and a separately leased
+object-cleanup job make normalization restart-safe without turning receipt into a detection or
+safety conclusion.
 
 ## Connector and importer inventory
 

@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import stat
+import struct
 import tempfile
 import zipfile
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
-from denali.api.runtime_evidence import RuntimeEvidenceObjectStore
+from denali.api.runtime_evidence import (
+    RUNTIME_EVIDENCE_LOSS_REASONS,
+    RuntimeEvidenceObjectIntegrityError,
+    RuntimeEvidenceObjectStore,
+)
 from denali.connectors.openshell import (
     OpenShellConnector,
     OpenShellEvidence,
@@ -26,12 +33,20 @@ from denali.connectors.runtime_sensor import (
 )
 from denali.domain import (
     ActivityBatch,
+    ActivityCorrelation,
+    ActivityEntity,
+    ActivityEntityRole,
+    AssetKind,
+    AssetRef,
     CoverageState,
     Evidence,
     FindingBatch,
     InventoryBatch,
 )
-from denali.store.repository import RuntimeEvidenceClaimLost
+from denali.store.repository import (
+    RuntimeEvidenceClaimLost,
+    RuntimeEvidenceObservationConflict,
+)
 from denali.worker_limits import (
     RUNTIME_EVIDENCE_CLEANUP_WORKER_LEASE_SECONDS,
     RUNTIME_EVIDENCE_WORKER_LEASE_SECONDS,
@@ -44,14 +59,19 @@ MAX_ARCHIVE_PATH_BYTES = 1_024
 MAX_ARCHIVE_DEPTH = 32
 MAX_EXPANDED_ARCHIVE_BYTES = 300 * 1024 * 1024
 MAX_EXPANDED_MEMBER_BYTES = 250 * 1024 * 1024
+MAX_CENTRAL_DIRECTORY_BYTES = 16 * 1024 * 1024
 _COPY_CHUNK_BYTES = 1024 * 1024
 _SUPPORTED_COMPRESSION = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 _PERMANENT_FAILURE_CODES = frozenset(
     {
         "archive_invalid",
         "normalization_failed",
+        "object_integrity_mismatch",
         "privacy_boundary_violation",
+        "receipt_interval_mismatch",
         "schema_unsupported",
+        "source_uid_conflict",
+        "workload_binding_mismatch",
     }
 )
 
@@ -61,18 +81,16 @@ class RuntimeEvidenceWorkerRepository(Protocol):
         self, job_id: str, *, lease_seconds: int
     ) -> dict[str, Any] | None: ...
 
-    def for_runtime_evidence_claim(
-        self, job_id: str, attempt_count: int
-    ) -> RuntimeEvidenceWorkerRepository: ...
-
-    def ingest(self, tenant_id: str, batch: InventoryBatch) -> dict[str, int]: ...
-
-    def ingest_activity(self, tenant_id: str, batch: ActivityBatch) -> dict[str, int]: ...
-
-    def ingest_findings(self, tenant_id: str, batch: FindingBatch) -> dict[str, int]: ...
-
-    def complete_runtime_evidence_job(
-        self, job_id: str, result: dict[str, Any], *, attempt_count: int
+    def publish_runtime_evidence_job(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        attempt_count: int,
+        inventory: InventoryBatch,
+        activity: ActivityBatch,
+        findings: FindingBatch | None,
+        result: dict[str, Any],
     ) -> dict[str, Any]: ...
 
     def record_runtime_evidence_job_failure(
@@ -191,60 +209,58 @@ def run_durable_runtime_evidence_job(
     lease_seconds: int = RUNTIME_EVIDENCE_WORKER_LEASE_SECONDS,
     max_attempts: int = 5,
 ) -> str | None:
-    """Normalize one accepted receipt under fenced retries and return its cleanup job."""
+    """Make exactly one fenced attempt; durable scheduling owns retry pacing."""
 
     if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
         raise ValueError("runtime evidence attempts must be between 1 and 5")
-    for _attempt in range(max_attempts):
-        job = repository.claim_runtime_evidence_job(job_id, lease_seconds=lease_seconds)
-        if job is None:
-            return None
-        tenant_id = str(job["tenant_id"])
-        receipt_id = str(job["receipt_id"])
-        sensor_id = str(job["sensor_id"])
-        attempt_count = int(job["attempt_count"])
-        try:
-            result = _normalize_claimed_receipt(
-                repository,
-                object_store,
-                job_id=job_id,
-                job=job,
-            )
-            completed = repository.complete_runtime_evidence_job(
-                job_id,
-                result,
-                attempt_count=attempt_count,
-            )
-            return str(completed["cleanup_job_id"])
-        except RuntimeEvidenceClaimLost:
-            # Another fenced attempt owns the job. It is responsible for status
-            # and cleanup; the stale writer must not mutate either.
-            return None
-        except RuntimeEvidenceWorkerFailure as error:
-            error_code = error.code
-        except Exception as error:  # storage/database/runtime failure, never source text
-            error_code = "worker_unavailable"
-            error_type = type(error).__name__
-            logger.warning(
-                "runtime evidence worker attempt failed (%s)",
-                error_type,
-                extra={
-                    "tenant_id": tenant_id,
-                    "job_id": job_id,
-                    "receipt_id": receipt_id,
-                    "sensor_id": sensor_id,
-                    "error_code": error_code,
-                    "error_type": error_type,
-                },
-            )
-        retry = repository.record_runtime_evidence_job_failure(
+    job = repository.claim_runtime_evidence_job(job_id, lease_seconds=lease_seconds)
+    if job is None:
+        return None
+    tenant_id = str(job["tenant_id"])
+    receipt_id = str(job["receipt_id"])
+    sensor_id = str(job["sensor_id"])
+    attempt_count = int(job["attempt_count"])
+    try:
+        normalized, result = _normalize_claimed_receipt(object_store, job=job)
+        completed = repository.publish_runtime_evidence_job(
             job_id,
+            tenant_id,
             attempt_count=attempt_count,
-            error_code=error_code,
-            retryable=error_code not in _PERMANENT_FAILURE_CODES,
+            inventory=normalized.inventory,
+            activity=normalized.activity,
+            findings=normalized.findings,
+            result=result,
         )
-        if not retry:
-            return None
+        return str(completed["cleanup_job_id"])
+    except RuntimeEvidenceClaimLost:
+        # Another fenced attempt owns the job. It is responsible for status
+        # and cleanup; the stale writer must not mutate either.
+        return None
+    except RuntimeEvidenceObservationConflict:
+        error_code = "source_uid_conflict"
+    except RuntimeEvidenceWorkerFailure as error:
+        error_code = error.code
+    except Exception as error:  # storage/database/runtime failure, never source text
+        error_code = "worker_unavailable"
+        error_type = type(error).__name__
+        logger.warning(
+            "runtime evidence worker attempt failed (%s)",
+            error_type,
+            extra={
+                "tenant_id": tenant_id,
+                "job_id": job_id,
+                "receipt_id": receipt_id,
+                "sensor_id": sensor_id,
+                "error_code": error_code,
+                "error_type": error_type,
+            },
+        )
+    repository.record_runtime_evidence_job_failure(
+        job_id,
+        attempt_count=attempt_count,
+        error_code=error_code,
+        retryable=error_code not in _PERMANENT_FAILURE_CODES,
+    )
     return None
 
 
@@ -256,56 +272,49 @@ def run_durable_runtime_evidence_cleanup_job(
     lease_seconds: int = RUNTIME_EVIDENCE_CLEANUP_WORKER_LEASE_SECONDS,
     max_attempts: int = 5,
 ) -> None:
-    """Delete one transient object idempotently under the cleanup job's fence."""
+    """Make exactly one idempotent deletion attempt under the cleanup fence."""
 
     if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
         raise ValueError("runtime evidence cleanup attempts must be between 1 and 5")
-    for _attempt in range(max_attempts):
-        job = repository.claim_runtime_evidence_cleanup_job(job_id, lease_seconds=lease_seconds)
-        if job is None:
-            return
-        generation = int(job["generation"])
-        attempt_count = int(job["attempt_count"])
-        try:
-            object_key = job.get("object_key")
-            if object_key is not None:
-                object_store.delete_object(str(object_key))
-            if repository.complete_runtime_evidence_cleanup_job(
-                job_id,
-                generation=generation,
-                attempt_count=attempt_count,
-            ):
-                return
-            return
-        except Exception as error:
-            error_type = type(error).__name__
-            logger.warning(
-                "runtime evidence object cleanup attempt failed (%s)",
-                error_type,
-                extra={
-                    "tenant_id": str(job["tenant_id"]),
-                    "job_id": job_id,
-                    "error_code": "object_delete_failed",
-                    "error_type": error_type,
-                },
-            )
-            retry = repository.record_runtime_evidence_cleanup_failure(
-                job_id,
-                generation=generation,
-                attempt_count=attempt_count,
-                error_code="object_delete_failed",
-            )
-            if not retry:
-                return
+    job = repository.claim_runtime_evidence_cleanup_job(job_id, lease_seconds=lease_seconds)
+    if job is None:
+        return
+    generation = int(job["generation"])
+    attempt_count = int(job["attempt_count"])
+    try:
+        object_key = job.get("object_key")
+        if object_key is not None:
+            object_store.delete_object(str(object_key))
+        repository.complete_runtime_evidence_cleanup_job(
+            job_id,
+            generation=generation,
+            attempt_count=attempt_count,
+        )
+    except Exception as error:
+        error_type = type(error).__name__
+        logger.warning(
+            "runtime evidence object cleanup attempt failed (%s)",
+            error_type,
+            extra={
+                "tenant_id": str(job["tenant_id"]),
+                "job_id": job_id,
+                "error_code": "object_delete_failed",
+                "error_type": error_type,
+            },
+        )
+        repository.record_runtime_evidence_cleanup_failure(
+            job_id,
+            generation=generation,
+            attempt_count=attempt_count,
+            error_code="object_delete_failed",
+        )
 
 
 def _normalize_claimed_receipt(
-    repository: RuntimeEvidenceWorkerRepository,
     object_store: RuntimeEvidenceObjectStore,
     *,
-    job_id: str,
     job: dict[str, Any],
-) -> dict[str, Any]:
+) -> tuple[_NormalizedEvidence, dict[str, Any]]:
     if job.get("resolved_schema_version") != "1":
         raise RuntimeEvidenceWorkerFailure("schema_unsupported")
     object_key = job.get("object_key")
@@ -322,13 +331,20 @@ def _normalize_claimed_receipt(
                 expected_bytes=int(job["byte_count"]),
                 expected_sha256=str(job["batch_digest"]),
             )
+        except RuntimeEvidenceObjectIntegrityError as error:
+            raise RuntimeEvidenceWorkerFailure("object_integrity_mismatch") from error
         except Exception as error:
             raise RuntimeEvidenceWorkerFailure("object_unavailable") from error
         try:
             extract_runtime_evidence_archive(archive, bundle)
-            _validate_bundle_file_boundary(bundle, str(job["source_contract"]))
+            manifest = _validate_bundle_file_boundary(
+                bundle, str(job["source_contract"])
+            )
+            _validate_hosted_manifest(manifest, job)
         except _PrivacyBoundaryError as error:
             raise RuntimeEvidenceWorkerFailure("privacy_boundary_violation") from error
+        except RuntimeEvidenceWorkerFailure:
+            raise
         except (OSError, ValueError, zipfile.BadZipFile, _ArchiveContractError) as error:
             raise RuntimeEvidenceWorkerFailure("archive_invalid") from error
         try:
@@ -338,6 +354,8 @@ def _normalize_claimed_receipt(
 
         connection_id = _connection_id(job)
         run_id = f"runtime-evidence:{job['receipt_id']}"
+        normalized = _enforce_authoritative_workload_binding(normalized, job)
+        normalized = _apply_hosted_privacy_profile(normalized, job)
         normalized = _with_receipt_provenance(
             normalized,
             bundle_root=bundle,
@@ -345,12 +363,7 @@ def _normalize_claimed_receipt(
             connection_id=connection_id,
             run_id=run_id,
         )
-        fenced = repository.for_runtime_evidence_claim(job_id, int(job["attempt_count"]))
-        fenced.ingest(str(job["tenant_id"]), normalized.inventory)
-        fenced.ingest_activity(str(job["tenant_id"]), normalized.activity)
-        if normalized.findings is not None:
-            fenced.ingest_findings(str(job["tenant_id"]), normalized.findings)
-        return {
+        return normalized, {
             "normalized_activities": len(normalized.activity.activities),
             "normalized_assets": len(normalized.inventory.assets),
             "normalized_findings": (
@@ -403,6 +416,7 @@ def _collect_evidence(bundle: Path, job: dict[str, Any]) -> _NormalizedEvidence:
 def extract_runtime_evidence_archive(archive: Path, destination: Path) -> None:
     """Extract a ZIP without links, traversal, duplicate paths or decompression bombs."""
 
+    _preflight_zip_central_directory(archive)
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     with zipfile.ZipFile(archive) as bundle:
         members = bundle.infolist()
@@ -424,6 +438,11 @@ def extract_runtime_evidence_archive(archive: Path, destination: Path) -> None:
             file_type = stat.S_IFMT(member.external_attr >> 16)
             if file_type not in {0, stat.S_IFREG, stat.S_IFDIR}:
                 raise _ArchiveContractError("archive links and special files are unsupported")
+            if (
+                (file_type == stat.S_IFDIR) != member.is_dir()
+                or (member.is_dir() and member.file_size != 0)
+            ):
+                raise _ArchiveContractError("archive directory metadata is inconsistent")
             if member.file_size < 0 or member.file_size > MAX_EXPANDED_MEMBER_BYTES:
                 raise _ArchiveContractError("archive member exceeds its expanded limit")
             declared_total += member.file_size
@@ -454,6 +473,70 @@ def extract_runtime_evidence_archive(archive: Path, destination: Path) -> None:
                 raise _ArchiveContractError("archive member size differs from its declaration")
 
 
+def _preflight_zip_central_directory(archive: Path) -> None:
+    """Bound central-directory parsing before ``zipfile`` allocates one object per entry."""
+
+    try:
+        size = archive.stat().st_size
+    except OSError as error:
+        raise _ArchiveContractError("archive is unavailable") from error
+    minimum_eocd = 22
+    maximum_comment = 65_535
+    if size < minimum_eocd:
+        raise _ArchiveContractError("archive end record is unavailable")
+    tail_size = min(size, minimum_eocd + maximum_comment)
+    with archive.open("rb") as stream:
+        stream.seek(size - tail_size)
+        tail = stream.read(tail_size)
+    signature = b"PK\x05\x06"
+    search_end = len(tail)
+    eocd_index = -1
+    values: tuple[Any, ...] | None = None
+    while True:
+        candidate = tail.rfind(signature, 0, search_end)
+        if candidate < 0:
+            break
+        if candidate + minimum_eocd <= len(tail):
+            unpacked = struct.unpack_from("<4s4H2LH", tail, candidate)
+            comment_length = int(unpacked[-1])
+            if candidate + minimum_eocd + comment_length == len(tail):
+                eocd_index = candidate
+                values = unpacked
+                break
+        search_end = candidate
+    if values is None:
+        raise _ArchiveContractError("archive end record is invalid")
+    (
+        _signature,
+        disk_number,
+        central_disk,
+        entries_on_disk,
+        total_entries,
+        central_size,
+        central_offset,
+        _comment_length,
+    ) = values
+    if disk_number != 0 or central_disk != 0 or entries_on_disk != total_entries:
+        raise _ArchiveContractError("multi-disk archives are unsupported")
+    if (
+        total_entries == 0xFFFF
+        or central_size == 0xFFFFFFFF
+        or central_offset == 0xFFFFFFFF
+    ):
+        raise _ArchiveContractError("ZIP64 archives are unsupported")
+    if not 1 <= total_entries <= MAX_ARCHIVE_MEMBERS:
+        raise _ArchiveContractError("archive member count is invalid")
+    if not 0 < central_size <= MAX_CENTRAL_DIRECTORY_BYTES:
+        raise _ArchiveContractError("archive central directory is too large")
+    eocd_offset = size - tail_size + eocd_index
+    if central_offset + central_size != eocd_offset:
+        raise _ArchiveContractError("archive central directory bounds are invalid")
+    with archive.open("rb") as stream:
+        stream.seek(central_offset)
+        if stream.read(4) != b"PK\x01\x02":
+            raise _ArchiveContractError("archive central directory is invalid")
+
+
 def _safe_member_path(value: str) -> PurePosixPath:
     if (
         not value
@@ -473,7 +556,7 @@ def _safe_member_path(value: str) -> PurePosixPath:
     return path
 
 
-def _validate_bundle_file_boundary(root: Path, source_contract: str) -> None:
+def _validate_bundle_file_boundary(root: Path, source_contract: str) -> dict[str, Any]:
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file() or manifest_path.stat().st_size > 512 * 1024:
         raise _ArchiveContractError("bundle manifest is unavailable")
@@ -498,6 +581,7 @@ def _validate_bundle_file_boundary(root: Path, source_contract: str) -> None:
     }
     if actual != allowed:
         raise _PrivacyBoundaryError("bundle contains undeclared files")
+    return manifest
 
 
 def _strict_json_object(raw: bytes) -> dict[str, Any]:
@@ -519,6 +603,292 @@ def _strict_json_object(raw: bytes) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise _ArchiveContractError("manifest root is not an object")
     return value
+
+
+def _validate_hosted_manifest(manifest: dict[str, Any], job: dict[str, Any]) -> None:
+    capture = manifest.get("capture")
+    if not isinstance(capture, dict):
+        raise _ArchiveContractError("manifest capture is invalid")
+    loss_signals = capture.get("loss_signals", [])
+    if (
+        not isinstance(loss_signals, list)
+        or len(loss_signals) > 20
+        or any(
+            not isinstance(item, str) or item not in RUNTIME_EVIDENCE_LOSS_REASONS
+            for item in loss_signals
+        )
+    ):
+        raise _PrivacyBoundaryError("capture loss signals are outside the hosted profile")
+    started = _manifest_time(capture.get("started_at"))
+    ended = _manifest_time(capture.get("ended_at"))
+    if ended < started:
+        raise _ArchiveContractError("capture interval is reversed")
+    expected_started = job.get("source_observed_started_at")
+    expected_ended = job.get("source_observed_ended_at")
+    if (
+        not isinstance(expected_started, datetime)
+        or expected_started.tzinfo is None
+        or not isinstance(expected_ended, datetime)
+        or expected_ended.tzinfo is None
+    ):
+        raise RuntimeEvidenceWorkerFailure("receipt_interval_mismatch")
+    if (
+        started != expected_started.astimezone(UTC)
+        or ended != expected_ended.astimezone(UTC)
+    ):
+        raise RuntimeEvidenceWorkerFailure("receipt_interval_mismatch")
+
+
+def _manifest_time(value: Any) -> datetime:
+    if not isinstance(value, str) or not value or len(value) > 64:
+        raise _ArchiveContractError("capture time is invalid")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise _ArchiveContractError("capture time is invalid") from error
+    if parsed.tzinfo is None:
+        raise _ArchiveContractError("capture time lacks a timezone")
+    return parsed.astimezone(UTC)
+
+
+def _enforce_authoritative_workload_binding(
+    normalized: _NormalizedEvidence, job: dict[str, Any]
+) -> _NormalizedEvidence:
+    workload_id = job.get("workload_asset_id")
+    if workload_id is None:
+        return normalized
+    if (
+        job.get("workload_asset_kind") != AssetKind.AI_WORKLOAD.value
+        or not isinstance(job.get("workload_asset_natural_key"), str)
+        or not str(job["workload_asset_natural_key"]).strip()
+    ):
+        raise RuntimeEvidenceWorkerFailure("workload_binding_mismatch")
+    expected = AssetRef(
+        AssetKind.AI_WORKLOAD,
+        str(job["workload_asset_natural_key"]),
+    )
+    observed_inventory = {
+        item.asset
+        for item in normalized.inventory.assets
+        if item.asset.kind is AssetKind.AI_WORKLOAD
+    }
+    if observed_inventory and observed_inventory != {expected}:
+        raise RuntimeEvidenceWorkerFailure("workload_binding_mismatch")
+
+    activities = []
+    for activity in normalized.activity.activities:
+        workload_entities = [
+            item for item in activity.entities if item.role is ActivityEntityRole.WORKLOAD
+        ]
+        if any(item.asset is not None and item.asset != expected for item in workload_entities):
+            raise RuntimeEvidenceWorkerFailure("workload_binding_mismatch")
+        entities = []
+        bound = False
+        for entity in activity.entities:
+            if entity.role is ActivityEntityRole.WORKLOAD:
+                bound = True
+                entity = replace(
+                    entity,
+                    asset=expected,
+                    correlation=ActivityCorrelation.EXACT_IDENTIFIER,
+                    confidence=1.0,
+                    attributes={**dict(entity.attributes), "enrollment_binding": True},
+                )
+            entities.append(entity)
+        if not bound:
+            entities.append(
+                _bound_workload_entity(expected)
+            )
+        activities.append(replace(activity, entities=tuple(entities)))
+    return _NormalizedEvidence(
+        normalized.inventory,
+        replace(normalized.activity, activities=tuple(activities)),
+        normalized.findings,
+    )
+
+
+def _bound_workload_entity(expected: AssetRef) -> ActivityEntity:
+    return ActivityEntity(
+        role=ActivityEntityRole.WORKLOAD,
+        external_uid=expected.natural_key,
+        display_name="Enrollment-bound workload",
+        asset=expected,
+        correlation=ActivityCorrelation.EXACT_IDENTIFIER,
+        confidence=1.0,
+        attributes={"enrollment_binding": True},
+    )
+
+
+def _apply_hosted_privacy_profile(
+    normalized: _NormalizedEvidence, job: dict[str, Any]
+) -> _NormalizedEvidence:
+    """Remove free-form sender content while preserving reviewed metadata and digests."""
+
+    source_contract = str(job["source_contract"])
+    sensor_name = job.get("sensor_display_name")
+
+    def coverage(items):
+        return tuple(
+            replace(
+                item,
+                detail=(
+                    None
+                    if item.state is CoverageState.COMPLETE
+                    else "Source evidence reported incomplete or unsupported coverage."
+                ),
+            )
+            for item in items
+        )
+
+    inventory_assets = []
+    for assertion in normalized.inventory.assets:
+        attributes = dict(assertion.attributes)
+        if source_contract == "runtime_sensor":
+            attributes.pop("capture_source", None)
+            attributes.pop("product_name", None)
+            attributes.pop("product_version", None)
+            display_name = (
+                str(sensor_name)
+                if isinstance(sensor_name, str) and sensor_name.strip()
+                else "Runtime evidence sensor"
+            )
+        else:
+            role = attributes.get("policy_role")
+            display_name = (
+                f"OpenShell {str(role).replace('_', ' ')}"
+                if role in {"declared_policy", "effective_policy", "boundary_policy"}
+                else "OpenShell policy boundary check"
+                if attributes.get("check") == "boundary"
+                else "OpenShell workload"
+            )
+        inventory_assets.append(
+            replace(assertion, display_name=display_name, attributes=attributes)
+        )
+
+    activity_records = []
+    allowed_activity_attributes = {
+        "ai_attribution_basis",
+        "ai_endpoint_observed",
+        "ai_endpoint_provider",
+        "ai_operation_observed",
+        "container_uid",
+        "credential_binding_event",
+        "destination_domain",
+        "destination_ip",
+        "destination_port",
+        "http_method",
+        "http_status_code",
+        "mapping_generation",
+        "network_protocol",
+        "ocsf_activity_id",
+        "ocsf_class_uid",
+        "policy_generation",
+        "policy_state_id",
+        "pod_uid",
+        "process_name",
+        "process_pid",
+    }
+    for activity in normalized.activity.activities:
+        payload = dict(activity.evidence.payload)
+        record_digest = payload.get("record_sha256")
+        if not isinstance(record_digest, str) or len(record_digest) != 64:
+            raise RuntimeEvidenceWorkerFailure("privacy_boundary_violation")
+        safe_payload = {
+            key: payload[key]
+            for key in ("class_uid", "file_sha256", "record_sha256")
+            if key in payload
+        }
+        safe_entities = tuple(
+            replace(
+                entity,
+                display_name=(
+                    entity.external_uid
+                    if entity.role in {ActivityEntityRole.RESOURCE, ActivityEntityRole.WORKLOAD}
+                    else None
+                ),
+            )
+            for entity in activity.entities
+        )
+        class_uid = safe_payload.get("class_uid", 0)
+        activity_records.append(
+            replace(
+                activity,
+                source_uid=f"runtime-event:{record_digest}",
+                title=f"{source_contract.replace('_', ' ').title()} OCSF activity {class_uid}",
+                session_uid=_opaque_identifier("session", activity.session_uid),
+                trace_uid=_opaque_identifier("trace", activity.trace_uid),
+                span_uid=_opaque_identifier("span", activity.span_uid),
+                parent_span_uid=_opaque_identifier(
+                    "span", activity.parent_span_uid
+                ),
+                evidence=replace(activity.evidence, payload=safe_payload),
+                entities=safe_entities,
+                attributes={
+                    key: value
+                    for key, value in dict(activity.attributes).items()
+                    if key in allowed_activity_attributes
+                },
+            )
+        )
+
+    findings = normalized.findings
+    if findings is not None:
+        sanitized = []
+        for finding in findings.findings:
+            payload = dict(finding.evidence.payload)
+            digest = payload.get("record_sha256")
+            if not isinstance(digest, str) or len(digest) != 64:
+                raise RuntimeEvidenceWorkerFailure("privacy_boundary_violation")
+            class_uid = finding.class_uid
+            sanitized.append(
+                replace(
+                    finding,
+                    source_uid=f"runtime-finding:{digest}",
+                    rule_uid=f"runtime-rule:{hashlib.sha256(finding.rule_uid.encode()).hexdigest()}",
+                    title=f"OpenShell OCSF finding {class_uid}",
+                    description=None,
+                    risk=None,
+                    remediation=None,
+                    remediation_references=(),
+                    class_name=f"OCSF Finding {class_uid}",
+                    evidence=replace(
+                        finding.evidence,
+                        payload={
+                            key: payload[key]
+                            for key in ("class_uid", "record_sha256")
+                            if key in payload
+                        },
+                    ),
+                    affected_resources=(),
+                    compliance={},
+                    attributes={},
+                )
+            )
+        findings = replace(
+            findings,
+            coverage=coverage(findings.coverage),
+            findings=tuple(sanitized),
+        )
+
+    return _NormalizedEvidence(
+        replace(
+            normalized.inventory,
+            coverage=coverage(normalized.inventory.coverage),
+            assets=tuple(inventory_assets),
+        ),
+        replace(
+            normalized.activity,
+            coverage=coverage(normalized.activity.coverage),
+            activities=tuple(activity_records),
+        ),
+        findings,
+    )
+
+
+def _opaque_identifier(label: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    return f"runtime-{label}:{hashlib.sha256(value.encode()).hexdigest()}"
 
 
 def _with_receipt_provenance(
@@ -620,8 +990,10 @@ def _stable_locator(locator: str, root: Path, receipt_id: str) -> str:
     except (OSError, ValueError) as error:
         raise RuntimeEvidenceWorkerFailure("normalization_failed") from error
     suffix = ""
-    if separator and fragment.startswith("line=") and fragment[5:].isdigit():
-        suffix = f"#line={fragment[5:]}"
+    if separator:
+        label, equals, position = fragment.partition("=")
+        if equals and label in {"item", "line"} and position.isdigit():
+            suffix = f"#{label}={position}"
     return (
         f"runtime-evidence://receipts/{receipt_id}/"
         f"{quote(relative.as_posix(), safe='/._-')}{suffix}"

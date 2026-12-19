@@ -136,12 +136,16 @@ _RUNTIME_EVIDENCE_ERROR_SUMMARIES = {
     "archive_invalid": "The evidence archive did not satisfy the reviewed contract.",
     "lease_exhausted": "The evidence job exhausted its bounded retry attempts.",
     "normalization_failed": "The evidence bundle could not be normalized.",
+    "object_integrity_mismatch": "The staged object did not match its accepted receipt.",
     "object_unavailable": "The private evidence object was unavailable.",
     "privacy_boundary_violation": "The evidence bundle crossed the metadata privacy boundary.",
+    "receipt_interval_mismatch": "The bundle interval did not match its signed receipt.",
     "schema_unsupported": "The evidence schema version is unsupported.",
+    "source_uid_conflict": "A source identifier conflicted with prior immutable evidence.",
     "stale_worker": "A stale worker attempted to update a newer job attempt.",
     "worker_timeout": "The evidence worker exceeded its bounded execution window.",
     "worker_unavailable": "The evidence worker was unavailable.",
+    "workload_binding_mismatch": "The bundle did not match its enrollment workload binding.",
 }
 _RUNTIME_RESPONSE_TARGET_KINDS = {
     "disable_agent_runtime": "ai_agent",
@@ -157,6 +161,18 @@ class GatewayConnectionJobCooldown(Exception):
 
 class RuntimeEvidenceClaimLost(RuntimeError):
     """A normalization writer no longer owns the active fenced job attempt."""
+
+
+class RuntimeEvidenceObservationConflict(RuntimeError):
+    """One immutable source UID was reused for different runtime evidence."""
+
+
+def _runtime_evidence_retry_seconds(attempt_count: int, *, cleanup: bool = False) -> int:
+    if type(attempt_count) is not int or not 1 <= attempt_count <= 5:
+        raise ValueError("runtime evidence retry attempt is invalid")
+    base = 60 if cleanup else 30
+    ceiling = 900 if cleanup else 300
+    return min(ceiling, base * (2 ** (attempt_count - 1)))
 
 
 def _sha256_hex(value: str, *, field: str) -> str:
@@ -584,13 +600,13 @@ class PostgresInventoryRepository:
 
     def _assert_runtime_evidence_claim(
         self, connection: psycopg.Connection[Any], tenant_id: str, connection_id: str
-    ) -> None:
+    ) -> Any:
         if self._runtime_evidence_claim is None:
-            return
+            return None
         job_id, attempt_count = self._runtime_evidence_claim
         current = connection.execute(
             """
-            SELECT receipt.sensor_id, receipt.sensor_epoch
+            SELECT job.receipt_id, receipt.sensor_id, receipt.sensor_epoch
             FROM runtime_evidence_normalization_job job
             JOIN runtime_evidence_receipt receipt
               ON receipt.tenant_id = job.tenant_id AND receipt.id = job.receipt_id
@@ -612,6 +628,7 @@ class PostgresInventoryRepository:
             raise RuntimeEvidenceClaimLost(
                 "runtime evidence batch does not belong to the active claim"
             )
+        return current
 
     def claim_gateway_connection_action(
         self,
@@ -722,64 +739,71 @@ class PostgresInventoryRepository:
                 self._assert_collection_claim(connection, tenant_id, batch.connection_id)
                 self._assert_runtime_evidence_claim(connection, tenant_id, batch.connection_id)
                 _lock_tenant_evidence_mutation(connection, tenant_id)
-                self._insert_run(connection, tenant_id, batch)
-                asset_ids: dict[AssetRef, str] = {}
-                for assertion in batch.assets:
-                    asset_id = self._ensure_asset(
-                        connection,
-                        tenant_id,
-                        assertion.asset,
-                        batch.collected_at,
-                    )
-                    asset_ids[assertion.asset] = asset_id
-                    self._upsert_asset_assertion(connection, tenant_id, batch, asset_id, assertion)
+                return self._ingest_inventory_with_connection(connection, tenant_id, batch)
 
-                for assertion in batch.relationships:
-                    source_id = asset_ids.get(assertion.source)
-                    if source_id is None:
-                        source_id = self._ensure_asset(
-                            connection, tenant_id, assertion.source, batch.collected_at
-                        )
-                        asset_ids[assertion.source] = source_id
-                    target_id = asset_ids.get(assertion.target)
-                    if target_id is None:
-                        target_id = self._ensure_asset(
-                            connection, tenant_id, assertion.target, batch.collected_at
-                        )
-                        asset_ids[assertion.target] = target_id
-                    principal_id = self._optional_asset(
-                        connection, tenant_id, assertion.principal_ref, batch.collected_at
-                    )
-                    agent_id = self._optional_asset(
-                        connection, tenant_id, assertion.agent_ref, batch.collected_at
-                    )
-                    self._upsert_relationship(
-                        connection,
-                        tenant_id,
-                        batch,
-                        assertion,
-                        source_id,
-                        target_id,
-                        principal_id,
-                        agent_id,
-                    )
+    def _ingest_inventory_with_connection(
+        self,
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        batch: InventoryBatch,
+    ) -> dict[str, int]:
+        self._insert_run(connection, tenant_id, batch)
+        asset_ids: dict[AssetRef, str] = {}
+        for assertion in batch.assets:
+            asset_id = self._ensure_asset(
+                connection,
+                tenant_id,
+                assertion.asset,
+                batch.collected_at,
+            )
+            asset_ids[assertion.asset] = asset_id
+            self._upsert_asset_assertion(connection, tenant_id, batch, asset_id, assertion)
 
-                withdrawn_assets = 0
-                withdrawn_relationships = 0
-                for coverage in batch.coverage:
-                    if coverage.state is not CoverageState.COMPLETE:
-                        continue
-                    withdrawn_assets += self._withdraw_missing_assets(
-                        connection, tenant_id, batch, coverage.plane
-                    )
-                    withdrawn_relationships += self._withdraw_missing_relationships(
-                        connection, tenant_id, batch, coverage.plane
-                    )
+        for assertion in batch.relationships:
+            source_id = asset_ids.get(assertion.source)
+            if source_id is None:
+                source_id = self._ensure_asset(
+                    connection, tenant_id, assertion.source, batch.collected_at
+                )
+                asset_ids[assertion.source] = source_id
+            target_id = asset_ids.get(assertion.target)
+            if target_id is None:
+                target_id = self._ensure_asset(
+                    connection, tenant_id, assertion.target, batch.collected_at
+                )
+                asset_ids[assertion.target] = target_id
+            principal_id = self._optional_asset(
+                connection, tenant_id, assertion.principal_ref, batch.collected_at
+            )
+            agent_id = self._optional_asset(
+                connection, tenant_id, assertion.agent_ref, batch.collected_at
+            )
+            self._upsert_relationship(
+                connection,
+                tenant_id,
+                batch,
+                assertion,
+                source_id,
+                target_id,
+                principal_id,
+                agent_id,
+            )
 
-                self._refresh_asset_lifecycle(connection, tenant_id)
-                self._refresh_vulnerability_asset_links(connection, tenant_id)
-                self._refresh_activity_entity_asset_links(connection, tenant_id)
+        withdrawn_assets = 0
+        withdrawn_relationships = 0
+        for coverage in batch.coverage:
+            if coverage.state is not CoverageState.COMPLETE:
+                continue
+            withdrawn_assets += self._withdraw_missing_assets(
+                connection, tenant_id, batch, coverage.plane
+            )
+            withdrawn_relationships += self._withdraw_missing_relationships(
+                connection, tenant_id, batch, coverage.plane
+            )
 
+        self._refresh_asset_lifecycle(connection, tenant_id)
+        self._refresh_vulnerability_asset_links(connection, tenant_id)
+        self._refresh_activity_entity_asset_links(connection, tenant_id)
         return {
             "assets": len(batch.assets),
             "relationships": len(batch.relationships),
@@ -795,67 +819,74 @@ class PostgresInventoryRepository:
                 self._assert_collection_claim(connection, tenant_id, batch.connection_id)
                 self._assert_runtime_evidence_claim(connection, tenant_id, batch.connection_id)
                 _lock_tenant_evidence_mutation(connection, tenant_id)
-                self._insert_run(connection, tenant_id, batch)
-                persisted_findings = 0
-                for finding in batch.findings:
-                    if finding.evaluation_result.value == "pass" and not self._finding_exists(
-                        connection, tenant_id, batch, finding
-                    ):
-                        continue
-                    finding_id = self._upsert_finding(
-                        connection,
-                        tenant_id,
-                        batch,
-                        finding,
-                    )
-                    persisted_findings += 1
-                    self._replace_finding_resources(
-                        connection,
-                        tenant_id,
-                        finding_id,
-                        finding,
-                    )
-                    self._replace_finding_compliance(
-                        connection,
-                        tenant_id,
-                        finding_id,
-                        finding,
-                    )
-                    self._insert_finding_observation(
-                        connection,
-                        tenant_id,
-                        finding_id,
-                        batch,
-                        finding,
-                    )
+                return self._ingest_findings_with_connection(connection, tenant_id, batch)
 
-                resolved_missing = 0
-                if batch.may_resolve_missing:
-                    result = connection.execute(
-                        """
-                        UPDATE finding
-                        SET state = 'resolved',
-                            evaluation_result = 'unknown',
-                            resolution_reason = 'absent_from_authoritative_snapshot',
-                            last_changed_at = %s
-                        WHERE tenant_id = %s::uuid
-                          AND connector_id = %s
-                          AND connection_id = %s
-                          AND scope_key = %s
-                          AND last_observed_run_id <> %s
-                          AND state IN ('open', 'unknown')
-                        """,
-                        (
-                            batch.collected_at,
-                            tenant_id,
-                            batch.connector_id,
-                            batch.connection_id,
-                            batch.scope_key,
-                            batch.run_id,
-                        ),
-                    )
-                    resolved_missing = result.rowcount
+    def _ingest_findings_with_connection(
+        self,
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        batch: FindingBatch,
+    ) -> dict[str, int]:
+        self._insert_run(connection, tenant_id, batch)
+        persisted_findings = 0
+        for finding in batch.findings:
+            if finding.evaluation_result.value == "pass" and not self._finding_exists(
+                connection, tenant_id, batch, finding
+            ):
+                continue
+            finding_id = self._upsert_finding(
+                connection,
+                tenant_id,
+                batch,
+                finding,
+            )
+            persisted_findings += 1
+            self._replace_finding_resources(
+                connection,
+                tenant_id,
+                finding_id,
+                finding,
+            )
+            self._replace_finding_compliance(
+                connection,
+                tenant_id,
+                finding_id,
+                finding,
+            )
+            self._insert_finding_observation(
+                connection,
+                tenant_id,
+                finding_id,
+                batch,
+                finding,
+            )
 
+        resolved_missing = 0
+        if batch.may_resolve_missing:
+            result = connection.execute(
+                """
+                UPDATE finding
+                SET state = 'resolved',
+                    evaluation_result = 'unknown',
+                    resolution_reason = 'absent_from_authoritative_snapshot',
+                    last_changed_at = %s
+                WHERE tenant_id = %s::uuid
+                  AND connector_id = %s
+                  AND connection_id = %s
+                  AND scope_key = %s
+                  AND last_observed_run_id <> %s
+                  AND state IN ('open', 'unknown')
+                """,
+                (
+                    batch.collected_at,
+                    tenant_id,
+                    batch.connector_id,
+                    batch.connection_id,
+                    batch.scope_key,
+                    batch.run_id,
+                ),
+            )
+            resolved_missing = result.rowcount
         return {"findings": persisted_findings, "resolved_missing": resolved_missing}
 
     def ingest_vulnerabilities(self, tenant_id: str, batch: VulnerabilityBatch) -> dict[str, int]:
@@ -917,104 +948,163 @@ class PostgresInventoryRepository:
     def ingest_activity(self, tenant_id: str, batch: ActivityBatch) -> dict[str, int]:
         """Append immutable activity observations and link only existing inventory."""
 
-        inserted = 0
-        linked_entities = 0
-        unresolved_entities = 0
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 self._assert_runtime_evidence_claim(connection, tenant_id, batch.connection_id)
                 _lock_tenant_evidence_mutation(connection, tenant_id)
-                self._insert_run(connection, tenant_id, batch)
-                for activity in batch.activities:
-                    row = connection.execute(
+                return self._ingest_activity_with_connection(connection, tenant_id, batch)
+
+    def _ingest_activity_with_connection(
+        self,
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        batch: ActivityBatch,
+        *,
+        runtime_receipt_id: str | None = None,
+        strict_conflicts: bool = False,
+    ) -> dict[str, int]:
+        inserted = 0
+        duplicates = 0
+        linked_entities = 0
+        unresolved_entities = 0
+        self._insert_run(connection, tenant_id, batch)
+        for activity in batch.activities:
+            row = connection.execute(
+                """
+                INSERT INTO activity_event
+                  (tenant_id, connector_id, connection_id, run_id, scope_key,
+                   source_uid, category, activity_name, title, outcome, provider,
+                   account_uid, region, occurred_at, source_observed_at,
+                   session_uid, trace_uid, session_key, span_uid, parent_span_uid,
+                   completed_at, duration_ms, telemetry_convention, content_policy,
+                   evidence, attributes)
+                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s::jsonb, %s::jsonb)
+                ON CONFLICT (tenant_id, connector_id, connection_id, source_uid)
+                DO NOTHING
+                RETURNING id
+                """,
+                (
+                    tenant_id,
+                    batch.connector_id,
+                    batch.connection_id,
+                    batch.run_id,
+                    batch.scope_key,
+                    activity.source_uid,
+                    activity.category.value,
+                    activity.activity_name,
+                    activity.title,
+                    activity.outcome.value,
+                    activity.provider,
+                    activity.account_uid,
+                    activity.region,
+                    activity.occurred_at,
+                    activity.observed_at,
+                    activity.session_uid,
+                    activity.trace_uid,
+                    _activity_session_key(batch, activity),
+                    activity.span_uid,
+                    activity.parent_span_uid,
+                    activity.completed_at,
+                    activity.duration_ms,
+                    activity.telemetry_convention,
+                    activity.content_policy,
+                    json.dumps(_evidence_json(activity.evidence)),
+                    json.dumps(dict(activity.attributes)),
+                ),
+            ).fetchone()
+            relation = "observed"
+            if row is None:
+                duplicates += 1
+                existing = connection.execute(
+                    """
+                    SELECT id, evidence
+                    FROM activity_event
+                    WHERE tenant_id = %s::uuid AND connector_id = %s
+                      AND connection_id = %s AND source_uid = %s
+                    """,
+                    (
+                        tenant_id,
+                        batch.connector_id,
+                        batch.connection_id,
+                        activity.source_uid,
+                    ),
+                ).fetchone()
+                if existing is None:
+                    raise RuntimeEvidenceObservationConflict(
+                        "activity conflict could not be resolved"
+                    )
+                incoming_digest = dict(activity.evidence.payload).get("record_sha256")
+                existing_payload = (existing["evidence"] or {}).get("payload", {})
+                existing_digest = existing_payload.get("record_sha256")
+                if strict_conflicts and (
+                    not isinstance(incoming_digest, str)
+                    or incoming_digest != existing_digest
+                ):
+                    raise RuntimeEvidenceObservationConflict(
+                        "activity source identifier conflicts with immutable evidence"
+                    )
+                activity_id = str(existing["id"])
+                relation = "duplicate"
+            else:
+                inserted += 1
+                activity_id = str(row["id"])
+                for position, entity in enumerate(activity.entities):
+                    entity_row = connection.execute(
                         """
-                        INSERT INTO activity_event
-                          (tenant_id, connector_id, connection_id, run_id, scope_key,
-                           source_uid, category, activity_name, title, outcome, provider,
-                           account_uid, region, occurred_at, source_observed_at,
-                           session_uid, trace_uid, session_key, span_uid, parent_span_uid,
-                           completed_at, duration_ms, telemetry_convention, content_policy,
-                           evidence, attributes)
-                        VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s::jsonb, %s::jsonb)
-                        ON CONFLICT (tenant_id, connector_id, connection_id, source_uid)
-                        DO NOTHING
-                        RETURNING id
+                        INSERT INTO activity_entity
+                          (tenant_id, activity_id, position, role, external_uid,
+                           display_name, asset_kind, asset_natural_key, asset_id,
+                           correlation, confidence, attributes)
+                        VALUES (
+                          %s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s,
+                          (SELECT id FROM asset
+                           WHERE tenant_id = %s::uuid AND kind = %s
+                             AND natural_key = %s),
+                          %s, %s, %s::jsonb
+                        )
+                        RETURNING asset_id
                         """,
                         (
                             tenant_id,
-                            batch.connector_id,
-                            batch.connection_id,
-                            batch.run_id,
-                            batch.scope_key,
-                            activity.source_uid,
-                            activity.category.value,
-                            activity.activity_name,
-                            activity.title,
-                            activity.outcome.value,
-                            activity.provider,
-                            activity.account_uid,
-                            activity.region,
-                            activity.occurred_at,
-                            activity.observed_at,
-                            activity.session_uid,
-                            activity.trace_uid,
-                            _activity_session_key(batch, activity),
-                            activity.span_uid,
-                            activity.parent_span_uid,
-                            activity.completed_at,
-                            activity.duration_ms,
-                            activity.telemetry_convention,
-                            activity.content_policy,
-                            json.dumps(_evidence_json(activity.evidence)),
-                            json.dumps(dict(activity.attributes)),
+                            activity_id,
+                            position,
+                            entity.role.value,
+                            entity.external_uid,
+                            entity.display_name,
+                            entity.asset.kind.value if entity.asset else None,
+                            entity.asset.natural_key if entity.asset else None,
+                            tenant_id,
+                            entity.asset.kind.value if entity.asset else None,
+                            entity.asset.natural_key if entity.asset else None,
+                            entity.correlation.value,
+                            entity.confidence,
+                            json.dumps(dict(entity.attributes)),
                         ),
                     ).fetchone()
-                    if row is None:
-                        continue
-                    inserted += 1
-                    activity_id = str(row["id"])
-                    for position, entity in enumerate(activity.entities):
-                        entity_row = connection.execute(
-                            """
-                            INSERT INTO activity_entity
-                              (tenant_id, activity_id, position, role, external_uid,
-                               display_name, asset_kind, asset_natural_key, asset_id,
-                               correlation, confidence, attributes)
-                            VALUES (
-                              %s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s,
-                              (SELECT id FROM asset
-                               WHERE tenant_id = %s::uuid AND kind = %s
-                                 AND natural_key = %s),
-                              %s, %s, %s::jsonb
-                            )
-                            RETURNING asset_id
-                            """,
-                            (
-                                tenant_id,
-                                activity_id,
-                                position,
-                                entity.role.value,
-                                entity.external_uid,
-                                entity.display_name,
-                                entity.asset.kind.value if entity.asset else None,
-                                entity.asset.natural_key if entity.asset else None,
-                                tenant_id,
-                                entity.asset.kind.value if entity.asset else None,
-                                entity.asset.natural_key if entity.asset else None,
-                                entity.correlation.value,
-                                entity.confidence,
-                                json.dumps(dict(entity.attributes)),
-                            ),
-                        ).fetchone()
-                        if entity_row["asset_id"] is None:
-                            unresolved_entities += 1
-                        else:
-                            linked_entities += 1
+                    if entity_row["asset_id"] is None:
+                        unresolved_entities += 1
+                    else:
+                        linked_entities += 1
+            if runtime_receipt_id is not None:
+                record_digest = dict(activity.evidence.payload).get("record_sha256")
+                if not isinstance(record_digest, str):
+                    raise RuntimeEvidenceObservationConflict(
+                        "runtime activity is missing its immutable digest"
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_evidence_activity_link
+                      (tenant_id, receipt_id, activity_id, relation, record_sha256)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s)
+                    ON CONFLICT (tenant_id, receipt_id, activity_id) DO NOTHING
+                    """,
+                    (tenant_id, runtime_receipt_id, activity_id, relation, record_digest),
+                )
         return {
             "activities": inserted,
-            "duplicates": len(batch.activities) - inserted,
+            "duplicates": duplicates,
             "linked_entities": linked_entities,
             "unresolved_entities": unresolved_entities,
         }
@@ -7944,11 +8034,8 @@ class PostgresInventoryRepository:
                           lease_expires_at = now() + make_interval(secs => %s),
                           completed_at = NULL, modal_call_id = NULL,
                           error_code = NULL, error_summary = NULL
-                      WHERE id = %s::uuid AND attempt_count < max_attempts
-                        AND (
-                          state = 'queued'
-                          OR (state = 'running' AND lease_expires_at < now())
-                        )
+                      WHERE id = %s::uuid AND state = 'queued'
+                        AND available_at <= now() AND attempt_count < max_attempts
                       RETURNING *
                     )
                     SELECT claimed.*, receipt.sensor_id, receipt.key_id,
@@ -7961,7 +8048,9 @@ class PostgresInventoryRepository:
                            receipt.source_observed_started_at,
                            receipt.source_observed_ended_at,
                            receipt.server_received_at, upload.object_key,
-                           sensor.workload_asset_id, sensor_key.key_version,
+                           sensor.workload_asset_id,
+                           sensor.display_name AS sensor_display_name,
+                           sensor_key.key_version,
                            workload.kind AS workload_asset_kind,
                            workload.natural_key AS workload_asset_natural_key
                     FROM claimed
@@ -7998,7 +8087,7 @@ class PostgresInventoryRepository:
                 SET modal_call_id = %s
                 WHERE id = %s::uuid AND attempt_count = %s
                   AND (
-                    state = 'queued'
+                    (state = 'queued' AND available_at <= now())
                     OR (state = 'running' AND lease_expires_at > now())
                   )
                 RETURNING id
@@ -8012,52 +8101,121 @@ class PostgresInventoryRepository:
     ) -> dict[str, Any]:
         """Fence completion to the active attempt and clear transient object identity."""
 
-        encoded = _runtime_evidence_result_json(result)
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
-                row = connection.execute(
-                    """
-                    UPDATE runtime_evidence_normalization_job
-                    SET state = 'succeeded', result = %s::jsonb,
-                        error_code = NULL, error_summary = NULL,
-                        completed_at = now(), lease_expires_at = NULL
-                    WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
-                      AND lease_expires_at > now()
-                    RETURNING tenant_id, receipt_id, state, completed_at
-                    """,
-                    (encoded, job_id, attempt_count),
-                ).fetchone()
-                if row is None:
-                    raise RuntimeEvidenceClaimLost(
-                        "runtime evidence job is no longer claimable"
-                    )
-                receipt = connection.execute(
-                    """
-                    SELECT sensor_id, sensor_epoch, upload_intent_id
-                    FROM runtime_evidence_receipt
-                    WHERE tenant_id = %s::uuid AND id = %s::uuid
-                    """,
-                    (row["tenant_id"], row["receipt_id"]),
-                ).fetchone()
-                connection.execute(
-                    """
-                    UPDATE runtime_sensor_checkpoint
-                    SET last_normalized_at = now(), updated_at = now()
-                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
-                      AND sensor_epoch = %s
-                    """,
-                    (row["tenant_id"], receipt["sensor_id"], receipt["sensor_epoch"]),
-                )
-                cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                return self._complete_runtime_evidence_job_with_connection(
                     connection,
-                    str(row["tenant_id"]),
-                    str(receipt["upload_intent_id"]),
-                    reason="normalized",
+                    job_id,
+                    result,
+                    attempt_count=attempt_count,
                 )
+
+    def publish_runtime_evidence_job(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        attempt_count: int,
+        inventory: InventoryBatch,
+        activity: ActivityBatch,
+        findings: FindingBatch | None,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically publish every normalized plane, receipt link, and job result."""
+
+        batches = (inventory, activity, *((findings,) if findings is not None else ()))
+        if any(batch.connection_id != inventory.connection_id for batch in batches):
+            raise RuntimeEvidenceClaimLost(
+                "runtime evidence batches do not share the active connection"
+            )
+        scoped = self.for_runtime_evidence_claim(job_id, attempt_count)
+        with scoped._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                claim = scoped._assert_runtime_evidence_claim(
+                    connection, tenant_id, inventory.connection_id
+                )
+                _lock_tenant_evidence_mutation(connection, tenant_id)
+                inventory_result = scoped._ingest_inventory_with_connection(
+                    connection, tenant_id, inventory
+                )
+                activity_result = scoped._ingest_activity_with_connection(
+                    connection,
+                    tenant_id,
+                    activity,
+                    runtime_receipt_id=str(claim["receipt_id"]),
+                    strict_conflicts=True,
+                )
+                findings_result = (
+                    scoped._ingest_findings_with_connection(
+                        connection, tenant_id, findings
+                    )
+                    if findings is not None
+                    else {"findings": 0}
+                )
+                persisted = {
+                    **result,
+                    "normalized_assets": int(inventory_result["assets"]),
+                    "normalized_activities": int(activity_result["activities"]),
+                    "normalized_findings": int(findings_result["findings"]),
+                }
+                return scoped._complete_runtime_evidence_job_with_connection(
+                    connection,
+                    job_id,
+                    persisted,
+                    attempt_count=attempt_count,
+                )
+
+    def _complete_runtime_evidence_job_with_connection(
+        self,
+        connection: psycopg.Connection[Any],
+        job_id: str,
+        result: dict[str, Any],
+        *,
+        attempt_count: int,
+    ) -> dict[str, Any]:
+        encoded = _runtime_evidence_result_json(result)
+        row = connection.execute(
+            """
+            UPDATE runtime_evidence_normalization_job
+            SET state = 'succeeded', result = %s::jsonb,
+                error_code = NULL, error_summary = NULL,
+                completed_at = now(), lease_expires_at = NULL
+            WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+              AND lease_expires_at > now()
+            RETURNING tenant_id, receipt_id, state, completed_at
+            """,
+            (encoded, job_id, attempt_count),
+        ).fetchone()
+        if row is None:
+            raise RuntimeEvidenceClaimLost("runtime evidence job is no longer claimable")
+        receipt = connection.execute(
+            """
+            SELECT sensor_id, sensor_epoch, upload_intent_id
+            FROM runtime_evidence_receipt
+            WHERE tenant_id = %s::uuid AND id = %s::uuid
+            """,
+            (row["tenant_id"], row["receipt_id"]),
+        ).fetchone()
+        connection.execute(
+            """
+            UPDATE runtime_sensor_checkpoint
+            SET last_normalized_at = now(), updated_at = now()
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+              AND sensor_epoch = %s
+            """,
+            (row["tenant_id"], receipt["sensor_id"], receipt["sensor_epoch"]),
+        )
+        cleanup_job_id = self._queue_runtime_evidence_cleanup(
+            connection,
+            str(row["tenant_id"]),
+            str(receipt["upload_intent_id"]),
+            reason="normalized",
+        )
         return {
             "state": row["state"],
             "completed_at": row["completed_at"],
             "cleanup_job_id": cleanup_job_id,
+            "result": result,
         }
 
     def record_runtime_evidence_job_failure(
@@ -8088,7 +8246,12 @@ class PostgresInventoryRepository:
                         modal_call_id = CASE
                                           WHEN %s AND attempt_count < max_attempts THEN NULL
                                           ELSE modal_call_id
-                                        END
+                                        END,
+                        available_at = CASE
+                          WHEN %s AND attempt_count < max_attempts
+                            THEN now() + make_interval(secs => %s)
+                          ELSE available_at
+                        END
                     WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
                       AND lease_expires_at > now()
                     RETURNING tenant_id, receipt_id, state
@@ -8099,6 +8262,8 @@ class PostgresInventoryRepository:
                         error_code,
                         error_summary,
                         retryable,
+                        retryable,
+                        _runtime_evidence_retry_seconds(attempt_count),
                         job_id,
                         attempt_count,
                     ),
@@ -8150,7 +8315,11 @@ class PostgresInventoryRepository:
                         SET state = %s,
                             completed_at = CASE WHEN %s THEN now() ELSE NULL END,
                             lease_expires_at = NULL, modal_call_id = NULL,
-                            error_code = %s, error_summary = %s
+                            error_code = %s, error_summary = %s,
+                            available_at = CASE
+                              WHEN %s THEN available_at
+                              ELSE now() + make_interval(secs => %s)
+                            END
                         WHERE id = %s::uuid AND state = 'running'
                         """,
                         (
@@ -8158,6 +8327,8 @@ class PostgresInventoryRepository:
                             exhausted,
                             error_code,
                             _runtime_evidence_error_summary(error_code),
+                            exhausted,
+                            _runtime_evidence_retry_seconds(int(job["attempt_count"])),
                             job["id"],
                         ),
                     )
@@ -8195,8 +8366,9 @@ class PostgresInventoryRepository:
                 """
                 SELECT id
                 FROM runtime_evidence_normalization_job
-                WHERE state = 'queued' AND attempt_count < max_attempts
-                ORDER BY created_at, id
+                WHERE state = 'queued' AND available_at <= now()
+                  AND attempt_count < max_attempts
+                ORDER BY available_at, created_at, id
                 LIMIT %s
                 """,
                 (limit,),
@@ -8271,11 +8443,8 @@ class PostgresInventoryRepository:
                           total_attempt_count = total_attempt_count + 1,
                           lease_expires_at = now() + make_interval(secs => %s),
                           completed_at = NULL, error_code = NULL
-                      WHERE id = %s::uuid AND attempt_count < max_attempts
-                        AND (
-                          state = 'queued'
-                          OR (state = 'running' AND lease_expires_at < now())
-                        )
+                      WHERE id = %s::uuid AND state = 'queued'
+                        AND available_at <= now() AND attempt_count < max_attempts
                       RETURNING *
                     )
                     SELECT claimed.*, upload.object_key
@@ -8340,13 +8509,24 @@ class PostgresInventoryRepository:
                                      WHEN attempt_count < max_attempts THEN NULL
                                      ELSE now()
                                    END,
-                    lease_expires_at = NULL, error_code = %s
+                    lease_expires_at = NULL, error_code = %s,
+                    available_at = CASE
+                      WHEN attempt_count < max_attempts
+                        THEN now() + make_interval(secs => %s)
+                      ELSE available_at
+                    END
                 WHERE id = %s::uuid AND state = 'running'
                   AND generation = %s AND attempt_count = %s
                   AND lease_expires_at > now()
                 RETURNING state
                 """,
-                (error_code, job_id, generation, attempt_count),
+                (
+                    error_code,
+                    _runtime_evidence_retry_seconds(attempt_count, cleanup=True),
+                    job_id,
+                    generation,
+                    attempt_count,
+                ),
             ).fetchone()
         return None if row is None else row["state"] == "queued"
 
@@ -8381,6 +8561,16 @@ class PostgresInventoryRepository:
                       WHEN job.attempt_count < job.max_attempts
                         THEN 'worker_timeout'
                       ELSE 'lease_exhausted'
+                    END,
+                    available_at = CASE
+                      WHEN job.attempt_count < job.max_attempts THEN
+                        now() + make_interval(
+                          secs => LEAST(
+                            900,
+                            60 * power(2, GREATEST(job.attempt_count - 1, 0))
+                          )
+                        )
+                      ELSE job.available_at
                     END
                 FROM candidates
                 WHERE job.id = candidates.id
@@ -8400,8 +8590,9 @@ class PostgresInventoryRepository:
                 """
                 SELECT id
                 FROM runtime_evidence_object_cleanup_job
-                WHERE state = 'queued' AND attempt_count < max_attempts
-                ORDER BY created_at, id
+                WHERE state = 'queued' AND available_at <= now()
+                  AND attempt_count < max_attempts
+                ORDER BY available_at, created_at, id
                 LIMIT %s
                 """,
                 (limit,),
@@ -8420,7 +8611,8 @@ class PostgresInventoryRepository:
                 SET state = 'queued', generation = generation + 1,
                     attempt_count = 0, error_code = NULL,
                     started_at = NULL, completed_at = NULL,
-                    lease_expires_at = NULL, last_requeued_at = now()
+                    lease_expires_at = NULL, available_at = now(),
+                    last_requeued_at = now()
                 FROM runtime_evidence_upload_intent upload
                 WHERE job.tenant_id = %s::uuid AND job.id = %s::uuid
                   AND job.state = 'failed' AND job.generation < 100

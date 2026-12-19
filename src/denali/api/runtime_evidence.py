@@ -46,6 +46,16 @@ _OBJECT_KEY_RE = re.compile(
     r"^runtime-evidence/v1/[0-9a-f-]{36}/[0-9a-f-]{36}/[1-9][0-9]*/"
     r"[0-9a-f-]{36}\.zip$"
 )
+RUNTIME_EVIDENCE_LOSS_REASONS = frozenset(
+    {
+        "buffer_overflow",
+        "local_storage_unavailable",
+        "policy_filtered",
+        "sender_shutdown",
+        "source_unavailable",
+        "telemetry_interrupted",
+    }
+)
 _LOSS_REASONS = Literal[
     "buffer_overflow",
     "local_storage_unavailable",
@@ -54,6 +64,10 @@ _LOSS_REASONS = Literal[
     "source_unavailable",
     "telemetry_interrupted",
 ]
+
+
+class RuntimeEvidenceObjectIntegrityError(RuntimeError):
+    """The staged object no longer matches its immutable accepted receipt."""
 
 
 class RuntimeEvidenceRepository(Protocol):
@@ -223,7 +237,9 @@ class S3RuntimeEvidenceObjectStore:
                 while chunk := stream.read(1024 * 1024):
                     size += len(chunk)
                     if size > expected_bytes:
-                        raise ValueError("runtime evidence object exceeds its accepted size")
+                        raise RuntimeEvidenceObjectIntegrityError(
+                            "runtime evidence object exceeds its accepted size"
+                        )
                     digest.update(chunk)
                     output.write(chunk)
         except Exception:
@@ -235,7 +251,9 @@ class S3RuntimeEvidenceObjectStore:
                 close()
         if size != expected_bytes or digest.hexdigest() != expected_sha256:
             destination.unlink(missing_ok=True)
-            raise ValueError("runtime evidence object differs from its accepted receipt")
+            raise RuntimeEvidenceObjectIntegrityError(
+                "runtime evidence object differs from its accepted receipt"
+            )
 
     def delete_object(self, object_key: str) -> None:
         _validate_object_key(object_key)
