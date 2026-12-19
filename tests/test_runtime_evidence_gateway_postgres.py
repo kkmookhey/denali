@@ -1837,7 +1837,8 @@ def _runtime_publish_batches(
     *,
     claim: dict[str, object],
 ) -> tuple[InventoryBatch, ActivityBatch]:
-    now = datetime.now(UTC)
+    now = claim["server_received_at"]
+    assert isinstance(now, datetime)
     inventory = InventoryBatch(
         connector_id="test.runtime-evidence.atomic.inventory",
         connection_id=connection_id,
@@ -1903,7 +1904,8 @@ def _runtime_finding_publish_batches(
     state: FindingState,
     collected_at: datetime | None = None,
 ) -> tuple[InventoryBatch, ActivityBatch, FindingBatch]:
-    now = collected_at or datetime.now(UTC)
+    now = collected_at or claim["server_received_at"]
+    assert isinstance(now, datetime)
     coverage = (
         Coverage(
             "runtime_evidence_finding_lifecycle",
@@ -2089,7 +2091,45 @@ def test_runtime_evidence_publication_is_atomic_and_links_exact_duplicates(
             result=result,
         )
 
+    with pytest.raises(RuntimeEvidenceProvenanceMismatch):
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=replace(
+                inventory,
+                collected_at=inventory.collected_at + timedelta(seconds=1),
+            ),
+            activity=activity,
+            findings=None,
+            result=result,
+        )
+
     [record] = activity.activities
+    tampered_observed_at = record.evidence.observed_at + timedelta(seconds=1)
+    with pytest.raises(RuntimeEvidenceProvenanceMismatch):
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=inventory,
+            activity=replace(
+                activity,
+                activities=(
+                    replace(
+                        record,
+                        observed_at=tampered_observed_at,
+                        evidence=replace(
+                            record.evidence,
+                            observed_at=tampered_observed_at,
+                        ),
+                    ),
+                ),
+            ),
+            findings=None,
+            result=result,
+        )
+
     tampered_receipt = dict(record.evidence.payload["runtime_receipt"])
     tampered_receipt["sensor_id"] = "77777777-7777-4777-8777-777777777777"
     tampered_record = replace(

@@ -7764,7 +7764,7 @@ class PostgresInventoryRepository:
         intent_id: str,
         *,
         reason: str,
-    ) -> tuple[str, bool]:
+    ) -> str:
         row = connection.execute(
             """
             INSERT INTO runtime_evidence_object_cleanup_job
@@ -8243,6 +8243,11 @@ class PostgresInventoryRepository:
             raise RuntimeEvidenceProvenanceMismatch(
                 "runtime evidence batch run does not match the active receipt"
             )
+        expected_observed_at = claim["server_received_at"]
+        if any(batch.collected_at != expected_observed_at for batch in batches):
+            raise RuntimeEvidenceProvenanceMismatch(
+                "runtime evidence batch timestamp does not match the active receipt"
+            )
         expected = {
             "receipt_id": str(claim["receipt_id"]),
             "sensor_id": str(claim["sensor_id"]),
@@ -8277,6 +8282,7 @@ class PostgresInventoryRepository:
                 not isinstance(provenance, dict)
                 or provenance != expected
                 or not evidence.locator.startswith(expected_locator_prefix)
+                or evidence.observed_at != expected_observed_at
             ):
                 raise RuntimeEvidenceProvenanceMismatch(
                     "canonical evidence provenance does not match the active receipt"
