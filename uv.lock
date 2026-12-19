@@ -179,6 +179,15 @@ wheels = [
 ]
 
 [[package]]
+name = "appdirs"
+version = "1.4.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d7/d8/05696357e0311f5b5c316d7b95f46c669dd9c15aaeecbb48c7d0aeb88c40/appdirs-1.4.4.tar.gz", hash = "sha256:7d5d0167b2b1ba821647616af46a749d1c653740dd0d2415100fe26e27afdf41", size = 13470, upload-time = "2020-05-11T07:59:51.037Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3b/00/2344469e2084fb287c2e0b57b72910309874c3245463acd6cf5e3db69324/appdirs-1.4.4-py2.py3-none-any.whl", hash = "sha256:a841dacd6b99318a741b166adb07e19ee71a274450e68237b4650ca1055ab128", size = 9566, upload-time = "2020-05-11T07:59:49.499Z" },
+]
+
+[[package]]
 name = "attrs"
 version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -548,7 +557,7 @@ wheels = [
 
 [[package]]
 name = "clerk-backend-api"
-version = "7.0.0"
+version = "7.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -557,9 +566,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyjwt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d8/48/de97a14a8fcc9da3f37ed2d6320be489f4dd076e640c9bac60482f620e59/clerk_backend_api-7.0.0.tar.gz", hash = "sha256:2ff8eab7a75d7ff527cadfaf4ebba53ee5316ac1f7bc22f0d0d6f1b8033082f0", size = 291950, upload-time = "2026-08-11T13:50:25.109Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1f/fd/ef2a4b93e0a78cd53aed68c419b4a4a54c545e53e5bf29fa94bd2ae54c79/clerk_backend_api-7.3.0.tar.gz", hash = "sha256:b90a9fb0c746b9f08a8c5ef46716b739d3596b05d67ebc3068eaf45594de5fa3", size = 361436, upload-time = "2026-12-18T18:15:32.842Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f4/11/ba1731756d7e8bce06ac3428604629600cde7c17f1b8415277f62f18657c/clerk_backend_api-7.0.0-py3-none-any.whl", hash = "sha256:8df8639dcdaa600dbd1a26878ecaeb6dcc724b2d21247eb6abef4cbd73be9eb5", size = 598066, upload-time = "2026-08-11T13:50:23.67Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/24/2243326a25dca3e26f261fb6a9328fbe22fd47306dd0fe053c05b8e53f2f/clerk_backend_api-7.3.0-py3-none-any.whl", hash = "sha256:0f7e5f4eb76529e68ac230e0ca4e4c8a1fe122a08a20dfdfdc736656556177ff", size = 747400, upload-time = "2026-12-18T18:15:31.399Z" },
 ]
 
 [[package]]
@@ -641,6 +650,7 @@ name = "denali-ai-security"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "fissix" },
     { name = "httpx" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pyyaml" },
@@ -678,8 +688,9 @@ hosted = [
 requires-dist = [
     { name = "azure-identity", marker = "extra == 'azure'", specifier = ">=1.17" },
     { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.43.9" },
-    { name = "clerk-backend-api", marker = "extra == 'api'", specifier = ">=6.0.0" },
+    { name = "clerk-backend-api", marker = "extra == 'api'", specifier = ">=7,<8" },
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115" },
+    { name = "fissix", specifier = ">=24.4.24,<25" },
     { name = "google-auth", marker = "extra == 'gcp'", specifier = ">=2.35" },
     { name = "google-cloud-logging", marker = "extra == 'gcp'", specifier = ">=3.12" },
     { name = "httpx", specifier = ">=0.27" },
@@ -688,6 +699,7 @@ requires-dist = [
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'github'", specifier = ">=2.9" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pyyaml", specifier = ">=6.0" },
+    { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'api'", specifier = ">=0.30" },
 ]
@@ -707,6 +719,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/8a/02/91e3416a8fdd715abb903a952a6bec7cdd8d14eed55d415fc8595524c319/fastapi-0.141.1.tar.gz", hash = "sha256:e8822fc40db1e1858054d7a949a888695bc9bdce70139178e33bd2871a453ca1", size = 425799, upload-time = "2026-07-29T17:18:05.568Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/03/10388a42375ee7e4ac9b94eb2c5c569c8b5795e377e701c9ac3ad63de890/fastapi-0.141.1-py3-none-any.whl", hash = "sha256:bfb91aa2d334c61cb35ba9a116fc123b3d3df31640b801cf57a7a78ec3f603b3", size = 131954, upload-time = "2026-07-29T17:18:04.364Z" },
+]
+
+[[package]]
+name = "fissix"
+version = "24.4.24"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "appdirs" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/11/fb/174b49419d4f4d057e65cecba8107a8074a67a3aea59bc80f4e50875b479/fissix-24.4.24.tar.gz", hash = "sha256:7e8f1e448d1ebc1c8be68be8bf71123650710076ea9dcecb7801804b04f43547", size = 160270, upload-time = "2024-04-24T08:11:00.758Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/c9/7d293a9ea42ef05d6260714f8cf641ba64fab438be55312b1c719d4e7cc6/fissix-24.4.24-py3-none-any.whl", hash = "sha256:be7f5c66e9e212bd9b3365c9e8f2453e973d0a645f31c8eba842724adb4c0c50", size = 188533, upload-time = "2024-04-24T08:10:57.139Z" },
 ]
 
 [[package]]

@@ -146,6 +146,8 @@ import type {
   RuntimeDetectionDetail,
   RuntimeDetectionEvaluation,
   RuntimeDetectionSummary,
+  BehavioralRuntimeEvaluation,
+  BehavioralRuntimeStatus,
   RuntimeInvestigation,
   RuntimeInvestigationDetail,
   RuntimeInvestigationSummary,
@@ -802,6 +804,8 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
               evaluations={detectionEvaluations}
               coverage={coverage}
               navigation={filterNavigation}
+              canWrite={canWrite}
+              onRefresh={loadAll}
               onOpenDetection={(id) => openDrawer("detection", id)}
             />
           ) : page === "investigations" ? (
@@ -2719,6 +2723,8 @@ function RuntimeDetectionsPage({
   evaluations,
   coverage,
   navigation,
+  canWrite,
+  onRefresh,
   onOpenDetection,
 }: {
   summary: RuntimeDetectionSummary;
@@ -2726,8 +2732,54 @@ function RuntimeDetectionsPage({
   evaluations: RuntimeDetectionEvaluation[];
   coverage: Coverage[];
   navigation: FilterNavigation;
+  canWrite: boolean;
+  onRefresh: () => Promise<void>;
   onOpenDetection: (id: string) => void;
 }) {
+  const [behaviorStatus, setBehaviorStatus] = useState<BehavioralRuntimeStatus | null>(null);
+  const [behaviorEvaluations, setBehaviorEvaluations] = useState<BehavioralRuntimeEvaluation[]>([]);
+  const [behaviorBusy, setBehaviorBusy] = useState(false);
+  const [behaviorError, setBehaviorError] = useState<string | null>(null);
+  const loadBehavior = useCallback(async () => {
+    try {
+      const [statusResult, evaluationsResult] = await Promise.all([
+        api.behavioralRuntimeStatus(),
+        api.behavioralRuntimeEvaluations(),
+      ]);
+      setBehaviorStatus(statusResult);
+      setBehaviorEvaluations(evaluationsResult.items);
+      setBehaviorError(null);
+      return statusResult;
+    } catch (cause) {
+      setBehaviorError(cause instanceof Error ? cause.message : "Unable to load behavioral reasoning");
+      return null;
+    }
+  }, []);
+  useEffect(() => { void loadBehavior(); }, [loadBehavior]);
+  const behaviorRunning = behaviorStatus?.latest_job?.state === "queued" || behaviorStatus?.latest_job?.state === "running";
+  useEffect(() => {
+    if (!behaviorRunning) return undefined;
+    const timer = window.setInterval(() => {
+      void loadBehavior().then((next) => {
+        if (next?.latest_job?.state === "succeeded" || next?.latest_job?.state === "failed") {
+          void onRefresh();
+        }
+      });
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [behaviorRunning, loadBehavior, onRefresh]);
+  const startBehavioralEvaluation = async () => {
+    setBehaviorBusy(true);
+    setBehaviorError(null);
+    try {
+      await api.startBehavioralRuntimeEvaluation(24);
+      await loadBehavior();
+    } catch (cause) {
+      setBehaviorError(cause instanceof Error ? cause.message : "Unable to start behavioral reasoning");
+    } finally {
+      setBehaviorBusy(false);
+    }
+  };
   const search = navigation.values.q ?? "";
   const severity = navigation.values.severity ?? "all";
   const state = navigation.values.state ?? "open";
@@ -2747,6 +2799,39 @@ function RuntimeDetectionsPage({
 
   return <div className="page-stack detections-page">
     <section className="page-intro"><div><h2>Runtime detections</h2><p>Review activity that triggered detection rules. A detection alone does not confirm an incident.</p></div><div className="result-count"><strong>{evaluated ? summary.by_state.open ?? 0 : "N/A"}</strong><span>{evaluated ? "open runtime detections" : "detection applicability"}</span><small>{applicableEvaluations.length} applicable rules evaluated</small></div></section>
+    <section className={`behavior-reasoner-panel ${behaviorStatus?.configured ? "configured" : "unconfigured"}`}>
+      <span className="behavior-reasoner-icon"><BrainCircuit /></span>
+      <div className="behavior-reasoner-copy">
+        <small>NON-DETERMINISTIC RUNTIME ANALYSIS</small>
+        <strong>Behavioral policy reasoner</strong>
+        <p>{behaviorStatus?.configured
+          ? "Anomaly-gated, metadata-only reasoning across agent traces, exact inventory, policy, and independent runtime telemetry. Model-only output remains a review candidate."
+          : "The durable analysis path is installed, but the safeguarded model endpoint is not configured in the backend environment."}</p>
+        {behaviorStatus && <code>{behaviorStatus.model} · {behaviorStatus.policy_version}</code>}
+        {behaviorError && <span className="behavior-reasoner-error">{behaviorError}</span>}
+      </div>
+      <div className="behavior-reasoner-state">
+        <span className={behaviorStatus?.configured ? "ready" : "offline"}>{behaviorStatus?.configured ? "READY" : "NOT CONFIGURED"}</span>
+        {behaviorStatus?.latest_job ? <>
+          <strong>{titleCase(behaviorStatus.latest_job.state)}</strong>
+          <small>{behaviorStatus.latest_job.result
+            ? `${behaviorStatus.latest_job.result.windows_reasoned} reasoned · ${behaviorStatus.latest_job.result.behavioral_candidates} candidates`
+            : `24-hour window · ${behaviorStatus.latest_job.attempt_count} attempts`}</small>
+        </> : <small>No retained evaluation</small>}
+        {canWrite && <button
+          className="primary-action"
+          disabled={!behaviorStatus?.configured || behaviorBusy || behaviorRunning}
+          onClick={() => { void startBehavioralEvaluation(); }}
+        >{behaviorBusy || behaviorRunning ? <RefreshCw className="spin" /> : <Sparkles />}{behaviorRunning ? "Evaluating…" : "Evaluate behavior"}</button>}
+      </div>
+    </section>
+    {behaviorEvaluations.length > 0 && <section className="behavior-evaluation-strip" aria-label="Latest behavioral evaluations">
+      {behaviorEvaluations.slice(0, 3).map((item) => <div key={item.id} className={item.disposition}>
+        <span><strong>{item.anomaly_score}</strong><small>anomaly score</small></span>
+        <div><strong>{titleCase(item.reasoner_verdict)}</strong><p>{item.rationale}</p><small>{item.activity_count} activities · {item.asset_count} exact assets · {titleCase(item.evidence_quality)} evidence</small></div>
+        {item.detection_id ? <button onClick={() => onOpenDetection(item.detection_id!)}>Review candidate <ChevronRight /></button> : <em>{titleCase(item.disposition)}</em>}
+      </div>)}
+    </section>}
     <section className="runtime-metric-grid">
       <RuntimeMetric icon={Gauge} tone="total" label="Open detections" value={evaluated ? summary.by_state.open ?? 0 : "N/A"} detail={evaluated ? "evaluated conclusions" : "no applicable evaluation"} />
       <RuntimeMetric icon={CircleAlert} tone="failures" label="High severity" value={evaluated ? summary.open_by_severity.high ?? 0 : "N/A"} detail={evaluated ? "open detections" : "not evaluated"} />
@@ -2776,12 +2861,13 @@ function RuntimeDetectionsPage({
 
 function RuntimeDetectionRow({ item, onClick }: { item: RuntimeDetection; onClick: () => void }) {
   const actor = stringValue(item.attributes.actor_display_name) ?? stringValue(item.attributes.actor_uid) ?? "Not provided";
+  const behavioral = item.attributes.classification === "behavioral_candidate";
   return <button className="detections-table-row" role="row" onClick={onClick}>
-    <span className="detection-title-cell"><span className="asset-icon coral"><Gauge /></span><span><strong>{item.title}</strong><small>{item.rule_uid}</small></span></span>
+    <span className="detection-title-cell"><span className={`asset-icon ${behavioral ? "violet" : "coral"}`}>{behavioral ? <BrainCircuit /> : <Gauge />}</span><span><strong>{item.title}</strong><small>{item.rule_uid}{behavioral ? " · MODEL-ASSISTED CANDIDATE" : ""}</small></span></span>
     <span><span className={`severity-badge ${item.severity}`}>{titleCase(item.severity)}</span></span>
     <span><span className={`finding-state ${item.state}`}>{titleCase(item.state)}</span></span>
     <span className="detection-evidence-count"><strong>{item.activity_count}</strong> activities<small>{item.asset_count} exact assets</small></span>
-    <span className="detection-actor"><strong>{actor}</strong><small>{Math.round(item.confidence * 100)}% evidence confidence</small></span>
+    <span className="detection-actor"><strong>{actor}</strong><small>{Math.round(item.confidence * 100)}% {behavioral ? "calibrated evidence" : "evidence"} confidence</small></span>
     <span>{formatTime(item.last_seen_at)}</span><span><ChevronRight size={17} /></span>
   </button>;
 }
@@ -3139,6 +3225,7 @@ function RuntimeDetectionEvidence({ detail, onOpenActivity, onOpenAsset }: { det
 }
 
 function detectionRuleName(ruleUid: string) {
+  if (ruleUid === "DENALI-RUNTIME-BEHAVIORAL-001") return "Model-assisted behavioral policy deviation";
   if (ruleUid === "DENALI-RUNTIME-ENTRA-FAILURES-001") return "Repeated failed access to an AI application";
   if (ruleUid === "DENALI-RUNTIME-ENTRA-CONSENT-001") return "Consent changed for an unreviewed AI application";
   if (ruleUid === "DENALI-RUNTIME-AWS-UNDECLARED-MODEL-001") return "Observed model absent from the agent declaration";

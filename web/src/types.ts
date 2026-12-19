@@ -1288,3 +1288,54 @@ export type RuntimeDetectionEvaluation = {
   detail: string | null;
   evaluated_at: string;
 };
+
+export type BehavioralRuntimeJob = {
+  id: string;
+  state: "queued" | "running" | "succeeded" | "failed";
+  window_hours: number;
+  attempt_count: number;
+  result: {
+    windows_considered: number;
+    windows_reasoned: number;
+    behavioral_candidates: number;
+    inconclusive: number;
+    truncated: boolean;
+  } | null;
+  error_code: "evaluation_failed" | null;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+};
+
+export type BehavioralRuntimeStatus = {
+  configured: boolean;
+  model: string;
+  model_revision: string;
+  policy_version: string;
+  privacy_mode: "metadata_only";
+  autonomous_response_allowed: false;
+  latest_job: BehavioralRuntimeJob | null;
+};
+
+export type BehavioralRuntimeEvaluation = {
+  id: string;
+  job_id: string;
+  window_started_at: string;
+  window_ended_at: string;
+  anomaly_score: number;
+  signals: Array<{ code: string; weight: number; family: string; fact: string }>;
+  evidence_quality: "sufficient" | "partial" | "insufficient";
+  reasoner_verdict: "allowed" | "suspicious" | "violation" | "inconclusive" | "not_run";
+  disposition: "no_candidate" | "behavioral_candidate" | "inconclusive";
+  model_name: string;
+  model_revision: string;
+  policy_digest: string;
+  input_digest: string;
+  reason_codes: string[];
+  missing_evidence: string[];
+  rationale: string;
+  detection_id: string | null;
+  created_at: string;
+  activity_count: number;
+  asset_count: number;
+};

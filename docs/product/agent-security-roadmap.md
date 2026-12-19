@@ -2,7 +2,13 @@
 
 Date: 2026-09-15
 
-Last updated: 2026-09-17
+Last substantive update: 2026-09-17
+
+Forward-roadmap pointer added: 2026-12-18
+
+> **Forward roadmap:** This document remains the historical P0 operating and provider-foundation
+> record. The market-informed roadmap from 2026-12-18 onward is
+> [AI runtime security market survey and Denali product roadmap](ai-runtime-security-market-and-roadmap-2027.md).
 
 ## Product direction
 

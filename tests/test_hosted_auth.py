@@ -182,6 +182,11 @@ def test_members_can_read_but_only_admins_can_mutate() -> None:
                 "justification": "Members cannot propose response actions.",
             },
         )
+        denied_behavior = client.post(
+            "/v1/detections/behavior/evaluations",
+            headers={"Authorization": "Bearer alpha-member"},
+            json={"window_hours": 24},
+        )
         allowed = client.patch(
             f"/v1/inventory/assets/{ASSET_ID}/governance",
             headers={"Authorization": "Bearer alpha-admin"},
@@ -191,6 +196,7 @@ def test_members_can_read_but_only_admins_can_mutate() -> None:
     assert read.status_code == 200
     assert denied.status_code == 403
     assert denied_response.status_code == 403
+    assert denied_behavior.status_code == 403
     assert allowed.status_code == 200
     assert repository.governance_updates == 1
 
@@ -449,7 +455,13 @@ def test_clerk_verifies_both_signing_keys_even_with_legacy_modal_config(
     monkeypatch.setattr(httpx.Client, "get", get_keys)
     now = int(time.time())
 
-    def session(size: int, *, kid: int | None = None, **overrides: Any) -> Request:
+    def session(
+        size: int,
+        *,
+        kid: int | None = None,
+        category: str | None = "cl_B7d4PD111AAA",
+        **overrides: Any,
+    ) -> Request:
         claims = {
             "sub": "user_alpha",
             "sid": "sess_example",
@@ -458,7 +470,16 @@ def test_clerk_verifies_both_signing_keys_even_with_legacy_modal_config(
             "o": {"id": "org_alpha", "rol": "member"},
             **overrides,
         }
-        token = jwt.encode(claims, keys[size], algorithm="RS256", headers={"kid": str(kid or size)})
+        token_headers = {"kid": str(kid or size)}
+        if category is not None:
+            # Clerk marks session JWTs so the SDK can reject JWT-template tokens.
+            token_headers["cat"] = category
+        token = jwt.encode(
+            claims,
+            keys[size],
+            algorithm="RS256",
+            headers=token_headers,
+        )
         headers = [(b"authorization", f"Bearer {token}".encode())]
         return Request({"type": "http", "method": "GET", "path": "/", "headers": headers})
 
@@ -473,5 +494,7 @@ def test_clerk_verifies_both_signing_keys_even_with_legacy_modal_config(
     ):
         with pytest.raises(AuthenticationError):
             authenticator.authenticate(invalid)
+    with pytest.raises(AuthenticationError, match="TOKEN_TYPE_MISMATCH"):
+        authenticator.authenticate(session(3072, category=None))
     with pytest.raises(AuthorizationError, match="select an organization"):
         authenticator.authenticate(session(3072, o={}))
