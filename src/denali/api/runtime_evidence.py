@@ -324,19 +324,27 @@ def register_runtime_evidence_routes(app: FastAPI) -> None:
         token = _b64url_encode(secrets.token_bytes(32))
         token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
         expires_at = datetime.now(UTC) + timedelta(seconds=body.expires_in_seconds)
-        row = await run_in_threadpool(
-            repository.create_runtime_sensor_enrollment,
-            tenant_id,
-            enrollment_id=str(uuid4()),
-            token_digest=token_digest,
-            display_name=body.display_name,
-            environment=environment,
-            source_contract=body.source_contract,
-            workload_asset_id=(str(body.workload_asset_id) if body.workload_asset_id else None),
-            expected_cadence_seconds=body.expected_cadence_seconds,
-            created_by=created_by,
-            expires_at=expires_at,
-        )
+        try:
+            row = await run_in_threadpool(
+                repository.create_runtime_sensor_enrollment,
+                tenant_id,
+                enrollment_id=str(uuid4()),
+                token_digest=token_digest,
+                display_name=body.display_name,
+                environment=environment,
+                source_contract=body.source_contract,
+                workload_asset_id=(
+                    str(body.workload_asset_id) if body.workload_asset_id else None
+                ),
+                expected_cadence_seconds=body.expected_cadence_seconds,
+                created_by=created_by,
+                expires_at=expires_at,
+            )
+        except ValueError as error:
+            # A missing, inactive, or cross-tenant workload has one indistinguishable result.
+            raise HTTPException(
+                status_code=404, detail="runtime sensor workload is unavailable"
+            ) from error
         response = {**row, "enrollment_token": token}
         return _json_response(201, response)
 

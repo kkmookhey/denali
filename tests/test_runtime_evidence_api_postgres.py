@@ -23,6 +23,16 @@ from denali.api.runtime_evidence import (
     SensorAuthorization,
     canonical_sensor_request,
 )
+from denali.domain import (
+    AssertionType,
+    AssetAssertion,
+    AssetKind,
+    AssetRef,
+    Coverage,
+    CoverageState,
+    Evidence,
+    InventoryBatch,
+)
 from denali.store.db import migrate
 from denali.store.repository import PostgresInventoryRepository
 
@@ -165,6 +175,38 @@ def test_hosted_receive_survives_api_replacement_and_preserves_tenant_boundary()
     beta_org = f"org_RuntimeBeta{suffix}"
     alpha = repository.resolve_tenant(alpha_org)
     beta = repository.resolve_tenant(beta_org)
+    observed_at = datetime.now(UTC)
+    beta_workload = AssetRef(
+        AssetKind.AI_WORKLOAD, f"eiger-cross-tenant-{suffix}"
+    )
+    repository.ingest(
+        beta,
+        InventoryBatch(
+            connector_id="fixture.runtime_evidence",
+            connection_id=f"fixture:{suffix}",
+            run_id=f"runtime-evidence-{suffix}",
+            scope_key=f"fixture:{suffix}",
+            collected_at=observed_at,
+            coverage=(Coverage("runtime", CoverageState.COMPLETE, f"fixture:{suffix}"),),
+            assets=(
+                AssetAssertion(
+                    asset=beta_workload,
+                    coverage_plane="runtime",
+                    display_name="Other tenant workload",
+                    assertion_type=AssertionType.OBSERVED,
+                    confidence=1.0,
+                    evidence=Evidence(
+                        "fixture", f"fixture://{suffix}", observed_at
+                    ),
+                ),
+            ),
+        ),
+    )
+    beta_workload_id = next(
+        str(row["id"])
+        for row in repository.list_assets(beta)
+        if row["natural_key"] == beta_workload.natural_key
+    )
     authenticator = Authenticator(alpha_org, beta_org)
     store = Store()
     private_key = Ed25519PrivateKey.generate()
@@ -192,6 +234,19 @@ def test_hosted_receive_survives_api_replacement_and_preserves_tenant_boundary()
                 "expected_cadence_seconds": 60,
             },
         ).status_code == 403
+        cross_tenant = client.post(
+            "/v1/runtime-evidence/enrollments",
+            headers={"Authorization": "Bearer alpha-admin"},
+            json={
+                "display_name": "Cross-tenant attempt",
+                "source_contract": "runtime_sensor",
+                "expected_cadence_seconds": 60,
+                "workload_asset_id": beta_workload_id,
+            },
+        )
+        assert cross_tenant.status_code == 404
+        assert cross_tenant.json() == {"detail": "runtime sensor workload is unavailable"}
+        assert beta_workload_id not in cross_tenant.text
         enrollment = client.post(
             "/v1/runtime-evidence/enrollments",
             headers={"Authorization": "Bearer alpha-admin"},
