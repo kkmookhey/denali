@@ -29,6 +29,8 @@ class Image:
 class App:
     def function(self, **kwargs):
         return lambda function: function
+    def cls(self, **kwargs):
+        return lambda value: value
 
 sys.modules['modal'] = SimpleNamespace(
     Image=SimpleNamespace(debian_slim=lambda **kwargs: Image(),
@@ -39,6 +41,8 @@ sys.modules['modal'] = SimpleNamespace(
     App=lambda *args: App(), Period=lambda **kwargs: object(),
     asgi_app=lambda **kwargs: lambda function: function,
     concurrent=lambda **kwargs: lambda function: function,
+    enter=lambda **kwargs: lambda function: function,
+    method=lambda **kwargs: lambda function: function,
     web_server=lambda **kwargs: lambda function: function,
 )
 module = runpy.run_path('modal_app.py')

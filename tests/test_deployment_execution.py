@@ -39,6 +39,12 @@ def load_graph(monkeypatch, mode, *, publisher="false"):
                 return function
             return decorate
 
+        def cls(self, **options):
+            def decorate(value):
+                value.options = options
+                return value
+            return decorate
+
     monkeypatch.setitem(sys.modules, "modal", SimpleNamespace(
         Image=SimpleNamespace(
             debian_slim=lambda **_kwargs: Image(),
@@ -52,6 +58,8 @@ def load_graph(monkeypatch, mode, *, publisher="false"):
         Period=lambda **kwargs: kwargs,
         asgi_app=lambda **_kwargs: lambda function: function,
         concurrent=lambda **_kwargs: lambda function: function,
+        enter=lambda **_kwargs: lambda function: function,
+        method=lambda **_kwargs: lambda function: function,
         web_server=lambda **_kwargs: lambda function: function,
     ))
     monkeypatch.setenv("DENALI_DEPLOYMENT_EXECUTION_MODE", mode)
@@ -166,9 +174,7 @@ def test_standby_manual_and_duplicate_workers_never_claim_or_initialize_provider
     graph["_after_collection_succeeded"]("tenant", JOB, "aws_deployments", {})
 
 
-def test_successful_runtime_collection_dispatches_one_configured_behavior_job(monkeypatch):
-    monkeypatch.setenv("DENALI_BEHAVIOR_REASONER_URL", "https://reasoner.example")
-    monkeypatch.setenv("DENALI_BEHAVIOR_REASONER_TOKEN", "x" * 32)
+def test_successful_runtime_collection_dispatches_one_internal_behavior_job(monkeypatch):
     monkeypatch.setenv("DENALI_DSN", "postgresql://synthetic")
     graph = load_graph(monkeypatch, "active")
     import denali.store.repository as store

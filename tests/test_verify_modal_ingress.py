@@ -374,6 +374,27 @@ def test_modal_asgi_ingress_requires_transport_authentication():
     )
 
 
+def test_behavior_reasoner_has_no_web_ingress():
+    tree = ast.parse((ROOT / "modal_app.py").read_text())
+    reasoner = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "BehavioralReasonerRuntime"
+    )
+    decorators = [
+        item for node in ast.walk(reasoner) for item in getattr(node, "decorator_list", [])
+    ]
+    assert not any(
+        isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute)
+        and item.func.attr in {"web_server", "asgi_app", "wsgi_app", "fastapi_endpoint"}
+        for item in decorators
+    )
+    assert any(
+        isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute)
+        and item.func.attr == "method"
+        for item in decorators
+    )
+
+
 @pytest.mark.parametrize("deployment", ["production", "development"])
 def test_protected_workflows_preserve_only_source_transport_credentials(deployment):
     workflow = yaml.safe_load(

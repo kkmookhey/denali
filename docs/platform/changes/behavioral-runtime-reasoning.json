@@ -2,7 +2,7 @@
   "version": 1,
   "product": "denali",
   "change": "no_external_change",
-  "reason": "Add a Denali-local authenticated browser API, durable PostgreSQL/Modal worker, private model runtime, and existing-detection projection for behavioral AI runtime review. No shared Platform capability, provider permission, login scope, gateway adapter, public callback, or cross-product contract is added.",
+  "reason": "Keep Denali's authenticated browser API and durable PostgreSQL/Modal worker unchanged while moving behavioral inference from a web URL to a private typed Modal GPU method with container-local vLLM. No shared Platform capability, provider permission, login scope, gateway adapter, public callback, or cross-product contract is added.",
   "capabilities": [],
   "contract_files": [],
   "documentation_files": [],

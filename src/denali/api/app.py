@@ -1550,6 +1550,16 @@ def create_app(
                 behavioral_runtime_dispatcher is not None
                 and configured_policy_reasoner() is not None
             )
+        app.state.behavior_reasoner_model = (
+            DEFAULT_MODEL
+            if behavior_reasoner_configured is True
+            else os.environ.get("DENALI_BEHAVIOR_REASONER_MODEL", DEFAULT_MODEL)
+        )
+        app.state.behavior_reasoner_revision = (
+            DEFAULT_MODEL_REVISION
+            if behavior_reasoner_configured is True
+            else os.environ.get("DENALI_BEHAVIOR_REASONER_REVISION", DEFAULT_MODEL_REVISION)
+        )
         app.state.evidence_report_store = configured_evidence_store
         app.state.shared_connections_client = configured_shared_connections_client
         app.state.github_actions_token_verifier = configured_github_actions_verifier
@@ -7375,10 +7385,8 @@ def create_app(
         repo, current_tenant = _context(request)
         return {
             "configured": bool(request.app.state.behavior_reasoner_configured),
-            "model": os.environ.get("DENALI_BEHAVIOR_REASONER_MODEL", DEFAULT_MODEL),
-            "model_revision": os.environ.get(
-                "DENALI_BEHAVIOR_REASONER_REVISION", DEFAULT_MODEL_REVISION
-            ),
+            "model": request.app.state.behavior_reasoner_model,
+            "model_revision": request.app.state.behavior_reasoner_revision,
             "policy_version": POLICY_VERSION,
             "privacy_mode": "metadata_only",
             "autonomous_response_allowed": False,

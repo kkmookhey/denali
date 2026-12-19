@@ -135,8 +135,8 @@ def _region_options() -> dict[str, str]:
 
 
 if execution.is_active:
-    # The safeguard runtime remains inside Denali's Modal boundary. vLLM
-    # requires a backend-only bearer token and never receives raw content.
+    # The safeguard runtime remains inside Denali's Modal function boundary.
+    # It exposes no web endpoint and receives only the bounded metadata projection.
     behavior_reasoner_image = (
         modal.Image.from_registry(
             "nvidia/cuda:12.8.1-devel-ubuntu22.04",
@@ -146,6 +146,7 @@ if execution.is_active:
         .uv_pip_install(
             "vllm==0.18.1",
             "huggingface_hub[hf_transfer]==0.36.0",
+            "httpx>=0.27,<1",
         )
         .add_local_dir("src", remote_path="/opt/denali/src", copy=True)
         .env({
@@ -160,46 +161,83 @@ if execution.is_active:
         f"{APP_NAME}-behavior-vllm-cache", create_if_missing=True
     )
 
-    @app.function(
+    @app.cls(
         image=behavior_reasoner_image,
         secrets=runtime_secrets,
         gpu="H100",
         scaledown_window=600,
-        timeout=1800,
+        startup_timeout=1800,
+        timeout=180,
         volumes={
             "/root/.cache/huggingface": behavior_hf_cache,
             "/root/.cache/vllm": behavior_vllm_cache,
         },
         **_region_options(),
     )
-    @modal.concurrent(max_inputs=8)
-    @modal.web_server(port=8000, startup_timeout=1800)
-    def behavioral_reasoner_server() -> None:
-        import subprocess
+    class BehavioralReasonerRuntime:
+        @modal.enter()
+        def start_server(self) -> None:
+            import secrets
+            import subprocess
+            import time
+            import urllib.error
+            import urllib.request
 
-        from denali.behavioral_runtime import DEFAULT_MODEL, DEFAULT_MODEL_REVISION
+            from denali.behavioral_runtime import (
+                DEFAULT_MODEL,
+                DEFAULT_MODEL_REVISION,
+                OpenAICompatibleSafeguardReasoner,
+            )
 
-        token = os.environ.get("DENALI_BEHAVIOR_REASONER_TOKEN", "").strip()
-        if len(token) < 32:
-            raise RuntimeError("behavioral reasoner bearer token is not configured")
-        model_name = os.environ.get("DENALI_BEHAVIOR_REASONER_MODEL", DEFAULT_MODEL)
-        if model_name != DEFAULT_MODEL:
-            raise RuntimeError("behavioral reasoner model differs from the reviewed model")
-        model_revision = os.environ.get(
-            "DENALI_BEHAVIOR_REASONER_REVISION", DEFAULT_MODEL_REVISION
-        )
-        if model_revision != DEFAULT_MODEL_REVISION:
-            raise RuntimeError("behavioral reasoner revision differs from the reviewed revision")
-        subprocess.Popen([
-            "vllm", "serve", model_name,
-            "--revision", model_revision,
-            "--served-model-name", model_name,
-            "--host", "0.0.0.0",
-            "--port", "8000",
-            "--api-key", token,
-            "--max-model-len", "8192",
-            "--gpu-memory-utilization", "0.90",
-        ])
+            token = secrets.token_urlsafe(48)
+            self._server = subprocess.Popen([
+                "vllm", "serve", DEFAULT_MODEL,
+                "--revision", DEFAULT_MODEL_REVISION,
+                "--served-model-name", DEFAULT_MODEL,
+                "--host", "127.0.0.1",
+                "--port", "8000",
+                "--api-key", token,
+                "--max-model-len", "8192",
+                "--gpu-memory-utilization", "0.90",
+                "--disable-log-requests",
+            ])
+            deadline = time.monotonic() + 1500
+            while time.monotonic() < deadline:
+                if self._server.poll() is not None:
+                    raise RuntimeError("behavioral reasoner server exited during startup")
+                try:
+                    health_request = urllib.request.Request(
+                        "http://127.0.0.1:8000/health",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    with urllib.request.urlopen(
+                        health_request, timeout=2
+                    ) as response:
+                        if response.status == 200:
+                            break
+                except (OSError, TimeoutError, urllib.error.URLError):
+                    time.sleep(1)
+            else:
+                raise RuntimeError("behavioral reasoner server startup timed out")
+            self._reasoner = OpenAICompatibleSafeguardReasoner(
+                "http://127.0.0.1:8000",
+                token=token,
+                model_name=DEFAULT_MODEL,
+                model_revision=DEFAULT_MODEL_REVISION,
+                timeout_seconds=90,
+            )
+
+        @modal.method()
+        def classify(self, canonical_input: dict) -> dict:
+            decision = self._reasoner.classify(canonical_input)
+            return {
+                "verdict": decision.verdict.value,
+                "reason_codes": list(decision.reason_codes),
+                "missing_evidence": list(decision.missing_evidence),
+                "rationale": decision.rationale,
+            }
+
+    behavior_reasoner_runtime = BehavioralReasonerRuntime()
 
 
 @app.function(image=image, secrets=runtime_secrets, timeout=60, retries=0, **_region_options())
@@ -621,12 +659,10 @@ def _after_collection_succeeded(
                 _queue_collection(repository, tenant_id, source_connection_id, collection_kind)
     repository.evaluate_runtime_detections(tenant_id)
     repository.evaluate_issues(tenant_id)
-    from denali.behavioral_runtime import configured_policy_reasoner
-
     if collection_kind in {
         "aws_agent_runtime",
         "azure_agent_runtime",
-    } and configured_policy_reasoner() is not None:
+    } and execution.is_active:
         job, created = repository.create_runtime_behavior_job(
             tenant_id,
             window_hours=24,
@@ -781,17 +817,13 @@ def behavioral_runtime_worker(job_id: str) -> None:
         return
     execution.verify_database(os.environ)
     from denali.api.behavioral_runtime import run_durable_behavioral_runtime_job
-    from denali.behavioral_runtime import configured_policy_reasoner
+    from denali.behavioral_runtime import FunctionSafeguardReasoner
     from denali.store.repository import PostgresInventoryRepository
 
     repository = PostgresInventoryRepository(os.environ["DENALI_DSN"])
-    reasoner = configured_policy_reasoner()
-    if reasoner is None:
-        repository.fail_runtime_behavior_job(
-            job_id,
-            "Behavioral policy reasoner configuration is unavailable.",
-        )
-        return
+    reasoner = FunctionSafeguardReasoner(
+        lambda canonical_input: behavior_reasoner_runtime.classify.remote(canonical_input)
+    )
     run_durable_behavioral_runtime_job(repository, reasoner, job_id)
 
 
@@ -846,6 +878,7 @@ def api():
         collection_dispatcher=_dispatch_collection,
         vulnerability_import_dispatcher=_dispatch_vulnerability_import,
         behavioral_runtime_dispatcher=_dispatch_behavioral_runtime,
+        behavior_reasoner_configured=execution.is_active,
         resource_write_dispatcher=_dispatch_resource_write,
         migrate_on_start=False,
     )
