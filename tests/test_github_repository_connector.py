@@ -39,6 +39,15 @@ def test_github_snapshot_selects_ai_dependency_manifests() -> None:
     assert not _eligible_path("services/agent/requirements.lock")
 
 
+def test_github_snapshot_selects_skill_manifests_from_supported_agent_roots() -> None:
+    assert _eligible_path("SKILL.md")
+    assert _eligible_path("skills/triage/SKILL.md")
+    assert _eligible_path(".claude/skills/triage/SKILL.md")
+    assert _eligible_path(".agents/skills/triage/skill.md")
+    assert not _eligible_path(".secrets/triage/SKILL.md")
+    assert not _eligible_path("tests/skills/triage/SKILL.md")
+
+
 def test_github_snapshot_excludes_generated_source_artifacts() -> None:
     assert not _eligible_path("src/render/screenshots.generated.ts")
     assert not _eligible_path("src/client.generated.js")

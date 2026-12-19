@@ -2,11 +2,14 @@
 
 ## Status
 
-Accepted and deployed for the invitation-only pilot on 2026-09-01, with the current production
-schema and runtime updated through migration 020 on 2026-09-14. The web application,
-same-origin API proxy, Clerk Organization authorization, Modal API, durable connection-validation
-worker, durable provider-collection workers, and Neon schema are live. Provider integrations still
-require individual production configuration and hosted acceptance.
+Accepted and deployed for the invitation-only pilot on 2026-09-01. The last dated production
+migration record is through migration 020 on 2026-09-14; the repository's append-only schema now
+continues through migration 033. Capabilities backed by later migrations require the protected
+migration workflow and their own deployment and acceptance evidence before they are described as
+live. The web application, same-origin API proxy, Clerk Organization authorization, Modal API,
+durable connection-validation worker, durable provider-collection workers, and Neon system of
+record are live. Provider integrations still require individual production configuration and
+hosted acceptance.
 
 ## Decision
 
@@ -148,8 +151,9 @@ authenticated, tenant-scoped API. Azure's metadata-only contract and production 
 - `DENALI_DSN` is the pooled Neon endpoint used by the API and workers.
 - `DENALI_MIGRATION_DSN` is the direct Neon endpoint used only by explicit migration and database
   administration operations.
-- Production runtime roles should be least privilege; the migration role owns the schema while the
-  runtime role receives required DML and sequence privileges.
+- Production uses separate least-privilege runtime and migration roles. The migration role owns
+  the schema while the runtime role receives required DML and sequence privileges; the dated
+  [role-split record](../product/neon-role-split-2026-09-15.md) is the acceptance evidence.
 - A schema change always adds a new numbered SQL migration. Applied migrations are immutable.
 - Tenant-owned tables, jobs, connections, inventory, findings, and governance records must retain
   database-enforced tenant relationships where practical and tenant predicates in every query.
@@ -213,8 +217,7 @@ Modal receives core backend configuration:
 | --- | --- | --- |
 | `DENALI_DSN` | Pooled Neon runtime connection | Yes |
 | `DENALI_MIGRATION_DSN` | Direct Neon migration connection | Yes, privileged |
-| `CLERK_SECRET_KEY` | Clerk backend operations | Yes |
-| `CLERK_JWT_KEY` | Offline Clerk JWT verification key | Public key material, backend-only |
+| `CLERK_SECRET_KEY` | Clerk backend operations and instance JWKS lookup | Yes |
 | `CLERK_AUTHORIZED_PARTIES` | Allowed production browser origins | No |
 | `DENALI_WEB_URL`, `DENALI_CORS_ORIGINS` | Canonical web and controlled direct-call origins | No |
 

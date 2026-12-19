@@ -125,6 +125,8 @@ def snapshot(connection: Any, *, database_fingerprint: str) -> dict:
     validation = _jobs(connection, "connection_validation_job")
     collection = _jobs(connection, "connection_collection_job", collections=True)
     imports = _jobs(connection, "vulnerability_import_job")
+    behavior = _jobs(connection, "runtime_behavior_job") \
+        if _exists(connection, "runtime_behavior_job") else []
     writes = []
     if _exists(connection, "resource_write_request"):
         writes = connection.execute(
@@ -134,8 +136,9 @@ def snapshot(connection: Any, *, database_fingerprint: str) -> dict:
         ).fetchall()
         if len(writes) > MAX_ACTIVE_JOBS:
             raise ReadinessFailure("resource write metadata exceeds the migration budget")
-    running = [row for row in validation + collection + imports if row["state"] == "running"]
-    queued_non_github = [row for row in validation + collection + imports
+    durable_jobs = validation + collection + imports + behavior
+    running = [row for row in durable_jobs if row["state"] == "running"]
+    queued_non_github = [row for row in durable_jobs
                          if row["state"] == "queued"
                          and row.get("collection_kind") != "github_source"]
     blockers = []
@@ -158,7 +161,8 @@ def snapshot(connection: Any, *, database_fingerprint: str) -> dict:
             "provider_counts": dict(sorted(Counter(row[2] for row in connections).items())),
         },
         "evidence_counts": evidence_counts,
-        "jobs": {"validation": validation, "collection": collection, "imports": imports},
+        "jobs": {"validation": validation, "collection": collection, "imports": imports,
+                 "behavior": behavior},
         "resource_writes": [{"id": str(row[0]), "state": row[1]} for row in writes],
         "drain": {"ready": not blockers, "blockers": blockers,
                   "running": len(running), "queued_non_github": len(queued_non_github)},

@@ -31,6 +31,7 @@ denali-agentcore-scan = "denali.connectors.aws_agentcore:scan_main"
 denali-mcp-observe = "denali.connectors.mcp_http:observe_main"
 denali-ocsf-import = "denali.connectors.ocsf_findings:import_main"
 denali-openshell-import = "denali.connectors.openshell:import_main"
+denali-runtime-sensor-import = "denali.connectors.runtime_sensor:import_main"
 denali-repo-scan = "denali.connectors.repository:scan_main"
 denali-syft-import = "denali.connectors.syft_json:import_main"
 denali-grype-import = "denali.connectors.grype_json:import_main"
@@ -44,7 +45,7 @@ denali-entra-scan = "denali.connectors.entra_ai:scan_main"
 
 [project.optional-dependencies]
 api = [
-  "clerk-backend-api>=6.0.0",
+  "clerk-backend-api>=7,<8",
   "fastapi>=0.115",
   "uvicorn[standard]>=0.30",
 ]

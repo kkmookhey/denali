@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Add a Denali-local authenticated browser API, durable PostgreSQL/Modal worker, private model runtime, and existing-detection projection for behavioral AI runtime review. No shared Platform capability, provider permission, login scope, gateway adapter, public callback, or cross-product contract is added.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "Behavioral evaluation is initiated through Denali's authenticated organization-admin UI and internal durable worker; no shared Platform CLI or MCP command is added."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No gateway route or public REST adapter is added. Status, provenance, and model-assisted candidates use Denali's existing same-origin authenticated browser boundary."
+  }
+}

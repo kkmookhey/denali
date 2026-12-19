@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from denali import worker_limits
+from denali.api.behavioral_runtime import run_durable_behavioral_runtime_job
 from denali.api.collection import run_durable_collection_job
 from denali.api.evidence_import import run_durable_vulnerability_import_job
 from denali.api.validation import run_durable_validation_job
@@ -22,6 +23,7 @@ class LeaseRecorder:
 
     claim_connection_collection_job = claim_connection_validation_job
     claim_vulnerability_import_job = claim_connection_validation_job
+    claim_runtime_behavior_job = claim_connection_validation_job
 
 
 @pytest.mark.parametrize(
@@ -45,6 +47,13 @@ class LeaseRecorder:
             "vulnerability_import_worker",
             "VULNERABILITY_IMPORT_WORKER_TIMEOUT_SECONDS",
             "VULNERABILITY_IMPORT_WORKER_LEASE_SECONDS",
+            1200,
+            1500,
+        ),
+        (
+            "behavioral_runtime_worker",
+            "BEHAVIOR_WORKER_TIMEOUT_SECONDS",
+            "BEHAVIOR_WORKER_LEASE_SECONDS",
             1200,
             1500,
         ),
@@ -79,6 +88,7 @@ def test_modal_hard_timeout_and_actual_default_claim_share_aligned_limits(
         "validation_worker": "run_durable_validation_job",
         "collection_worker": "run_durable_collection_job",
         "vulnerability_import_worker": "run_durable_vulnerability_import_job",
+        "behavioral_runtime_worker": "run_durable_behavioral_runtime_job",
     }[worker]
     invocation = next(
         node
@@ -99,8 +109,10 @@ def test_modal_hard_timeout_and_actual_default_claim_share_aligned_limits(
         run_durable_validation_job(repository, {}, "job", timeout_seconds=60, retry_seconds=0)
     elif worker == "collection_worker":
         run_durable_collection_job(repository, {}, "job")
-    else:
+    elif worker == "vulnerability_import_worker":
         run_durable_vulnerability_import_job(repository, None, "job")
+    else:
+        run_durable_behavioral_runtime_job(repository, None, "job")
     assert repository.lease_seconds == lease
 
 

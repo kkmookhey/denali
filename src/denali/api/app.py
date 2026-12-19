@@ -72,6 +72,12 @@ from denali.api.github_oidc import (
 )
 from denali.api.shared_azure_repos import register_shared_azure_repos_routes
 from denali.api.validation import run_durable_validation_job
+from denali.behavioral_runtime import (
+    DEFAULT_MODEL,
+    DEFAULT_MODEL_REVISION,
+    POLICY_VERSION,
+    configured_policy_reasoner,
+)
 from denali.connections import (
     AWS_COVERAGE_AUTOMATIC,
     AWS_COVERAGE_SELECTED,
@@ -640,6 +646,22 @@ class InventoryReader(Protocol):
 
     def latest_runtime_detection_evaluations(self, tenant_id: str) -> list[dict[str, Any]]: ...
 
+    def create_runtime_behavior_job(
+        self, tenant_id: str, *, window_hours: int, requested_by: str
+    ) -> tuple[dict[str, Any], bool]: ...
+
+    def set_runtime_behavior_call_id(self, job_id: str, call_id: str) -> None: ...
+
+    def fail_runtime_behavior_job(self, job_id: str, summary: str) -> None: ...
+
+    def runtime_behavior_job_status(self, tenant_id: str, job_id: str) -> dict[str, Any] | None: ...
+
+    def latest_runtime_behavior_job(self, tenant_id: str) -> dict[str, Any] | None: ...
+
+    def list_runtime_behavior_evaluations(
+        self, tenant_id: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]: ...
+
     def set_governance(
         self,
         tenant_id: str,
@@ -657,6 +679,12 @@ class GovernanceUpdate(BaseModel):
     status: str = Field(pattern="^(approved|unreviewed|unwanted)$")
     owner: str | None = Field(default=None, max_length=256)
     notes: str | None = Field(default=None, max_length=4000)
+
+
+class BehavioralRuntimeEvaluationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    window_hours: int = Field(default=24, ge=1, le=168)
 
 
 GatewayCollectionKind = Literal[
@@ -1390,6 +1418,8 @@ def create_app(
     validation_dispatcher: Callable[[str], str | None] | None = None,
     collection_dispatcher: Callable[[str], str | None] | None = None,
     vulnerability_import_dispatcher: Callable[[str], str | None] | None = None,
+    behavioral_runtime_dispatcher: Callable[[str], str | None] | None = None,
+    behavior_reasoner_configured: bool | None = None,
     evidence_report_store: EvidenceReportStore | None = None,
     github_actions_token_verifier: GitHubActionsTokenVerifier | None = None,
     shared_connections_client: SharedConnectionsClient | None = None,
@@ -1510,6 +1540,16 @@ def create_app(
         app.state.validation_dispatcher = validation_dispatcher
         app.state.collection_dispatcher = collection_dispatcher
         app.state.vulnerability_import_dispatcher = vulnerability_import_dispatcher
+        app.state.behavioral_runtime_dispatcher = behavioral_runtime_dispatcher
+        if behavior_reasoner_configured is not None:
+            app.state.behavior_reasoner_configured = (
+                behavior_reasoner_configured and behavioral_runtime_dispatcher is not None
+            )
+        else:
+            app.state.behavior_reasoner_configured = (
+                behavioral_runtime_dispatcher is not None
+                and configured_policy_reasoner() is not None
+            )
         app.state.evidence_report_store = configured_evidence_store
         app.state.shared_connections_client = configured_shared_connections_client
         app.state.github_actions_token_verifier = configured_github_actions_verifier
@@ -7329,6 +7369,80 @@ def create_app(
     def runtime_detection_evaluations(request: Request) -> dict[str, Any]:
         repo, current_tenant = _context(request)
         return {"items": repo.latest_runtime_detection_evaluations(current_tenant)}
+
+    @app.get("/v1/detections/behavior/status")
+    def runtime_behavior_status(request: Request) -> dict[str, Any]:
+        repo, current_tenant = _context(request)
+        return {
+            "configured": bool(request.app.state.behavior_reasoner_configured),
+            "model": os.environ.get("DENALI_BEHAVIOR_REASONER_MODEL", DEFAULT_MODEL),
+            "model_revision": os.environ.get(
+                "DENALI_BEHAVIOR_REASONER_REVISION", DEFAULT_MODEL_REVISION
+            ),
+            "policy_version": POLICY_VERSION,
+            "privacy_mode": "metadata_only",
+            "autonomous_response_allowed": False,
+            "latest_job": repo.latest_runtime_behavior_job(current_tenant),
+        }
+
+    @app.get("/v1/detections/behavior/evaluations")
+    def runtime_behavior_evaluations(
+        request: Request, limit: int = Query(default=100, ge=1, le=500)
+    ) -> dict[str, Any]:
+        repo, current_tenant = _context(request)
+        return {
+            "items": repo.list_runtime_behavior_evaluations(current_tenant, limit=limit),
+            "limit": limit,
+        }
+
+    @app.post("/v1/detections/behavior/evaluations", status_code=202)
+    def create_runtime_behavior_evaluation(
+        request: Request, evaluation: BehavioralRuntimeEvaluationCreate
+    ) -> dict[str, Any]:
+        repo, current_tenant = _context(request)
+        dispatcher = request.app.state.behavioral_runtime_dispatcher
+        if dispatcher is None or not request.app.state.behavior_reasoner_configured:
+            raise HTTPException(
+                status_code=503,
+                detail="behavioral policy reasoning is not configured",
+            )
+        actor = (
+            request.state.denali_auth.user_id
+            if request.app.state.auth_mode == "clerk"
+            else "local-admin"
+        )
+        job, created = repo.create_runtime_behavior_job(
+            current_tenant,
+            window_hours=evaluation.window_hours,
+            requested_by=actor,
+        )
+        if created:
+            job_id = str(job["id"])
+            try:
+                call_id = dispatcher(job_id)
+                if call_id:
+                    repo.set_runtime_behavior_call_id(job_id, call_id)
+            except Exception as error:
+                repo.fail_runtime_behavior_job(
+                    job_id, "Unable to dispatch behavioral runtime worker."
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="behavioral runtime worker unavailable",
+                ) from error
+        return {
+            "id": str(job["id"]),
+            "state": str(job["state"]),
+            "created": created,
+        }
+
+    @app.get("/v1/detections/behavior/evaluations/{job_id}")
+    def runtime_behavior_job_status(request: Request, job_id: UUID) -> dict[str, Any]:
+        repo, current_tenant = _context(request)
+        row = repo.runtime_behavior_job_status(current_tenant, str(job_id))
+        if row is None:
+            raise HTTPException(status_code=404, detail="behavioral evaluation not found")
+        return row
 
     @app.post("/v1/detections/{detection_id}/responses", status_code=201)
     def create_runtime_response(

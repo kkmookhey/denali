@@ -3,6 +3,7 @@ from pathlib import Path
 from denali.connectors.repository import (
     INVENTORY_PLANE,
     RELATIONSHIP_PLANE,
+    SKILL_PLANE,
     RepositoryConnector,
 )
 from denali.domain import (
@@ -123,6 +124,78 @@ def test_ordinary_dependencies_do_not_create_ai_application(tmp_path: Path) -> N
     batch = RepositoryConnector(tmp_path, repository_name="github.com/acme/web").collect()
 
     assert {item.asset.kind for item in batch.assets} == {AssetKind.CODE_REPOSITORY}
+
+
+def test_skill_manifests_are_governed_assets_without_retaining_instructions(
+    tmp_path: Path,
+) -> None:
+    skill_dir = tmp_path / ".claude" / "skills" / "triage"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: Incident triage\n"
+        "description: Investigate alerts using read-only evidence.\n"
+        "version: 2.1\n"
+        "owner: Detection Engineering\n"
+        "allowed-tools:\n"
+        "  - search_findings\n"
+        "  - read_activity\n"
+        "capabilities: [investigate, summarize]\n"
+        "network_destinations: [api.security.example]\n"
+        "---\n"
+        "Never retain this private instruction or token=super-secret.\n"
+    )
+
+    batch = RepositoryConnector(
+        tmp_path,
+        repository_name="github.com/acme/security-agent",
+        commit="b" * 40,
+        dirty=False,
+    ).collect()
+
+    skill = next(item for item in batch.assets if item.asset.kind is AssetKind.AI_SKILL)
+    assert skill.display_name == "Incident triage"
+    assert skill.coverage_plane == SKILL_PLANE
+    assert skill.assertion_type is AssertionType.DECLARED
+    assert skill.attributes["source_path"] == ".claude/skills/triage/SKILL.md"
+    assert skill.attributes["metadata_status"] == "complete"
+    assert skill.attributes["content_retention"] == "digest_and_declared_metadata_only"
+    assert skill.attributes["declared_tools"] == ["search_findings", "read_activity"]
+    assert skill.attributes["declared_capabilities"] == ["investigate", "summarize"]
+    assert skill.attributes["declared_network_destinations"] == [
+        "api.security.example"
+    ]
+    assert len(skill.attributes["sha256"]) == 64
+    assert "private instruction" not in str(batch)
+    assert "super-secret" not in str(batch)
+    assert any(
+        relation.source == skill.asset
+        and relation.target.kind is AssetKind.CODE_REPOSITORY
+        and relation.kind is RelationshipKind.DEFINED_IN
+        for relation in batch.relationships
+    )
+    skill_coverage = next(item for item in batch.coverage if item.plane == SKILL_PLANE)
+    assert skill_coverage.state is CoverageState.COMPLETE
+
+
+def test_malformed_skill_metadata_is_visible_with_partial_coverage(tmp_path: Path) -> None:
+    skill_dir = tmp_path / "skills" / "unsafe"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: first\nname: second\n---\nDo not retain this body.\n"
+    )
+
+    batch = RepositoryConnector(
+        tmp_path, repository_name="github.com/acme/partial-skills"
+    ).collect()
+
+    skill = next(item for item in batch.assets if item.asset.kind is AssetKind.AI_SKILL)
+    assert skill.display_name == "unsafe"
+    assert skill.attributes["metadata_status"] == "partial"
+    assert "Do not retain" not in str(batch)
+    skill_coverage = next(item for item in batch.coverage if item.plane == SKILL_PLANE)
+    assert skill_coverage.state is CoverageState.PARTIAL
+    assert "frontmatter is not valid bounded YAML" in (skill_coverage.detail or "")
 
 
 def test_invalid_dependency_manifest_makes_coverage_partial(tmp_path: Path) -> None:

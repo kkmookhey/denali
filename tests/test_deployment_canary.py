@@ -50,12 +50,14 @@ def test_canary_graph_cannot_schedule_claim_dispatch_or_prepare_schema(monkeypat
             assert function.options.get("schedule") is None, name
     assert graph["validation_worker"].local(JOB) is None
     assert graph["collection_worker"].local(JOB) is None
+    assert graph["behavioral_runtime_worker"].local(JOB) is None
     graph["_queue_primary_collection"](JOB, JOB, "github")
     graph["_queue_collection"](object(), JOB, JOB, "github_source")
     graph["_after_collection_succeeded"](JOB, JOB, "aws_deployments", {})
     assert graph["_dispatch_collection"](JOB) is None
     assert graph["_dispatch_validation"](JOB) is None
     assert graph["_dispatch_vulnerability_import"](JOB) is None
+    assert graph["_dispatch_behavioral_runtime"](JOB) is None
 
 
 def canary_app(monkeypatch, dsn, **kwargs):

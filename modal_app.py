@@ -11,6 +11,7 @@ import modal
 from denali.deployment_execution import DeploymentExecution
 from denali.native_connection_settings_config import native_enrollment
 from denali.worker_limits import (
+    BEHAVIOR_WORKER_TIMEOUT_SECONDS,
     COLLECTION_WORKER_TIMEOUT_SECONDS,
     VALIDATION_WORKER_TIMEOUT_SECONDS,
     VULNERABILITY_IMPORT_WORKER_TIMEOUT_SECONDS,
@@ -131,6 +132,74 @@ logger = logging.getLogger(__name__)
 def _region_options() -> dict[str, str]:
     region = os.environ.get("DENALI_MODAL_REGION", "").strip()
     return {"region": region} if region else {}
+
+
+if execution.is_active:
+    # The safeguard runtime remains inside Denali's Modal boundary. vLLM
+    # requires a backend-only bearer token and never receives raw content.
+    behavior_reasoner_image = (
+        modal.Image.from_registry(
+            "nvidia/cuda:12.8.1-devel-ubuntu22.04",
+            add_python="3.12",
+        )
+        .entrypoint([])
+        .uv_pip_install(
+            "vllm==0.18.1",
+            "huggingface_hub[hf_transfer]==0.36.0",
+        )
+        .add_local_dir("src", remote_path="/opt/denali/src", copy=True)
+        .env({
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "PYTHONPATH": "/opt/denali/src",
+        })
+    )
+    behavior_hf_cache = modal.Volume.from_name(
+        f"{APP_NAME}-behavior-huggingface-cache", create_if_missing=True
+    )
+    behavior_vllm_cache = modal.Volume.from_name(
+        f"{APP_NAME}-behavior-vllm-cache", create_if_missing=True
+    )
+
+    @app.function(
+        image=behavior_reasoner_image,
+        secrets=runtime_secrets,
+        gpu="H100",
+        scaledown_window=600,
+        timeout=1800,
+        volumes={
+            "/root/.cache/huggingface": behavior_hf_cache,
+            "/root/.cache/vllm": behavior_vllm_cache,
+        },
+        **_region_options(),
+    )
+    @modal.concurrent(max_inputs=8)
+    @modal.web_server(port=8000, startup_timeout=1800)
+    def behavioral_reasoner_server() -> None:
+        import subprocess
+
+        from denali.behavioral_runtime import DEFAULT_MODEL, DEFAULT_MODEL_REVISION
+
+        token = os.environ.get("DENALI_BEHAVIOR_REASONER_TOKEN", "").strip()
+        if len(token) < 32:
+            raise RuntimeError("behavioral reasoner bearer token is not configured")
+        model_name = os.environ.get("DENALI_BEHAVIOR_REASONER_MODEL", DEFAULT_MODEL)
+        if model_name != DEFAULT_MODEL:
+            raise RuntimeError("behavioral reasoner model differs from the reviewed model")
+        model_revision = os.environ.get(
+            "DENALI_BEHAVIOR_REASONER_REVISION", DEFAULT_MODEL_REVISION
+        )
+        if model_revision != DEFAULT_MODEL_REVISION:
+            raise RuntimeError("behavioral reasoner revision differs from the reviewed revision")
+        subprocess.Popen([
+            "vllm", "serve", model_name,
+            "--revision", model_revision,
+            "--served-model-name", model_name,
+            "--host", "0.0.0.0",
+            "--port", "8000",
+            "--api-key", token,
+            "--max-model-len", "8192",
+            "--gpu-memory-utilization", "0.90",
+        ])
 
 
 @app.function(image=image, secrets=runtime_secrets, timeout=60, retries=0, **_region_options())
@@ -552,6 +621,28 @@ def _after_collection_succeeded(
                 _queue_collection(repository, tenant_id, source_connection_id, collection_kind)
     repository.evaluate_runtime_detections(tenant_id)
     repository.evaluate_issues(tenant_id)
+    from denali.behavioral_runtime import configured_policy_reasoner
+
+    if collection_kind in {
+        "aws_agent_runtime",
+        "azure_agent_runtime",
+    } and configured_policy_reasoner() is not None:
+        job, created = repository.create_runtime_behavior_job(
+            tenant_id,
+            window_hours=24,
+            requested_by="system:runtime-collection",
+        )
+        if created:
+            behavior_job_id = str(job["id"])
+            try:
+                call = behavioral_runtime_worker.spawn(behavior_job_id)
+                repository.set_runtime_behavior_call_id(behavior_job_id, call.object_id)
+            except Exception:
+                repository.fail_runtime_behavior_job(
+                    behavior_job_id,
+                    "Unable to dispatch behavioral runtime worker.",
+                )
+                raise
 
 
 def _dispatch_collection(job_id: str) -> str | None:
@@ -678,6 +769,38 @@ def _dispatch_vulnerability_import(job_id: str) -> str | None:
     return call.object_id
 
 
+@app.function(
+    image=image,
+    secrets=runtime_secrets,
+    timeout=BEHAVIOR_WORKER_TIMEOUT_SECONDS,
+    retries=0,
+    **_region_options(),
+)
+def behavioral_runtime_worker(job_id: str) -> None:
+    if not execution.allows_existing_jobs:
+        return
+    execution.verify_database(os.environ)
+    from denali.api.behavioral_runtime import run_durable_behavioral_runtime_job
+    from denali.behavioral_runtime import configured_policy_reasoner
+    from denali.store.repository import PostgresInventoryRepository
+
+    repository = PostgresInventoryRepository(os.environ["DENALI_DSN"])
+    reasoner = configured_policy_reasoner()
+    if reasoner is None:
+        repository.fail_runtime_behavior_job(
+            job_id,
+            "Behavioral policy reasoner configuration is unavailable.",
+        )
+        return
+    run_durable_behavioral_runtime_job(repository, reasoner, job_id)
+
+
+def _dispatch_behavioral_runtime(job_id: str) -> str | None:
+    if not execution.allows_existing_jobs:
+        return None
+    return behavioral_runtime_worker.spawn(job_id).object_id
+
+
 @app.function(image=image, secrets=runtime_secrets, timeout=900, retries=0, **_region_options())
 def resource_write_worker(request_id: str) -> None:
     """Execute one approved durable ID; default-off, no API-container state."""
@@ -722,6 +845,7 @@ def api():
         validation_dispatcher=_dispatch_validation,
         collection_dispatcher=_dispatch_collection,
         vulnerability_import_dispatcher=_dispatch_vulnerability_import,
+        behavioral_runtime_dispatcher=_dispatch_behavioral_runtime,
         resource_write_dispatcher=_dispatch_resource_write,
         migrate_on_start=False,
     )
@@ -931,9 +1055,13 @@ def database_status() -> None:
     **_region_options(),
 )
 def configuration_status(required_groups: str = "core") -> None:
-    """Print presence-only configuration and fail when required groups are incomplete."""
+    """Check required configuration and the production Clerk key source before migration."""
 
-    from denali.hosted_configuration import configuration_report, require_configuration
+    from denali.hosted_configuration import (
+        configuration_report,
+        require_configuration,
+        require_production_clerk_keys,
+    )
 
     report = configuration_report(os.environ)
     for group, missing in report.items():
@@ -944,3 +1072,6 @@ def configuration_status(required_groups: str = "core") -> None:
     if not required:
         raise ValueError("at least one configuration group is required")
     require_configuration(report, required)
+    if "core" in required and execution.environment == "denali-prod":
+        require_production_clerk_keys(os.environ)
+        print("Clerk signing keys match the production issuer.")

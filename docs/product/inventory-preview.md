@@ -16,8 +16,10 @@ its relationships in under ten minutes.
 - Pipelines and training jobs
 - AI datastores and knowledge bases
 - AI workloads
+- AI Skills and their immutable source provenance
 - Code repositories and AI frameworks
 - Execution identities
+- Runtime sensors supplying eBPF/process and network-flow metadata
 - Application endpoints and related cloud resources
 
 ## Required user surfaces

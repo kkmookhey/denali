@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "baseline_revision": "a7c74e5915b5d079500788192e69d821fa900f4d",
-  "public_operation_count": 143,
-  "explicit_public_operation_count": 139,
+  "public_operation_count": 147,
+  "explicit_public_operation_count": 143,
   "existing_named_read_count": 28,
   "existing_named_write_count": 3,
   "release_named_read_count": 43,
   "release_named_write_count": 16,
   "release_named_resource_write_count": 4,
   "scope_statement": "Product feature parity through named guarded capabilities; deliberately not literal public API parity.",
-  "browser_operation_count": 125,
+  "browser_operation_count": 129,
   "exceptions": {
     "github_incomplete_recovery": "The optional retry_of body on the existing GitHub browser collection route is an authenticated admin checkpoint-recovery workflow. The server validates the full unchanged connection boundary and retains complete historical results without provider reads or fresh timestamps, then retries incomplete repositories only. No client repository list, connection edit or provider grant is accepted. Existing public named collection, jobs and results requests/projections remain unchanged; this private recovery option is deliberately not a new MCP/CLI parameter.",
     "investigation_casework": "Persistent investigation cases are authenticated tenant-scoped analyst workflow records over exact detections. The initial browser contract supports bounded case text, self-assignment, optimistic concurrency, supporting-detection links and append-only audit events. It does not change evidence, declare an incident, approve a response or execute a provider action. External mutation idempotency, free-text projection and scopes require a separate capability review.",
@@ -25,7 +25,8 @@
     "raw_connection_reads": "Raw credential references and configuration are replaced by reviewed tenant-scoped safe connection projections.",
     "shared_gcp_pilot": "Default-off shared GCP setup/attachment are authenticated browser pilot workflows. Existing named connection validation, collection, job polling and result capabilities work on attached shared references; this pilot does not advertise additional MCP lifecycle tools.",
     "shared_jira_reads": "Five default-off read-only gateway capabilities use the existing Platform-owned Jira connection and Denali outbound machine identity. They do not add Denali-local Jira connections, Jira findings or scans, Jira setup/disconnect, permission reads, provider writes, or credentials.",
-    "shared_google_workspace_pilot": "Default-off shared Workspace admission, external domain-wide delegation instructions, validation and attachment are authenticated browser workflows. Existing named connection validation, google_workspace_ai collection, durable job polling and results reuse the attached reference; no new CLI command, OAuth scope or MCP onboarding tool is added."
+    "shared_google_workspace_pilot": "Default-off shared Workspace admission, external domain-wide delegation instructions, validation and attachment are authenticated browser workflows. Existing named connection validation, google_workspace_ai collection, durable job polling and results reuse the attached reference; no new CLI command, OAuth scope or MCP onboarding tool is added.",
+    "behavioral_runtime_review": "Metadata-only behavioral reasoning is an authenticated Denali analyst workflow over tenant-scoped evidence. Its model output is an append-only review candidate, never source evidence, a confirmed incident, or autonomous response authority. External CLI/MCP exposure requires a separate bounded projection and capability review."
   },
   "operations": [
     {"method":"GET","path":"/v1/shared/connections/azure-repos/config","handler":"configuration","browser_methods":["sharedAzureReposConfig"],"class":"connector_product","disposition":"excluded_authenticated_browser_handoff","capability":null},
@@ -1357,6 +1358,42 @@
       "class": "product",
       "disposition": "existing_capability",
       "capability": "detection-evaluations"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/detections/behavior/status",
+      "handler": "runtime_behavior_status",
+      "browser_methods": ["behavioralRuntimeStatus"],
+      "class": "product",
+      "disposition": "excluded_authenticated_browser_behavioral_review",
+      "capability": null
+    },
+    {
+      "method": "GET",
+      "path": "/v1/detections/behavior/evaluations",
+      "handler": "runtime_behavior_evaluations",
+      "browser_methods": ["behavioralRuntimeEvaluations"],
+      "class": "product",
+      "disposition": "excluded_authenticated_browser_behavioral_review",
+      "capability": null
+    },
+    {
+      "method": "POST",
+      "path": "/v1/detections/behavior/evaluations",
+      "handler": "create_runtime_behavior_evaluation",
+      "browser_methods": ["startBehavioralRuntimeEvaluation"],
+      "class": "product",
+      "disposition": "excluded_authenticated_browser_behavioral_review",
+      "capability": null
+    },
+    {
+      "method": "GET",
+      "path": "/v1/detections/behavior/evaluations/{job_id}",
+      "handler": "runtime_behavior_job_status",
+      "browser_methods": ["behavioralRuntimeJob"],
+      "class": "product",
+      "disposition": "excluded_authenticated_browser_behavioral_review",
+      "capability": null
     },
     {
       "method": "POST",

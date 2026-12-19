@@ -1,6 +1,7 @@
 import {
   Activity,
   AppWindow,
+  ArrowUpRight,
   Bot,
   Boxes,
   BrainCircuit,
@@ -25,15 +26,10 @@ import {
   Gauge,
   GitBranch,
   History,
-  LayoutDashboard,
   Link2,
   ListFilter,
-  Menu,
   MessageSquareText,
-  Moon,
-  Mountain,
   Network,
-  PanelLeftClose,
   Package,
   PackageCheck,
   Plus,
@@ -43,7 +39,6 @@ import {
   ServerCog,
   ShieldCheck,
   Sparkles,
-  Sun,
   Trash2,
   UserCheck,
   UserRound,
@@ -52,7 +47,7 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { api, ApiError, type ConnectionCatalog } from "./api";
 import { SharedAwsPilot } from "./SharedAwsPilot";
 import { SharedGcpPilot } from "./SharedGcpPilot";
@@ -65,7 +60,7 @@ import { GitHubSetupStep } from "./GitHubSetupStep";
 import { githubConnectionPresentation } from "./githubConnectionPresentation";
 import { connectionActionAvailable, connectionOnboardingPath, type ConnectionJourneyPhase } from "./connectionOnboarding";
 import { ConnectionJourney, ConnectionOnboardingWizard } from "./ConnectionOnboardingWizard";
-import { ConnectorLoadingState, EvidenceScopePicker } from "./ConnectorUi";
+import { EvidenceScopePicker } from "./ConnectorUi";
 import {
   completedRunningConnectionIds,
   markConnectionOperationRunning,
@@ -75,18 +70,18 @@ import {
 } from "./connectionMonitoring";
 import { waitForAcceptedOperation } from "./connectionPolling";
 import { collectionResult, collectionResultsChanged, connectionCollectionStatus, selectedCollectionKinds, type ConnectionCollectionKind } from "./connectionCollections";
-import { getConnectionProgress, type ConnectionProgressStepState } from "./connectionProgress";
+import { accessVerified, busyAction, getConnectionProgress, type ConnectionProgressStepState } from "./connectionProgress";
 import { githubSourceCollectionCounts, githubSourceCollectionProgress } from "./githubSourceCollectionProgress";
 import { collectionDiagnostic, noDeploymentExplanation } from "./collectionDiagnostics";
 import {
   inventoryCategory,
   inventoryCategoryCount,
   inventoryCategoryForKind,
+  inventoryFilterKinds,
   inventoryKinds,
   type InventoryCategory,
 } from "./inventory";
 import {
-  AI_APPLICATION_DISCOVERY_LABEL,
   closeDrawerTransition,
   drawerTabTransition,
   inventoryQuery,
@@ -109,6 +104,9 @@ import {
 import { buildRuntimeInvestigationPacket } from "./runtimeInvestigation";
 import { applyTheme, currentTheme, nextTheme, type Theme } from "./theme";
 import type { DeploymentMode } from "./deploymentStatus";
+import { CollectionCoverage } from "./CollectionCoverage";
+import { LoadingState } from "./LoadingState";
+import { WorkspaceShell, pageLabel } from "./WorkspaceShell";
 import { WorkspaceUpdateNotice } from "./WorkspaceUpdateNotice";
 import type {
   Asset,
@@ -148,6 +146,8 @@ import type {
   RuntimeDetectionDetail,
   RuntimeDetectionEvaluation,
   RuntimeDetectionSummary,
+  BehavioralRuntimeEvaluation,
+  BehavioralRuntimeStatus,
   RuntimeInvestigation,
   RuntimeInvestigationDetail,
   RuntimeInvestigationSummary,
@@ -189,12 +189,14 @@ const KIND_META: Record<string, { label: string; plural: string; icon: LucideIco
   ai_tool: { label: "AI tool", plural: "AI tools", icon: Zap, color: "amber" },
   ai_guardrail: { label: "Guardrail", plural: "Guardrails", icon: ShieldCheck, color: "green" },
   ai_framework: { label: "AI framework", plural: "AI frameworks", icon: Boxes, color: "blue" },
+  ai_skill: { label: "AI skill", plural: "AI skills", icon: Sparkles, color: "violet" },
   ai_pipeline: { label: "AI pipeline", plural: "AI pipelines", icon: GitBranch, color: "blue" },
   ai_datastore: { label: "AI datastore", plural: "AI datastores", icon: Database, color: "green" },
   ai_workload: { label: "AI workload", plural: "AI workloads", icon: Activity, color: "coral" },
   code_repository: { label: "Code repository", plural: "Code repositories", icon: Code2, color: "slate" },
   cloud_resource: { label: "Cloud resource", plural: "Cloud resources", icon: CloudCog, color: "blue" },
   identity: { label: "Identity", plural: "Identities", icon: Fingerprint, color: "violet" },
+  runtime_sensor: { label: "Runtime sensor", plural: "Runtime sensors", icon: Network, color: "teal" },
   application_endpoint: { label: "Application endpoint", plural: "Application endpoints", icon: Link2, color: "teal" },
   software_component: { label: "Software component", plural: "Software components", icon: Package, color: "amber" },
 };
@@ -218,6 +220,30 @@ const CONNECTION_PROVIDER_ICONS: Record<ConnectionProvider, string> = {
   github: "/provider-icons/github.svg",
   google_workspace: "/provider-icons/google-workspace.svg",
 };
+
+function connectionScopeLabel({ configuration, provider }: Connection) {
+  const repositories = configuration.repositories?.length ?? 0;
+  const subscriptions = configuration.subscriptions?.length ?? 0;
+  const projects = configuration.projects?.length ?? 0;
+  switch (provider) {
+    case "aws":
+      return configuration.account_id + " · " + ((configuration.coverage_mode ?? "automatic") === "automatic"
+        ? "all enabled regions" : (configuration.regions ?? []).join(", "));
+    case "azure":
+      return configuration.tenant_id + " · " + subscriptions + (subscriptions === 1 ? " selected subscription" : " selected subscriptions");
+    case "gcp":
+      return projects + (projects === 1 ? " selected project" : " selected projects");
+    case "entra":
+      return configuration.tenant_id + " · tenant-wide Graph read";
+    case "google_workspace":
+      return configuration.domain + " · domain-wide audit read";
+    case "azure_repos":
+    case "github": {
+      const account = provider === "azure_repos" ? configuration.organization : configuration.account_login;
+      return (account ?? "Not installed") + " · " + repositories + (repositories === 1 ? " exact repository" : " exact repositories");
+    }
+  }
+}
 
 function ConnectionProviderIcon({ provider }: { provider: ConnectionProvider }) {
   return <span
@@ -343,7 +369,6 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [connectionMonitorError, setConnectionMonitorError] = useState<string | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [caseworkVersion, setCaseworkVersion] = useState(0);
   const [theme, setTheme] = useState<Theme>(currentTheme);
@@ -373,7 +398,6 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
 
     const handlePopState = () => {
       setNavigation(navigationFromUrl(window.location.href));
-      setSidebarOpen(false);
     };
 
     window.addEventListener("popstate", handlePopState);
@@ -606,12 +630,10 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
     if (next !== page || Object.keys(navigation.query).length > 0) {
       commitNavigation(next, {}, "push");
     }
-    setSidebarOpen(false);
   }
 
-  function openInventory(kind: unknown = "all") {
-    commitNavigation("inventory", inventoryQuery(kind), "push");
-    setSidebarOpen(false);
+  function openInventory(kind = "all", governance?: "unreviewed") {
+    commitNavigation("inventory", queryWith(inventoryQuery(kind), { governance }), "push");
   }
 
   function commitNavigation(
@@ -620,6 +642,7 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
     mode: "push" | "replace",
     state: object = {},
   ) {
+    if (nextPage !== page) window.scrollTo(0, 0);
     const nextUrl = navigationUrl(nextPage, query);
     const nextState = { denali: true, page: nextPage, overlayDepth: 0, ...state };
     if (mode === "push") window.history.pushState(nextState, "", nextUrl);
@@ -692,21 +715,16 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
     : runningOperations;
 
   return (
-    <div className="app-shell">
-      {/* Shared app switcher paused; restore with the index.html script and CSS rail width. */}
-      <Sidebar page={page} onNavigate={navigate} open={sidebarOpen} />
-      {sidebarOpen && <button className="sidebar-scrim" aria-label="Close menu" onClick={() => setSidebarOpen(false)} />}
-
-      <main className="main-shell">
-        <Topbar
-          page={page}
-          theme={theme}
-          onMenu={() => setSidebarOpen(true)}
-          onRefresh={() => { onRefreshAccess?.(); void loadAll(); }}
-          onToggleTheme={() => setTheme((value) => nextTheme(value))}
-          accountControls={accountControls}
-        />
-        <div className="workspace">
+    <>
+      <WorkspaceShell
+        page={page}
+        onNavigate={navigate}
+        theme={theme}
+        loading={loading}
+        onRefresh={() => { onRefreshAccess?.(); return loadAll(); }}
+        onToggleTheme={() => setTheme((value) => nextTheme(value))}
+        accountControls={accountControls}
+      >
           <WorkspaceUpdateNotice mode={deploymentMode} />
           {(visibleRunningOperations.length > 0 || connectionMonitorError) && <ConnectionBackgroundStatus
             operations={visibleRunningOperations}
@@ -716,17 +734,22 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
           {page === "profile" ? (
             profilePage ?? <ProfileUnavailable />
           ) : error ? (
-            <ErrorState message={error} onRetry={loadAll} />
+            <ErrorState message={error} subject={pageLabel(page)} onRetry={loadAll} />
           ) : loading || !summary ? (
-            page === "connections" ? <ConnectorLoadingState label="Loading your connections…" detail="Preparing access status, setup options and saved evidence for this workspace." /> : <LoadingState />
+            <LoadingState
+              layout={page === "dashboard" ? "overview" : page === "connections" ? "connections" : "list"}
+              label={page === "connections" ? "Loading your connections…" : `Loading ${pageLabel(page)}…`}
+            />
           ) : page === "dashboard" ? (
             <Dashboard
+              canWrite={canWrite}
               summary={summary}
               assets={assets}
               coverage={coverage}
               issues={issues}
               findingSummary={findingSummary ?? { total: 0, by_state: {}, open_by_severity: {} }}
               detectionSummary={detectionSummary ?? { total: 0, by_state: {}, open_by_severity: {} }}
+              detections={detections}
               vulnerabilitySummary={vulnerabilitySummary ?? {
                 total: 0,
                 by_state: {},
@@ -738,13 +761,13 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
               activitySummary={activitySummary ?? { total: 0, last_24h: 0, providers: 0, failures: 0, fixture_total: 0, by_category: {} }}
               activities={activities}
               deployments={deployments}
-              onOpenAsset={(id) => openDrawer("asset", id)}
               onOpenIssue={(id) => openDrawer("issue", id)}
+              onOpenDetection={(id) => openDrawer("detection", id)}
               onViewInventory={openInventory}
               onViewSources={() => navigate("sources")}
               onNavigate={navigate}
             />
-            ) : page === "connections" ? (
+          ) : page === "connections" ? (
             <ConnectionsPage connections={connections} selectedId={navigation.query.connection} showCreate={navigation.query.new === "1" || Boolean(navigation.query.onboarding)} navigation={filterNavigation} onSelect={selectConnection} onShowCreate={showConnectionCreate} onChanged={loadAll} onOperationAccepted={handleConnectionOperationAccepted} entraSetupReturn={entraSetupReturn} githubSetupReturn={githubSetupReturn} azureReposSetupReturn={azureReposSetupReturn} canWrite={canWrite} temporaryReadOnly={deploymentMode === "canary"} />
           ) : page === "inventory" ? (
             <Inventory
@@ -755,6 +778,7 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
             />
           ) : page === "shadowAi" ? (
             <ShadowAiPage
+              onViewConnections={() => navigate("connections")}
               assets={assets}
               activities={activities}
               coverage={coverage}
@@ -823,6 +847,8 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
               evaluations={detectionEvaluations}
               coverage={coverage}
               navigation={filterNavigation}
+              canWrite={canWrite}
+              onRefresh={loadAll}
               onOpenDetection={(id) => openDrawer("detection", id)}
             />
           ) : page === "investigations" ? (
@@ -832,10 +858,9 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
               onOpenInvestigation={(id) => openDrawer("investigation", id)}
             />
           ) : (
-            <Sources coverage={coverage} />
+            <Sources coverage={coverage} connections={connections} />
           )}
-        </div>
-      </main>
+      </WorkspaceShell>
 
       {selectedAssetId && (
         <ResourceDrawer
@@ -925,123 +950,7 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
           }}
         />
       )}
-    </div>
-  );
-}
-
-function Sidebar({ page, onNavigate, open }: { page: Page; onNavigate: (page: Page) => void; open: boolean }) {
-  return (
-    <aside className={`sidebar ${open ? "sidebar--open" : ""}`}>
-      <div className="brand">
-        <span className="brand-mark"><Mountain size={24} strokeWidth={2.3} /></span>
-        <span><strong>Denali</strong><small>AI Security</small></span>
-      </div>
-
-      <nav className="nav-stack" aria-label="Primary navigation">
-        <NavButton active={page === "dashboard"} icon={LayoutDashboard} label="Overview" onClick={() => onNavigate("dashboard")} />
-        <NavButton active={page === "connections"} icon={CloudCog} label="Connections" onClick={() => onNavigate("connections")} />
-        <p className="nav-heading">DISCOVER</p>
-        <NavButton active={page === "inventory"} icon={Boxes} label="Inventory" onClick={() => onNavigate("inventory")} />
-        <NavButton active={page === "shadowAi"} icon={AppWindow} label={AI_APPLICATION_DISCOVERY_LABEL} onClick={() => onNavigate("shadowAi")} />
-        <NavButton active={page === "codeToCloud"} icon={CloudCog} label="Code to cloud" onClick={() => onNavigate("codeToCloud")} />
-        <p className="nav-heading">ASSESS</p>
-        <NavButton active={page === "findings"} icon={CircleAlert} label="Posture findings" onClick={() => onNavigate("findings")} />
-        <NavButton active={page === "vulnerabilities"} icon={Bug} label="Vulnerabilities" onClick={() => onNavigate("vulnerabilities")} />
-        <NavButton active={page === "issues"} icon={Network} label="Issues & paths" onClick={() => onNavigate("issues")} />
-        <p className="nav-heading">MONITOR</p>
-        <NavButton active={page === "runtime"} icon={Activity} label="Runtime activity" onClick={() => onNavigate("runtime")} />
-        <NavButton active={page === "detections"} icon={Gauge} label="Detections" onClick={() => onNavigate("detections")} />
-        <NavButton active={page === "investigations"} icon={ClipboardList} label="Investigations" onClick={() => onNavigate("investigations")} />
-        <p className="nav-heading">DATA</p>
-        <NavButton active={page === "sources"} icon={Waypoints} label="Sources & coverage" onClick={() => onNavigate("sources")} />
-        <p className="nav-heading">ACCOUNT</p>
-        <NavButton active={page === "profile"} icon={UserRound} label="Profile & organization" onClick={() => onNavigate("profile")} />
-      </nav>
-
-      <div className="sidebar-footer">
-        <div className="preview-chip"><Sparkles size={14} /> Community Edition</div>
-        <p>Evidence-led AI security</p>
-        <span className="open-source-label"><FileCode2 size={15} /> Apache 2.0 · Open source</span>
-      </div>
-    </aside>
-  );
-}
-
-function NavButton({
-  active = false,
-  icon: Icon,
-  label,
-  badge,
-  disabled = false,
-  onClick,
-}: {
-  active?: boolean;
-  icon: LucideIcon;
-  label: string;
-  badge?: string;
-  disabled?: boolean;
-  onClick?: () => void;
-}) {
-  return (
-    <button className={`nav-button ${active ? "is-active" : ""}`} disabled={disabled} onClick={onClick}>
-      <Icon size={18} />
-      <span>{label}</span>
-      {badge && <small>{badge}</small>}
-    </button>
-  );
-}
-
-function Topbar({
-  page,
-  theme,
-  onMenu,
-  onRefresh,
-  onToggleTheme,
-  accountControls,
-}: {
-  page: Page;
-  theme: Theme;
-  onMenu: () => void;
-  onRefresh: () => void;
-  onToggleTheme: () => void;
-  accountControls?: ReactNode;
-}) {
-  const titles: Record<Page, { eyebrow: string; title: string }> = {
-    dashboard: { eyebrow: "Command center", title: "Denali Brief" },
-    connections: { eyebrow: "Setup", title: "Connections" },
-    inventory: { eyebrow: "Discovery", title: "AI inventory" },
-    shadowAi: { eyebrow: "Discovery", title: AI_APPLICATION_DISCOVERY_LABEL },
-    findings: { eyebrow: "Posture", title: "AI configuration findings" },
-    vulnerabilities: { eyebrow: "Exposure", title: "AI vulnerabilities" },
-    issues: { eyebrow: "Correlation", title: "AI issues & paths" },
-    codeToCloud: { eyebrow: "Lineage", title: "Code to cloud" },
-    runtime: { eyebrow: "Runtime", title: "AI runtime activity" },
-    detections: { eyebrow: "Behavior", title: "Runtime detections" },
-    investigations: { eyebrow: "Response", title: "Investigation casework" },
-    sources: { eyebrow: "Data confidence", title: "Sources & coverage" },
-    profile: { eyebrow: "Workspace", title: "Profile & organization" },
-  };
-  const content = titles[page];
-  return (
-    <header className="topbar">
-      <button className="mobile-menu" onClick={onMenu} aria-label="Open menu"><Menu /></button>
-      <div><span>{content.eyebrow}</span><h1>{content.title}</h1></div>
-      <div className="topbar-actions">
-        <button
-          className="icon-button theme-toggle"
-          title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-          aria-pressed={theme === "dark"}
-          onClick={onToggleTheme}
-        >
-          {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
-        </button>
-        <button className="icon-button" title="Refresh data" onClick={() => void onRefresh()}><RefreshCw size={17} /></button>
-        <div className="environment"><span /> Evidence current</div>
-        <div className="edition-badge">Community</div>
-        {accountControls && <div className="account-controls">{accountControls}</div>}
-      </div>
-    </header>
+    </>
   );
 }
 
@@ -1056,35 +965,39 @@ function ProfileUnavailable() {
 }
 
 function Dashboard({
+  canWrite,
   summary,
   assets,
   coverage,
   issues,
   findingSummary,
   detectionSummary,
+  detections,
   vulnerabilitySummary,
   activitySummary,
   activities,
   deployments,
-  onOpenAsset,
   onOpenIssue,
+  onOpenDetection,
   onViewInventory,
   onViewSources,
   onNavigate,
 }: {
+  canWrite: boolean;
   summary: Summary;
   assets: Asset[];
   coverage: Coverage[];
   issues: Issue[];
   findingSummary: FindingSummary;
   detectionSummary: RuntimeDetectionSummary;
+  detections: RuntimeDetection[];
   vulnerabilitySummary: VulnerabilitySummary;
   activitySummary: RuntimeActivitySummary;
   activities: RuntimeActivity[];
   deployments: CodeToCloudDeployment[];
-  onOpenAsset: (id: string) => void;
   onOpenIssue: (id: string) => void;
-  onViewInventory: (kind?: string) => void;
+  onOpenDetection: (id: string) => void;
+  onViewInventory: (kind?: string, governance?: "unreviewed") => void;
   onViewSources: () => void;
   onNavigate: (page: Page) => void;
 }) {
@@ -1092,9 +1005,6 @@ function Dashboard({
     (asset) => asset.kind === "ai_workload" && asset.governance_status === "unreviewed",
   ).length;
   const provenDeployments = deployments.length;
-  const complete = coverage.filter((item) => item.state === "complete").length;
-  const allComplete = coverage.length > 0 && complete === coverage.length;
-  const incompleteCoverage = coverage.length - complete;
   const aiResourceTotal = inventoryCategoryCount(summary.by_kind, "ai");
   const aiKinds = new Set(inventoryKinds(summary.by_kind, "ai"));
   const kinds = Object.entries(summary.by_kind)
@@ -1122,154 +1032,257 @@ function Dashboard({
     (item) => item.plane === "vulnerabilities" && !item.connector_id.includes("demo"),
   );
   const activityAssessed = coverage.some(
-    (item) => ["runtime_activity", "bedrock_management_activity", "vertex_cloud_audit_activity", "azure_ai_management_activity", "entra_ai_signins", "entra_ai_directory_audits"].includes(item.plane) && !item.connector_id.includes("demo"),
+    (item) => ["runtime_activity", "runtime_process", "runtime_network", "bedrock_management_activity", "vertex_cloud_audit_activity", "azure_ai_management_activity", "entra_ai_signins", "entra_ai_directory_audits"].includes(item.plane) && !item.connector_id.includes("demo"),
   );
   const timestamps = [
     ...assets.map((asset) => asset.last_seen_at),
     ...coverage.map((item) => item.collected_at),
     ...issues.map((issue) => issue.last_seen_at),
     ...activities.map((activity) => activity.occurred_at),
-  ].filter(Boolean).sort();
+  ].filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
   const freshest = timestamps.at(-1);
+
+  const noEvidence = !freshest && !summary.total && !findingSummary.total && !detectionSummary.total
+    && !vulnerabilitySummary.total && !activitySummary.total && !provenDeployments;
+  const sampleOnly = aiResourceTotal > assets.length;
+  const viewWorkloads = () => onViewInventory("ai_workload", "unreviewed");
+  const issueSignals = priorityIssue && priorityIssue.finding_count + priorityIssue.detection_count + priorityIssue.activity_count;
+  const workloadsLabel = sampleOnly ? "In loaded resources" : "Awaiting review";
+  const workloadCount = unreviewedWorkloads.toLocaleString();
+  const openIssues = issues.filter((issue) => issue.state === "open").length;
+  const completeCoverage = coverage.filter((item) => item.state === "complete").length;
+  const coveragePercent = coverage.length
+    ? completeCoverage === coverage.length ? 100 : Math.min(99, Math.round(completeCoverage * 100 / coverage.length))
+    : null;
+  const priorityRows = [
+    {
+      icon: priorityIssue ? Network : openDetections ? Gauge : Network,
+      title: priorityIssue?.title ?? (openDetections ? `${openDetections} open runtime detection${openDetections === 1 ? "" : "s"}` : "No open correlated issues"),
+      detail: priorityIssue
+        ? `Correlated issue · ${Math.round(priorityIssue.confidence * 100)}% confidence · ${issueSignals} linked signal${issueSignals === 1 ? "" : "s"}`
+        : openDetections ? detectionSeverityDetail || "Review runtime evidence" : "Inspect linked evidence and correlation coverage",
+      severity: priorityIssue?.severity,
+      onClick: () => priorityIssue ? onOpenIssue(priorityIssue.id) : onNavigate(openDetections ? "detections" : "issues"),
+    },
+    {
+      icon: CircleAlert,
+      title: openFindings ? `${openFindings.toLocaleString()} open configuration finding${openFindings === 1 ? "" : "s"}` : "No open configuration findings",
+      detail: openFindings ? findingSeverityDetail || "Inspect affected resources" : "Review posture checks and their status",
+      onClick: () => onNavigate("findings"),
+    },
+    {
+      icon: UserCheck,
+      title: `${workloadCount} AI workload${unreviewedWorkloads === 1 ? "" : "s"} awaiting review`,
+      detail: sampleOnly ? `Based on ${assets.length.toLocaleString()} loaded resources · View all unreviewed workloads` : "Review workload governance in inventory",
+      onClick: viewWorkloads,
+    },
+    {
+      icon: Bug,
+      title: vulnerabilityAssessed
+        ? `${vulnerabilitySummary.open_vulnerability_ids.toLocaleString()} distinct open vulnerabilit${vulnerabilitySummary.open_vulnerability_ids === 1 ? "y" : "ies"}`
+        : "Vulnerability exposure unassessed",
+      detail: vulnerabilityAssessed
+        ? `${criticalVulnerabilityOccurrences} critical occurrences · ${fixableVulnerabilityOccurrences} with a scanner-provided fix`
+        : "Import an SBOM and a vulnerability scan to assess exposure",
+      onClick: () => onNavigate("vulnerabilities"),
+    },
+  ];
 
   return (
     <div className="page-stack dashboard-page">
-      <section className="brief-intro">
+      <section className="overview-intro command-center-intro">
         <div>
-          <span className="eyebrow">EVIDENCE BRIEF</span>
-          <h2>Your AI estate, explained.</h2>
-          <p>A prioritized operating picture built only from retained inventory, posture, runtime, and correlation evidence.</p>
+          <span className="command-eyebrow"><ShieldCheck size={14} /> AI security operations</span>
+          <h2>Security command center</h2>
+          <p><Clock3 size={16} aria-hidden /> {freshest ? <>Latest evidence <time dateTime={freshest}>{formatTime(freshest)}</time></> : noEvidence ? "No evidence collected yet" : "Evidence time unavailable"}</p>
         </div>
-      <div className="brief-freshness">
-        <Clock3 size={16} />
-        <span>Latest evidence</span>
-        <strong>{freshest ? formatTime(freshest) : "Not collected"}</strong>
-      </div>
+        <div className="command-center-actions">
+          <span className={`command-live-state ${freshest ? "observed" : "waiting"}`}><i />{freshest ? "Evidence online" : "Awaiting evidence"}</span>
+          <button className="primary-action" onClick={() => onNavigate("connections")}><CloudCog /> Manage sensors</button>
+        </div>
       </section>
+
+      <section className="overview-metrics command-metrics" aria-label="Security operations metrics">
+        <MetricCard icon={Gauge} label="Open detections" value={openDetections} detail={detectionSeverityDetail || "Evaluated runtime conclusions"} tone={(detectionSummary.open_by_severity.critical ?? 0) + (detectionSummary.open_by_severity.high ?? 0) > 0 ? "danger" : "neutral"} onClick={() => onNavigate("detections")} />
+        <MetricCard icon={Network} label="Open issues" value={openIssues} detail={priorityIssue ? `${titleCase(priorityIssue.severity)} priority · ${Math.round(priorityIssue.confidence * 100)}% confidence` : "No correlated issue is open"} tone={priorityIssue?.severity === "critical" || priorityIssue?.severity === "high" ? "danger" : "neutral"} onClick={() => onNavigate("issues")} />
+        <MetricCard icon={CircleAlert} label="Posture findings" value={openFindings} detail={findingSeverityDetail || "No open configuration findings"} tone={(findingSummary.open_by_severity.critical ?? 0) + (findingSummary.open_by_severity.high ?? 0) > 0 ? "warning" : "neutral"} onClick={() => onNavigate("findings")} />
+        <MetricCard icon={Boxes} label="AI resources" value={aiResourceTotal} detail={`${kinds.length} observed resource type${kinds.length === 1 ? "" : "s"}`} onClick={() => onViewInventory()} />
+        <MetricCard icon={Activity} label="Runtime events" value={activityAssessed ? activitySummary.total : null} detail={activityAssessed ? `${activitySummary.last_24h.toLocaleString()} in the last 24 hours` : "No live runtime coverage"} onClick={() => onNavigate("runtime")} />
+        <MetricCard icon={Waypoints} label="Coverage complete" value={coveragePercent === null ? null : `${coveragePercent}%`} detail={coverage.length ? `${completeCoverage} of ${coverage.length} declared planes` : "No declared collection planes"} tone={coveragePercent !== null && coveragePercent < 80 ? "warning" : "positive"} onClick={onViewSources} />
+      </section>
+
+      <div className="command-primary-grid">
+        <RuntimeActivityTrend activities={activities} total={activitySummary.total} onOpen={() => onNavigate("runtime")} />
+        <RecentDetections detections={detections} onOpen={onOpenDetection} onViewAll={() => onNavigate("detections")} />
+      </div>
+
+      <div className="command-secondary-grid">
+        <section className="panel review-panel">
+          <div className="overview-heading"><div><span>TRIAGE</span><h3>{noEvidence ? "Getting started" : "Review priorities"}</h3></div><button onClick={() => onNavigate("investigations")}>Investigations <ArrowUpRight size={16} /></button></div>
+          {noEvidence ? (
+            <ol className="overview-steps">
+              <li><strong>Connect an evidence source</strong>{canWrite
+                ? "Add a cloud account, directory or repository in Connections."
+                : "Ask a workspace admin to add a cloud account, directory or repository."}</li>
+              <li><strong>Verify access and collect evidence</strong>Check the connection status to see whether access and collection succeeded.</li>
+              <li><strong>Review your results</strong>Resources and review priorities will appear here as evidence arrives.</li>
+            </ol>
+          ) : priorityRows.map(({ icon: Icon, title, detail, severity, onClick }, index) => (
+            <button key={index} className="priority-row" onClick={onClick}>
+              <span className={`priority-icon${severity ? " severity-" + severity : ""}`}><Icon size={18} /></span>
+              <span className="priority-copy"><strong>{title}</strong><small>{detail}</small></span>
+              {severity && <span className={`severity-badge ${severity}`}>{titleCase(severity)}</span>}
+              <ChevronRight size={16} aria-hidden />
+            </button>
+          ))}
+        </section>
+        <section className="panel inventory-map-panel">
+          <div className="overview-heading">
+            <div><span>DISCOVERY</span><h3>AI asset footprint</h3></div>
+            <button onClick={() => onViewInventory()}>Inventory <ArrowUpRight size={16} /></button>
+          </div>
+          {kinds.length === 0 && <div className="overview-empty"><Boxes /><strong>No AI resources yet</strong><span>Collected AI resources will appear here by type.</span></div>}
+          {kinds.map(([kind, count]) => {
+            const { icon: Icon, plural } = meta(kind);
+            return (
+              <button key={kind} className="composition-row" onClick={() => onViewInventory(kind)}>
+                <Icon size={16} /><span>{plural}</span>
+                <span className="composition-bar" aria-hidden><i style={{ width: `${count / aiResourceTotal * 100}%` }} /></span>
+                <strong>{count.toLocaleString()}</strong>
+              </button>
+            );
+          })}
+        </section>
+        <CollectionCoverage coverage={coverage} onViewSources={onViewSources} onViewConnections={() => onNavigate("connections")} />
+      </div>
 
       {deployments.length > 0 && <VerifiedDeployments deployments={deployments} onOpen={() => onNavigate("codeToCloud")} />}
-
-      <section className="command-grid">
-        <section className="denali-brief">
-          <div className="brief-header">
-            <div><span className="brief-label"><Sparkles size={15} /> DENALI BRIEF</span><h3>What deserves attention now</h3></div>
-            <span className="deterministic-badge"><ShieldCheck size={14} /> Evidence-backed</span>
-          </div>
-          <div className="brief-priorities">
-            <button className="brief-priority" onClick={() => priorityIssue ? onOpenIssue(priorityIssue.id) : onNavigate(openDetections > 0 ? "detections" : "issues")}>
-              <span className="priority-number">01</span>
-              <span className="priority-copy">
-                <small>{priorityIssue ? `${priorityIssue.severity.toUpperCase()} CORRELATED ISSUE` : openDetections > 0 ? "RUNTIME DETECTION" : "CORRELATION"}</small>
-                <strong>{priorityIssue?.title ?? (openDetections > 0 ? `${openDetections} open runtime detection${openDetections === 1 ? "" : "s"}` : "No open correlated issue is currently retained")}</strong>
-                <span>{priorityIssue ? `${Math.round(priorityIssue.confidence * 100)}% confidence · ${priorityIssue.finding_count + priorityIssue.detection_count + priorityIssue.activity_count} linked signals` : openDetections > 0 ? `${detectionSeverityDetail || "Evidence-linked behavior"} · review before correlation` : "No issue has crossed a configured correlation threshold."}</span>
-              </span>
-              <ChevronRight size={19} />
-            </button>
-            <button className="brief-priority" onClick={() => onNavigate("findings")}>
-              <span className="priority-number">02</span>
-              <span className="priority-copy">
-                <small>CONFIGURATION POSTURE</small>
-                <strong>{openFindings === 0 ? "No open configuration findings" : `${openFindings} open configuration finding${openFindings === 1 ? "" : "s"}`}</strong>
-                <span>{openFindings > 0 ? `${findingSeverityDetail || "Evidence-backed findings"} · inspect affected resources` : "No retained finding currently requires review."}</span>
-              </span>
-              <ChevronRight size={19} />
-            </button>
-            <button className="brief-priority" onClick={() => onViewInventory("ai_workload")}>
-              <span className="priority-number">03</span>
-              <span className="priority-copy">
-                <small>AI WORKLOAD GOVERNANCE</small>
-                <strong>{unreviewedWorkloads === 0 ? "No observed AI workloads await review" : `${unreviewedWorkloads} observed AI workload${unreviewedWorkloads === 1 ? "" : "s"} await review`}</strong>
-                <span>Observed in cloud control planes · governance decisions remain with your team</span>
-              </span>
-              <ChevronRight size={19} />
-            </button>
-            <button className="brief-priority" onClick={() => onNavigate("vulnerabilities")}>
-              <span className="priority-number">04</span>
-              <span className="priority-copy">
-                <small>AI STACK EXPOSURE</small>
-                <strong>{vulnerabilityAssessed ? `${vulnerabilitySummary.open_vulnerability_ids} distinct open vulnerabilities` : "Vulnerability exposure has not been assessed"}</strong>
-                <span>{vulnerabilityAssessed ? `${criticalVulnerabilityOccurrences} critical occurrences · ${fixableVulnerabilityOccurrences} with a scanner-provided fix` : "Import a bounded SBOM and vulnerability scan before interpreting exposure."}</span>
-              </span>
-              <ChevronRight size={19} />
-            </button>
-          </div>
-        </section>
-
-        <aside className="panel evidence-rail">
-          <div className="evidence-rail-header">
-            <span className="eyebrow">EVIDENCE BOUNDARY</span>
-            <h3>What the data can support</h3>
-            <p>Verified observations stay separate from decisions Denali cannot make for you.</p>
-          </div>
-          <div className={`evidence-health ${allComplete ? "complete" : "attention"}`}>
-            {allComplete ? <CircleCheck size={19} /> : <CircleAlert size={19} />}
-            <span><strong>{complete}/{coverage.length} collection planes complete</strong><small>{allComplete ? "Declared coverage is current" : "Some declared coverage is incomplete"}</small></span>
-          </div>
-          <div className="evidence-boundary-list">
-            <button className="evidence-boundary-item proven" onClick={() => onNavigate("codeToCloud")}>
-              <span>PROVEN</span>
-              <strong>{provenDeployments} proven deployment link{provenDeployments === 1 ? "" : "s"}</strong>
-              <small>Exact source declaration + independently observed cloud identity</small>
-              <ChevronRight size={16} />
-            </button>
-            <button className="evidence-boundary-item undecided" onClick={() => onViewInventory("ai_workload")}>
-              <span>NEEDS DECISION</span>
-              <strong>{unreviewedWorkloads} AI workload review{unreviewedWorkloads === 1 ? "" : "s"}</strong>
-              <small>{incompleteCoverage === 0 ? "No declared collection gap" : `${incompleteCoverage} incomplete collection plane${incompleteCoverage === 1 ? "" : "s"}`}</small>
-              <ChevronRight size={16} />
-            </button>
-          </div>
-          <div className="evidence-rail-actions">
-            <button onClick={onViewSources}>Inspect evidence sources <ChevronRight size={15} /></button>
-            <button onClick={() => onViewInventory("ai_workload")}>Review workload governance <ChevronRight size={15} /></button>
-          </div>
-        </aside>
-      </section>
-
-      <section className="metric-grid">
-        <MetricCard icon={Boxes} color="coral" label="AI resources" value={aiResourceTotal} detail={`${kinds.length} normalized AI resource types`} onClick={() => onViewInventory()} />
-        <MetricCard icon={CircleHelp} color="amber" label="AI workloads to review" value={unreviewedWorkloads} detail="Governance state not yet decided" onClick={() => onViewInventory("ai_workload")} />
-        <MetricCard icon={ShieldCheck} color="green" label="Proven deployments" value={provenDeployments} detail="Exact source + cloud identity" onClick={() => onNavigate("codeToCloud")} />
-        <MetricCard icon={Activity} color="blue" label="Runtime observations" value={activityAssessed ? activitySummary.total : "N/A"} detail={activityAssessed ? `${activitySummary.last_24h} observed in the last 24 hours` : "No non-fixture activity coverage"} onClick={() => onNavigate("runtime")} />
-      </section>
-
-      <section className="dashboard-grid">
-        <div className="panel inventory-map-panel">
-          <PanelHeader eyebrow="VISIBILITY" title="Your AI system" action="Explore inventory" onAction={() => onViewInventory()} />
-          <div className="composition-list">
-            {kinds.map(([kind, count]) => {
-              const itemMeta = meta(kind);
-              const Icon = itemMeta.icon;
-              return (
-                <button key={kind} className="composition-row" onClick={() => onViewInventory(kind)}>
-                  <span className={`asset-icon ${itemMeta.color}`}><Icon size={18} /></span>
-                  <span className="composition-name"><strong>{itemMeta.plural}</strong><small>{count === 1 ? "1 discovered resource" : `${count} discovered resources`}</small></span>
-                  <span className="composition-bar"><i style={{ width: `${Math.max(10, (count / Math.max(aiResourceTotal, 1)) * 100)}%` }} /></span>
-                  <b>{count}</b><ChevronRight size={16} />
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="right-stack">
-          <div className="panel coverage-panel">
-            <PanelHeader eyebrow="CONFIDENCE" title="Collection health" action="View sources" onAction={onViewSources} />
-            <div className={`coverage-callout ${allComplete ? "complete" : "attention"}`}>
-              {allComplete ? <CircleCheck /> : <CircleAlert />}
-              <div><strong>{allComplete ? "Coverage is complete" : "Coverage needs attention"}</strong><span>{complete} of {coverage.length} declared collection planes completed</span></div>
-            </div>
-            {coverage.slice(0, 3).map((item) => <CoverageRow key={`${item.connector_id}-${item.plane}`} item={item} />)}
-          </div>
-
-          <div className="panel recent-panel">
-            <PanelHeader eyebrow="RECENTLY SEEN" title="Inventory highlights" />
-            {assets.slice(0, 4).map((asset) => <AssetMiniRow key={asset.id} asset={asset} onClick={() => onOpenAsset(asset.id)} />)}
-          </div>
-        </div>
-      </section>
-      <p className="fixture-note"><CircleHelp size={15} /> Counts describe retained evidence and declared collection planes. Absence of evidence is never presented as evidence of absence.</p>
+      <p className="fixture-note"><CircleHelp size={16} /> Counts reflect available evidence. Gaps in collection can leave risks unobserved.</p>
     </div>
+  );
+}
+
+function MetricCard({ icon: Icon, label, value, detail, tone = "neutral", onClick }: {
+  icon: LucideIcon;
+  label: string;
+  value: number | string | null;
+  detail: string;
+  tone?: "neutral" | "danger" | "warning" | "positive";
+  onClick: () => void;
+}) {
+  return (
+    <button className={`panel overview-metric metric-${tone}`} type="button" onClick={onClick}>
+      <span className="metric-label"><Icon size={16} aria-hidden />{label}</span>
+      <strong>{value === null ? "N/A" : typeof value === "number" ? value.toLocaleString() : value}</strong>
+      <small>{detail}</small>
+      <ArrowUpRight className="metric-arrow" size={16} aria-hidden />
+    </button>
+  );
+}
+
+function runtimeTrendBuckets(activities: RuntimeActivity[]) {
+  const valid = activities
+    .map((activity) => ({ activity, timestamp: Date.parse(activity.occurred_at) }))
+    .filter(({ timestamp }) => Number.isFinite(timestamp));
+  const anchor = valid.length ? Math.max(...valid.map(({ timestamp }) => timestamp)) : Date.now();
+  const anchorDate = new Date(anchor);
+  const anchorDay = Date.UTC(anchorDate.getUTCFullYear(), anchorDate.getUTCMonth(), anchorDate.getUTCDate());
+  const buckets = Array.from({ length: 14 }, (_, index) => {
+    const timestamp = anchorDay - (13 - index) * 86_400_000;
+    const date = new Date(timestamp);
+    return {
+      key: date.toISOString().slice(0, 10),
+      label: new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" }).format(date),
+      total: 0,
+      failures: 0,
+    };
+  });
+  const byKey = new Map(buckets.map((bucket) => [bucket.key, bucket]));
+  for (const { activity } of valid) {
+    const bucket = byKey.get(new Date(activity.occurred_at).toISOString().slice(0, 10));
+    if (!bucket) continue;
+    bucket.total++;
+    if (activity.outcome === "failure") bucket.failures++;
+  }
+  return buckets;
+}
+
+function RuntimeActivityTrend({ activities, total, onOpen }: {
+  activities: RuntimeActivity[];
+  total: number;
+  onOpen: () => void;
+}) {
+  const buckets = runtimeTrendBuckets(activities);
+  const width = 760;
+  const height = 238;
+  const inset = { top: 22, right: 20, bottom: 34, left: 34 };
+  const plotWidth = width - inset.left - inset.right;
+  const plotHeight = height - inset.top - inset.bottom;
+  const max = Math.max(1, ...buckets.map((bucket) => bucket.total));
+  const point = (value: number, index: number) => ({
+    x: inset.left + (index / (buckets.length - 1)) * plotWidth,
+    y: inset.top + plotHeight - (value / max) * plotHeight,
+  });
+  const totalPoints = buckets.map((bucket, index) => point(bucket.total, index));
+  const failurePoints = buckets.map((bucket, index) => point(bucket.failures, index));
+  const line = (points: Array<{ x: number; y: number }>) => points.map(({ x, y }) => `${x},${y}`).join(" ");
+  const area = `${inset.left},${inset.top + plotHeight} ${line(totalPoints)} ${inset.left + plotWidth},${inset.top + plotHeight}`;
+  const observed = buckets.reduce((sum, bucket) => sum + bucket.total, 0);
+  return (
+    <section className="panel command-trend-panel">
+      <div className="overview-heading">
+        <div><span>RUNTIME TELEMETRY</span><h3>Observed AI activity</h3></div>
+        <button onClick={onOpen}>Explore activity <ArrowUpRight size={16} /></button>
+      </div>
+      <div className="command-chart-summary">
+        <div><strong>{observed.toLocaleString()}</strong><span>events in displayed window</span></div>
+        <div className="command-chart-legend"><span><i className="all" />All activity</span><span><i className="failed" />Failed outcomes</span></div>
+      </div>
+      <svg className="command-line-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`Runtime activity over 14 days. ${observed} displayed events from ${total} retained events.`}>
+        <title>Runtime activity over the 14-day window ending at the latest observation</title>
+        <defs><linearGradient id="activity-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="currentColor" stopOpacity=".24" /><stop offset="100%" stopColor="currentColor" stopOpacity="0" /></linearGradient></defs>
+        {[0, .25, .5, .75, 1].map((ratio) => <line key={ratio} className="chart-grid-line" x1={inset.left} x2={width - inset.right} y1={inset.top + plotHeight * ratio} y2={inset.top + plotHeight * ratio} />)}
+        <polygon className="chart-area" points={area} />
+        <polyline className="chart-line total" points={line(totalPoints)} />
+        <polyline className="chart-line failures" points={line(failurePoints)} />
+        {totalPoints.map(({ x, y }, index) => buckets[index].total > 0 && <circle key={buckets[index].key} className="chart-point" cx={x} cy={y} r="3.5"><title>{buckets[index].label}: {buckets[index].total} events, {buckets[index].failures} failed</title></circle>)}
+        {[0, 4, 9, 13].map((index) => <text key={buckets[index].key} className="chart-axis-label" x={point(0, index).x} y={height - 8} textAnchor={index === 0 ? "start" : index === 13 ? "end" : "middle"}>{buckets[index].label}</text>)}
+        <text className="chart-axis-label" x={inset.left - 8} y={inset.top + 4} textAnchor="end">{max}</text>
+        <text className="chart-axis-label" x={inset.left - 8} y={inset.top + plotHeight + 4} textAnchor="end">0</text>
+      </svg>
+      {observed === 0 && <div className="command-chart-empty">No runtime observations fall inside the displayed evidence window.</div>}
+    </section>
+  );
+}
+
+function RecentDetections({ detections, onOpen, onViewAll }: {
+  detections: RuntimeDetection[];
+  onOpen: (id: string) => void;
+  onViewAll: () => void;
+}) {
+  const recent = [...detections]
+    .sort((left, right) => Date.parse(right.last_seen_at) - Date.parse(left.last_seen_at))
+    .slice(0, 5);
+  return (
+    <section className="panel command-detections-panel">
+      <div className="overview-heading">
+        <div><span>DETECTION QUEUE</span><h3>Latest detections</h3></div>
+        <button onClick={onViewAll}>View all <ArrowUpRight size={16} /></button>
+      </div>
+      <div className="command-detection-list">
+        {recent.map((detection) => {
+          const actor = stringValue(detection.attributes.actor_display_name) ?? stringValue(detection.attributes.actor_uid) ?? "Actor unavailable";
+          return <button key={detection.id} className="command-detection-row" onClick={() => onOpen(detection.id)}>
+            <span className={`command-severity-indicator ${detection.severity}`}><CircleAlert size={15} /></span>
+            <span className="command-detection-copy"><strong>{detection.title}</strong><small>{actor} · {detection.activity_count} activit{detection.activity_count === 1 ? "y" : "ies"}</small></span>
+            <span className={`severity-badge ${detection.severity}`}>{titleCase(detection.severity)}</span>
+            <time dateTime={detection.last_seen_at}>{formatTime(detection.last_seen_at)}</time>
+            <ChevronRight size={15} />
+          </button>;
+        })}
+        {recent.length === 0 && <div className="overview-empty"><Gauge /><strong>No retained detections</strong><span>Review rule coverage before interpreting this as an absence of risk.</span></div>}
+      </div>
+    </section>
   );
 }
 
@@ -1278,7 +1291,8 @@ function deploymentProvider(deployment: CodeToCloudDeployment) {
   const naturalKey = deployment.workload_natural_key.toLowerCase();
   if (explicitProvider.includes("azure") || naturalKey.includes("/subscriptions/") || naturalKey.includes("microsoft.")) return "Azure";
   if (explicitProvider.includes("aws") || naturalKey.startsWith("arn:aws:")) return "AWS";
-  return "GCP";
+  if (explicitProvider.includes("gcp") || explicitProvider.includes("google") || naturalKey.startsWith("projects/") || naturalKey.includes("googleapis.com/")) return "GCP";
+  return "Unknown";
 }
 
 function VerifiedDeployments({
@@ -1289,24 +1303,23 @@ function VerifiedDeployments({
   onOpen: () => void;
 }) {
   const providerCount = new Set(
-    deployments.map(deploymentProvider),
+    deployments.map(deploymentProvider).filter((provider) => provider !== "Unknown"),
   ).size;
   const ordered = [...deployments].sort((left, right) => {
     const providerOrder = deploymentProvider(left).localeCompare(deploymentProvider(right));
     return providerOrder || left.workload_natural_key.localeCompare(right.workload_natural_key);
   });
   return (
-    <section className="golden-path-panel">
+    <section className="panel golden-path-panel">
       <div className="golden-path-head">
         <div>
-          <span className="eyebrow"><Sparkles size={15} /> VERIFIED DEPLOYMENTS</span>
-          <h3>{deployments.length} application{deployments.length === 1 ? "" : "s"} connected from source to runtime.</h3>
-          <p>Trace each application from an immutable source revision to the exact workload independently observed in its cloud account.</p>
+          <h3>Verified deployments</h3>
+          <p>{deployments.length} verified source-to-runtime link{deployments.length === 1 ? "" : "s"}{providerCount > 0 && <> across {providerCount} known cloud provider{providerCount === 1 ? "" : "s"}</>}</p>
         </div>
-        <button onClick={onOpen}>Explore deployment evidence <ChevronRight size={16} /></button>
+        <button onClick={onOpen}>Code to cloud <ArrowUpRight size={16} /></button>
       </div>
       <div className="golden-path-apps">
-        {ordered.map((deployment, index) => {
+        {ordered.map((deployment) => {
           const provider = deploymentProvider(deployment);
           const repositorySlug = deployment.repository_natural_key.split("/").at(-1) ?? deployment.repository_name;
           const rawWorkloadName = deployment.workload_natural_key.split(/[/:]/).at(-1) ?? deployment.workload_name;
@@ -1320,7 +1333,8 @@ function VerifiedDeployments({
               : deployment.workload_natural_key.match(/\/locations\/([^/]+)/)?.[1];
           return (
             <button className="golden-path-app" key={deployment.id} onClick={onOpen}>
-              <span className={`golden-path-number ${provider.toLowerCase()}`}>{String(index + 1).padStart(2, "0")}</span>
+              {provider === "Unknown" ? <CloudCog aria-label="Unknown cloud provider" />
+                : <ConnectionProviderIcon provider={provider === "AWS" ? "aws" : provider === "Azure" ? "azure" : "gcp"} />}
               <span className="golden-path-copy">
                 <small>{provider} · {location ?? "cloud runtime"}</small>
                 <strong>{applicationName}</strong>
@@ -1328,7 +1342,7 @@ function VerifiedDeployments({
               </span>
               <span className="golden-path-link"><GitBranch size={15} /><i /><ShieldCheck size={15} /></span>
               <span className="golden-path-runtime">
-                <small>PROVEN RUNTIME</small>
+                <small>Observed workload</small>
                 <strong>{deployment.workload_name}</strong>
                 <em>{deployment.code_findings.length} source finding{deployment.code_findings.length === 1 ? "" : "s"} · {deployment.identity ? "identity observed" : "identity unavailable"}</em>
               </span>
@@ -1337,23 +1351,8 @@ function VerifiedDeployments({
           );
         })}
       </div>
-      <div className="golden-path-proof"><ShieldCheck size={18} /><span><strong>{deployments.length} verified source-to-runtime link{deployments.length === 1 ? "" : "s"}</strong> across {providerCount} cloud provider{providerCount === 1 ? "" : "s"}, retained from immutable source revisions and independent control-plane observations.</span></div>
     </section>
   );
-}
-
-function MetricCard({ icon: Icon, color, label, value, detail, onClick }: { icon: LucideIcon; color: string; label: string; value: string | number; detail: string; onClick?: () => void }) {
-  return (
-    <button className="metric-card" type="button" onClick={onClick} aria-label={`${label}: ${value}. ${detail}`}>
-      <span className={`metric-icon ${color}`}><Icon /></span>
-      <div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div>
-      <ChevronRight className="metric-chevron" size={18} aria-hidden="true" />
-    </button>
-  );
-}
-
-function PanelHeader({ eyebrow, title, action, onAction }: { eyebrow: string; title: string; action?: string; onAction?: () => void }) {
-  return <div className="panel-header"><div><span>{eyebrow}</span><h3>{title}</h3></div>{action && <button onClick={onAction}>{action}<ChevronRight size={15} /></button>}</div>;
 }
 
 function CoverageRow({ item }: { item: Coverage }) {
@@ -1363,7 +1362,7 @@ function CoverageRow({ item }: { item: Coverage }) {
 
 function AssetMiniRow({ asset, onClick }: { asset: Asset; onClick: () => void }) {
   const itemMeta = meta(asset.kind); const Icon = itemMeta.icon;
-  return <button className="asset-mini-row" onClick={onClick}><span className={`asset-icon ${itemMeta.color}`}><Icon size={17} /></span><span><strong>{asset.display_name ?? shortKey(asset.natural_key)}</strong><small>{itemMeta.label} · {asset.assertion_type?.replaceAll("_", " ")}</small></span><ChevronRight size={16} /></button>;
+  return <button className="asset-mini-row" onClick={onClick}><span className={`asset-icon ${itemMeta.color}`}><Icon size={17} /></span><span><strong>{asset.display_name ?? shortKey(asset.natural_key)}</strong><small>{itemMeta.label}{asset.assertion_type && ` · ${asset.assertion_type.replaceAll("_", " ")}`}</small></span><ChevronRight size={16} /></button>;
 }
 
 const INVENTORY_PAGE_SIZE = 50;
@@ -1371,7 +1370,6 @@ const INVENTORY_PAGE_SIZE = 50;
 const INVENTORY_CATEGORY_COPY: Record<InventoryCategory, {
   label: string;
   countLabel: string;
-  eyebrow: string;
   title: string;
   description: string;
   icon: LucideIcon;
@@ -1379,25 +1377,22 @@ const INVENTORY_CATEGORY_COPY: Record<InventoryCategory, {
   ai: {
     label: "AI resources",
     countLabel: "AI resources",
-    eyebrow: "CANONICAL AI INVENTORY",
-    title: "Every AI resource, one trustworthy record.",
-    description: "Applications, agents, models, tools, datastores, frameworks, workloads, and endpoints—normalized without dependency noise.",
+    title: "AI inventory",
+    description: "Explore AI resources, verify their sources and review governance decisions.",
     icon: BrainCircuit,
   },
   supporting: {
     label: "Supporting resources",
     countLabel: "supporting resources",
-    eyebrow: "SUPPORTING CONTEXT",
-    title: "The infrastructure around your AI estate.",
-    description: "Repositories, cloud resources, and identities retained as evidence and deployment context.",
+    title: "Supporting resources",
+    description: "Repositories, cloud resources, identities, and runtime sensors retained as evidence and deployment context.",
     icon: CloudCog,
   },
   components: {
     label: "Software composition",
     countLabel: "software components",
-    eyebrow: "SOFTWARE COMPOSITION",
-    title: "Dependencies, connected to the workloads that contain them.",
-    description: "SBOM-derived packages remain available for vulnerability analysis without overwhelming AI inventory.",
+    title: "Software components",
+    description: "Inspect packages from software bills of materials and the workloads that use them.",
     icon: Package,
   },
 };
@@ -1459,7 +1454,7 @@ function Inventory({
     }
   }, [loading, navigation, offset, result.total]);
 
-  const kinds = inventoryKinds(summary.by_kind, category);
+  const kinds = inventoryFilterKinds(category);
   const copy = INVENTORY_CATEGORY_COPY[category];
   const categoryTotal = inventoryCategoryCount(summary.by_kind, category);
   const pageLoading = loading || result.category !== category;
@@ -1469,7 +1464,7 @@ function Inventory({
 
   return (
     <div className="page-stack">
-      <section className="page-intro"><div><span className="eyebrow">{copy.eyebrow}</span><h2>{copy.title}</h2><p>{copy.description}</p></div><div className="result-count"><strong>{pageLoading && !search && kind === "all" && governance === "all" ? categoryTotal : result.total}</strong><span>{copy.countLabel}</span></div></section>
+      <section className="page-intro"><div><h2>{copy.title}</h2><p>{copy.description}</p></div><div className="result-count"><strong>{pageLoading && !search && kind === "all" && governance === "all" ? categoryTotal : result.total}</strong><span>{copy.countLabel}</span></div></section>
       <nav className="inventory-categories" aria-label="Inventory categories">
         {categoryTabs.map((item) => {
           const itemCopy = INVENTORY_CATEGORY_COPY[item];
@@ -1477,6 +1472,7 @@ function Inventory({
           return <button
             type="button"
             key={item}
+            aria-pressed={item === category}
             className={item === category ? "is-active" : ""}
             onClick={() => navigation.update({
               category: item === "ai" ? null : item,
@@ -1505,7 +1501,7 @@ function Inventory({
           {!pageLoading && !error && result.items.map((asset) => category === "components"
             ? <ComponentTableRow key={asset.id} asset={asset} onClick={() => onOpenAsset(asset.id)} />
             : <AssetTableRow key={asset.id} asset={asset} onClick={() => onOpenAsset(asset.id)} />)}
-          {pageLoading && <div className="inventory-loading"><RefreshCw /><span>Loading {copy.label.toLowerCase()}…</span></div>}
+          {pageLoading && <LoadingState layout="table" label={`Loading ${copy.label.toLowerCase()}…`} />}
           {error && <div className="empty-state"><CircleAlert /><strong>Inventory could not be loaded</strong><span>{error}</span></div>}
           {!pageLoading && !error && result.items.length === 0 && <div className="empty-state"><Search /><strong>No {copy.label.toLowerCase()} match these filters</strong><span>Try another name or clear the selected filters.</span></div>}
         </div>
@@ -1587,7 +1583,7 @@ function Findings({
   );
 
   return <div className="page-stack findings-page">
-    <section className="page-intro"><div><span className="eyebrow">ATOMIC, EVIDENCE-BEARING FACTS</span><h2>AI configuration findings</h2><p>Provider-neutral posture findings from Prowler, OCSF producers, and Denali-native checks—kept separate from inventory claims.</p></div><div className="result-count"><strong>{summary.by_state.open ?? 0}</strong><span>open findings</span></div></section>
+    <section className="page-intro"><div><h2>AI configuration findings</h2><p>Review findings from Denali, Prowler and other OCSF sources by severity and affected resource.</p></div><div className="result-count"><strong>{summary.by_state.open ?? 0}</strong><span>open findings</span></div></section>
     <section className="finding-metric-grid">
       {SEVERITY_ORDER.slice(0, 4).map((item) => <FindingMetric key={item} severity={item} count={summary.open_by_severity[item] ?? 0} />)}
     </section>
@@ -1623,6 +1619,32 @@ function FindingTableRow({ finding, onClick }: { finding: Finding; onClick: () =
   </button>;
 }
 
+function DetailDrawer({ className, label, onClose, children }: {
+  className: string;
+  label: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    // Let the browser restore focus to the opener before React removes the dialog.
+    return () => dialog.close();
+  }, []);
+
+  return (
+    <dialog ref={ref} className="drawer-layer" aria-label={label}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}>
+      <div className="drawer-scrim" aria-hidden onClick={onClose} />
+      <div className={className}>
+        <button className="drawer-close" aria-label="Close details" onClick={onClose}><X /></button>
+        {children}
+      </div>
+    </dialog>
+  );
+}
+
 function FindingDrawer({ findingId, tab, onTab, onClose }: { findingId: string; tab: FindingDetailTab; onTab: (tab: string) => void; onClose: () => void }) {
   const [detail, setDetail] = useState<FindingDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1632,16 +1654,16 @@ function FindingDrawer({ findingId, tab, onTab, onClose }: { findingId: string; 
     api.finding(findingId).then(setDetail).catch((cause) => setError(cause instanceof Error ? cause.message : "Unable to load finding"));
   }, [findingId]);
 
-  return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose} aria-label="Close finding detail" /><aside className="resource-drawer finding-drawer" aria-label="Finding detail">
-    {!detail && !error ? <LoadingState compact /> : error ? <ErrorState message={error} subject="finding" /> : detail && <>
-      <div className="drawer-header finding-drawer-header"><button className="drawer-close" onClick={onClose}><X /></button><span className={`finding-icon large severity-${detail.severity}`}><CircleAlert /></span><div><span>{detail.class_name}</span><h2>{detail.title}</h2><p>{detail.rule_uid} · {detail.connector_id}</p></div><span className={`severity-badge ${detail.severity}`}>{titleCase(detail.severity)}</span></div>
+  return <DetailDrawer className="resource-drawer finding-drawer" label="Finding detail" onClose={onClose}>
+    {!detail && !error ? <LoadingState layout="drawer" label="Loading finding…" /> : error ? <ErrorState message={error} subject="finding" /> : detail && <>
+      <div className="drawer-header finding-drawer-header"><span className={`finding-icon large severity-${detail.severity}`}><CircleAlert /></span><div><span>{detail.class_name}</span><h2>{detail.title}</h2><p>{detail.rule_uid} · {detail.connector_id}</p></div><span className={`severity-badge ${detail.severity}`}>{titleCase(detail.severity)}</span></div>
       <div className="finding-summary-strip"><span className={`finding-state ${detail.state}`}>{titleCase(detail.state)}</span><span><strong>{detail.resources.length}</strong> affected {detail.resources.length === 1 ? "resource" : "resources"}</span><span><strong>{Object.keys(detail.compliance).length}</strong> frameworks</span><span>Last seen <strong>{formatTime(detail.last_seen_at)}</strong></span></div>
       <div className="drawer-tabs">{(["overview", "evidence", "history"] as const).map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => onTab(item)}>{titleCase(item)}{item === "history" && <small>{detail.observations.length}</small>}</button>)}</div>
       <div className="drawer-content">
         {tab === "overview" ? <FindingOverview detail={detail} /> : tab === "evidence" ? <FindingEvidence detail={detail} /> : <FindingHistory detail={detail} />}
       </div>
     </>}
-  </aside></div>;
+  </DetailDrawer>;
 }
 
 function FindingOverview({ detail }: { detail: FindingDetail }) {
@@ -1722,7 +1744,7 @@ function Vulnerabilities({
   const workloads = assets.filter((asset) => asset.kind === "ai_workload");
 
   return <div className="page-stack vulnerabilities-page">
-    <section className="page-intro"><div><span className="eyebrow">SBOM-FIRST EXPOSURE</span><h2>Vulnerabilities in the AI stack</h2><p>Scanner-neutral vulnerabilities mapped to exact component occurrences and the AI workloads that contain them.</p></div><div className="result-count"><strong>{assessed ? summary.open_vulnerability_ids : "N/A"}</strong><span>{assessed ? "distinct open vulnerabilities" : "vulnerability coverage"}</span><small>{assessed ? `${summary.by_state.open ?? 0} affected component occurrences` : "No non-fixture scan imported"}</small></div></section>
+    <section className="page-intro"><div><h2>AI vulnerabilities</h2><p>Trace vulnerabilities to the affected software components and AI workloads.</p></div><div className="result-count"><strong>{assessed ? summary.open_vulnerability_ids : "N/A"}</strong><span>{assessed ? "distinct open vulnerabilities" : "vulnerability coverage"}</span><small>{assessed ? `${summary.by_state.open ?? 0} affected component occurrences` : "No non-fixture scan imported"}</small></div></section>
     <section className="vulnerability-metric-grid">
       <VulnerabilityMetric icon={CircleAlert} tone="critical" label="Critical" value={metricValue(summary.open_by_severity.critical ?? 0)} detail={metricDetail} />
       <VulnerabilityMetric icon={CircleAlert} tone="high" label="High" value={metricValue(summary.open_by_severity.high ?? 0)} detail={metricDetail} />
@@ -1844,16 +1866,16 @@ function VulnerabilityImportPanel({
         <p>Upload native Syft and Grype JSON generated for the same exact deployed artifact. Denali verifies that both reports identify the same container image before attaching their evidence.</p>
       </div>
       <div className="vulnerability-import-fields">
-        <label><span>Observed workload</span><select value={targetAssetId} onChange={(event) => setTargetAssetId(event.target.value)}>{workloads.map((workload) => <option key={workload.id} value={workload.id}>{workload.display_name ?? workload.natural_key}</option>)}</select></label>
+        <label><span>Observed workload</span><select disabled={submitting} value={targetAssetId} onChange={(event) => setTargetAssetId(event.target.value)}>{workloads.map((workload) => <option key={workload.id} value={workload.id}>{workload.display_name ?? workload.natural_key}</option>)}</select></label>
         <label className="scan-file"><span>Syft JSON</span><input type="file" accept="application/json,.json" disabled={submitting} onChange={(event) => void loadReport(event.target.files?.[0], "syft", setSyftReport, setSyftName)} /><small>{syftName || "Choose the SBOM generated by Syft."}</small></label>
         <label className="scan-file"><span>Grype JSON</span><input type="file" accept="application/json,.json" disabled={submitting} onChange={(event) => void loadReport(event.target.files?.[0], "grype", setGrypeReport, setGrypeName)} /><small>{grypeName || "Choose the matching Grype vulnerability report."}</small></label>
       </div>
       <div className="vulnerability-import-actions">
-        <label className="authoritative-toggle"><input type="checkbox" checked={authoritative} onChange={(event) => setAuthoritative(event.target.checked)} /><span><strong>Authoritative complete scan</strong><small>Allows a complete Grype report to resolve this scanner source’s missing prior observations.</small></span></label>
+        <label className="authoritative-toggle"><input type="checkbox" disabled={submitting} checked={authoritative} onChange={(event) => setAuthoritative(event.target.checked)} /><span><strong>Authoritative complete scan</strong><small>Allows a complete Grype report to resolve this scanner source’s missing prior observations.</small></span></label>
         <button className="primary-action" disabled={submitting || !targetAssetId || !syftReport || !grypeReport} onClick={() => void submitImport()}>{submitting ? "Importing…" : "Import evidence"}</button>
       </div>
-      {message && <div className="vulnerability-import-status complete"><CircleCheck />{message}</div>}
-      {error && <div className="vulnerability-import-status error"><CircleAlert />{error}</div>}
+      {message && <div className="vulnerability-import-status complete" role="status"><CircleCheck />{message}</div>}
+      {error && <div className="vulnerability-import-status error" role="alert"><CircleAlert />{error}</div>}
     </details>
   );
 }
@@ -1886,14 +1908,14 @@ function VulnerabilityDrawer({ vulnerabilityId, tab, onTab, onClose, onOpenAsset
   }, [vulnerabilityId]);
 
   const winner = detail?.observations[0];
-  return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose} aria-label="Close vulnerability detail" /><aside className="resource-drawer vulnerability-drawer" aria-label="Vulnerability detail">
-    {!detail && !error ? <LoadingState compact /> : error ? <ErrorState message={error} subject="vulnerability" /> : detail && winner && <>
-      <div className="drawer-header vulnerability-drawer-header"><button className="drawer-close" onClick={onClose}><X /></button><span className={`finding-icon large severity-${winner.severity}`}><Bug /></span><div><span>SOFTWARE VULNERABILITY</span><h2>{detail.vulnerability_id}</h2><p>{detail.component.display_name ?? detail.component.natural_key}</p></div><span className={`severity-badge ${winner.severity}`}>{titleCase(winner.severity)}</span></div>
+  return <DetailDrawer className="resource-drawer vulnerability-drawer" label="Vulnerability detail" onClose={onClose}>
+    {!detail && !error ? <LoadingState layout="drawer" label="Loading vulnerability…" /> : error ? <ErrorState message={error} subject="vulnerability" /> : detail && winner && <>
+      <div className="drawer-header vulnerability-drawer-header"><span className={`finding-icon large severity-${winner.severity}`}><Bug /></span><div><span>SOFTWARE VULNERABILITY</span><h2>{detail.vulnerability_id}</h2><p>{detail.component.display_name ?? detail.component.natural_key}</p></div><span className={`severity-badge ${winner.severity}`}>{titleCase(winner.severity)}</span></div>
       <div className="finding-summary-strip"><span className={`finding-state ${detail.state}`}>{titleCase(detail.state)}</span><span>CVSS <strong>{winner.cvss_score?.toFixed(1) ?? "Unknown"}</strong></span><span><strong>{detail.observations.filter((item) => !item.withdrawn_at).length}</strong> active sources</span><span>Last seen <strong>{formatTime(detail.last_seen_at)}</strong></span></div>
       <div className="drawer-tabs">{(["overview", "evidence", "sources"] as const).map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => onTab(item)}>{titleCase(item)}{item === "sources" && <small>{detail.observations.length}</small>}</button>)}</div>
       <div className="drawer-content">{tab === "overview" ? <VulnerabilityOverview detail={detail} winner={winner} onOpenAsset={onOpenAsset} /> : tab === "evidence" ? <VulnerabilityEvidence detail={detail} winner={winner} /> : <VulnerabilitySources detail={detail} />}</div>
     </>}
-  </aside></div>;
+  </DetailDrawer>;
 }
 
 function VulnerabilityOverview({ detail, winner, onOpenAsset }: { detail: VulnerabilityDetail; winner: VulnerabilityDetail["observations"][number]; onOpenAsset: (id: string) => void }) {
@@ -1978,7 +2000,7 @@ function Issues({
       : "No issue currently meets the evidence threshold; incomplete rule inputs are identified above.";
 
   return <div className="page-stack issues-page">
-    <section className="page-intro"><div><span className="eyebrow">CONFIRMED CONSEQUENCES</span><h2>Prioritize what can actually happen.</h2><p>Denali combines independently observed inventory, findings, relationships, detections, and activity only when exact identifiers and explicit evidence support the conclusion.</p></div><div className="result-count"><strong>{evaluated ? summary.by_state.open ?? 0 : "N/A"}</strong><span>{evaluated ? "open issues" : "issue evaluation"}</span></div></section>
+    <section className="page-intro"><div><h2>Correlated issues and paths</h2><p>Inspect the evidence linking resources, findings, detections and activity to each issue.</p></div><div className="result-count"><strong>{evaluated ? summary.by_state.open ?? 0 : "N/A"}</strong><span>{evaluated ? "open issues" : "issue evaluation"}</span></div></section>
     <section className="issue-metric-grid">
       <FindingMetric severity="critical" count={evaluated ? summary.open_by_severity.critical ?? 0 : "N/A"} />
       <FindingMetric severity="high" count={evaluated ? summary.open_by_severity.high ?? 0 : "N/A"} />
@@ -2032,13 +2054,13 @@ function IssueDrawer({ issueId, tab, onTab, onClose }: { issueId: string; tab: I
     if (detail && tab === "path" && detail.path_edges.length === 0) onTab("overview");
   }, [detail, onTab, tab]);
 
-  return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose} aria-label="Close issue detail" /><aside className="resource-drawer issue-drawer" aria-label="Issue detail">
-    {!detail && !error ? <LoadingState compact /> : error ? <ErrorState message={error} subject="issue" /> : detail && (() => {
+  return <DetailDrawer className="resource-drawer issue-drawer" label="Issue detail" onClose={onClose}>
+    {!detail && !error ? <LoadingState layout="drawer" label="Loading issue…" /> : error ? <ErrorState message={error} subject="issue" /> : detail && (() => {
       const temporal = isTemporalIssue(detail);
       const tabs: IssueDetailTab[] = detail.path_edges.length > 0 ? ["overview", "path", "evidence"] : ["overview", "evidence"];
       const evidenceCount = detail.findings.length + detail.path_edges.length + detail.detections.length + detail.activities.length;
       return <>
-      <div className="drawer-header issue-drawer-header"><button className="drawer-close" onClick={onClose}><X /></button><span className={`finding-icon large severity-${detail.severity}`}>{temporal ? <Gauge /> : <Network />}</span><div><span>{temporal ? "CROSS-SIGNAL SECURITY ISSUE" : "CONFIRMED SECURITY ISSUE"}</span><h2>{detail.title}</h2><p>{detail.rule_uid}</p></div><span className={`severity-badge ${detail.severity}`}>{titleCase(detail.severity)}</span></div>
+      <div className="drawer-header issue-drawer-header"><span className={`finding-icon large severity-${detail.severity}`}>{temporal ? <Gauge /> : <Network />}</span><div><span>{temporal ? "CROSS-SIGNAL SECURITY ISSUE" : "CONFIRMED SECURITY ISSUE"}</span><h2>{detail.title}</h2><p>{detail.rule_uid}</p></div><span className={`severity-badge ${detail.severity}`}>{titleCase(detail.severity)}</span></div>
       <div className="finding-summary-strip"><span className={`issue-state ${detail.state}`}>{titleCase(detail.state)}</span><span><strong>{Math.round(detail.confidence * 100)}%</strong> evidence confidence</span>{temporal ? <><span><strong>{detail.detections.length}</strong> detection</span><span><strong>{detail.activities.length}</strong> later activities</span></> : <><span><strong>{detail.findings.length}</strong> findings</span><span><strong>{detail.path_edges.length}</strong> confirmed edges</span></>}</div>
       <div className="drawer-tabs">{tabs.map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => onTab(item)}>{titleCase(item)}{item === "path" && <small>{detail.path_nodes.length}</small>}{item === "evidence" && <small>{evidenceCount}</small>}</button>)}</div>
       <div className="drawer-content">
@@ -2046,7 +2068,7 @@ function IssueDrawer({ issueId, tab, onTab, onClose }: { issueId: string; tab: I
       </div>
     </>;
     })()}
-  </aside></div>;
+  </DetailDrawer>;
 }
 
 function IssueOverview({ detail }: { detail: IssueDetail }) {
@@ -2137,7 +2159,7 @@ function CodeToCloud({
 
   return <div className="page-stack code-to-cloud-page">
     <section className="page-intro">
-      <div><span className="eyebrow">EVIDENCE-LED LINEAGE</span><h2>Trace AI from source to runtime.</h2><p>Denali joins source-controlled deployment declarations to independently observed cloud workloads using exact, reviewable identifiers.</p></div>
+      <div><h2>Deployment lineage</h2><p>Trace exact matches between source declarations and independently observed cloud workloads.</p></div>
       <div className="result-count"><strong>{deployments.length}</strong><span>proven deployments</span></div>
     </section>
 
@@ -2155,7 +2177,7 @@ function CodeToCloud({
     </section>
 
     <section className="panel correlation-observability">
-      <div className="correlation-observability-head"><div><span className="eyebrow">CORRELATION COVERAGE</span><h3>Every candidate has a disposition.</h3><p>Source collection and analysis health stay separate from proven deployment links.</p></div><div><strong>{correlationTotals.declarations}</strong><span>declarations evaluated</span></div></div>
+      <div className="correlation-observability-head"><div><h3>Repository analysis</h3><p>Track how many source declarations match observed cloud workloads.</p></div><div><strong>{correlationTotals.declarations}</strong><span>declarations evaluated</span></div></div>
       <div className="correlation-status-grid"><div className="proven"><small>Proven</small><strong>{correlationTotals.proven}</strong><span>Exact code + control-plane join</span></div><div className="ambiguous"><small>Ambiguous</small><strong>{correlationTotals.ambiguous}</strong><span>No relationship emitted</span></div><div><small>Unmatched</small><strong>{correlationTotals.unmatched}</strong><span>No exact current identifier match</span></div><div><small>Repositories</small><strong>{observations.length}</strong><span>{observations.filter((item) => item.source_state === "failed" || item.analysis_state === "failed").length} failed collections</span></div></div>
       {observations.length > 0 ? <div className="correlation-observation-list">{observations.map((observation) => <details key={`${observation.connection_id}:${observation.repository_natural_key}`} open={observation.source_state === "failed" || observation.analysis_state === "partial" || observation.analysis_state === "failed"}><summary><span className={`correlation-observation-state ${observation.source_state === "failed" || observation.analysis_state === "failed" ? "failed" : observation.analysis_state === "partial" ? "partial" : "complete"}`}>{observation.source_state === "failed" || observation.analysis_state === "failed" ? <CircleAlert /> : observation.analysis_state === "partial" ? <CircleHelp /> : <CircleCheck />}</span><span><strong>{observation.repository_name ?? observation.repository_natural_key}</strong><small>{observation.evidence?.payload.commit ? `Revision ${String(observation.evidence.payload.commit).slice(0, 12)}` : "Revision unavailable"}</small></span><span className="correlation-observation-counts"><b>{observation.correlation_summary?.proven ?? 0} proven</b><small>{observation.correlation_summary?.ambiguous ?? 0} ambiguous · {observation.correlation_summary?.unmatched ?? 0} unmatched</small></span></summary><div className="correlation-candidates">{observation.source_detail && <p><CircleAlert /> Source: {collectionDiagnostic(observation.source_detail)}</p>}{observation.analysis_detail && <p><CircleHelp /> Analysis: {collectionDiagnostic(observation.analysis_detail)}</p>}{observation.correlation_candidates.map((candidate, index) => <div key={`${candidate.source_path}:${candidate.source_line}:${index}`} className={candidate.status}><span>{candidate.status === "proven" ? <CircleCheck /> : candidate.status === "ambiguous" ? <CircleHelp /> : <CircleAlert />}</span><div><strong>{candidate.deployment_identifier || candidate.construct_id}</strong>{candidate.resolution_detail && <small>{candidate.resolution_detail}</small>}<small>{titleCase(candidate.service)} · {candidate.source_path}:{candidate.source_line}</small><code>{candidate.matched_workloads.length > 0 ? candidate.matched_workloads.join(" · ") : "No exact observed workload match"}</code></div><b>{titleCase(candidate.status)}</b></div>)}</div></details>)}</div> : <div className="correlation-observability-empty"><CircleHelp /><span><strong>No repository analysis recorded</strong><small>Use Collect source & correlate on a configured GitHub connection.</small></span></div>}
     </section>
@@ -2354,6 +2376,7 @@ const GOOGLE_WORKSPACE_PLANES = {
 } as const;
 
 function ShadowAiPage({
+  onViewConnections,
   assets,
   activities,
   coverage,
@@ -2361,6 +2384,7 @@ function ShadowAiPage({
   onOpenAsset,
   onOpenActivity,
 }: {
+  onViewConnections: () => void;
   assets: Asset[];
   activities: RuntimeActivity[];
   coverage: Coverage[];
@@ -2452,14 +2476,24 @@ function ShadowAiPage({
 
   if (!hasEntraBoundary && !hasWorkspaceBoundary) {
     return <div className="page-stack shadow-ai-page">
-      <section className="page-intro"><div><span className="eyebrow">ENTERPRISE AI APPLICATIONS</span><h2>AI application discovery is not configured for this workspace.</h2><p>No Microsoft Entra or Google Workspace evidence boundary has been declared, so Denali does not present missing collection as zero discovered applications.</p></div><div className="result-count"><strong>N/A</strong><span>directory application coverage</span></div></section>
-      <section className="panel applicability-boundary"><CircleHelp /><div><span className="eyebrow">NOT ASSESSED</span><h3>No workforce directory is connected</h3><p>Connect Microsoft Entra or Google Workspace when workforce AI application discovery is in scope. Missing collection remains explicitly not assessed.</p></div></section>
-      <section className="shadow-principle"><ShieldCheck /><div><strong>Other connected evidence remains available.</strong><span>Source, deployment, identity, model, component, posture, and runtime evidence remain independently reviewable.</span></div></section>
+      <section className="page-intro"><div><h2>AI application discovery</h2><p>Directory coverage is unavailable for this workspace.</p></div><div className="result-count"><strong>N/A</strong><span>directory application coverage</span></div></section>
+      <section className="panel applicability-boundary">
+        <span className="directory-icon"><AppWindow aria-hidden="true" /></span>
+        <div>
+          <span className="eyebrow">Not assessed</span>
+          <h3>No workforce directory is connected</h3>
+          <p>Connect Microsoft Entra or Google Workspace to review application access and consent.</p>
+          <button type="button" className="primary-action" onClick={onViewConnections}>
+            <CloudCog aria-hidden="true" /> View connections
+          </button>
+        </div>
+      </section>
+      <p className="fixture-note"><ShieldCheck size={16} aria-hidden="true" />You can still review evidence from other connected sources.</p>
     </div>;
   }
 
   return <div className="page-stack shadow-ai-page">
-    <section className="page-intro"><div><span className="eyebrow">ENTERPRISE AI APPLICATIONS</span><h2>See the AI your workforce has connected.</h2><p>Directory applications, consent, permissions, and observed use from Microsoft Entra and Google Workspace—catalog matches for review, never risk verdicts by themselves.</p></div><div className="result-count"><strong>{applications.length}</strong><span>catalog-matched AI applications</span><small>{categories.length} application categories</small></div></section>
+    <section className="page-intro"><div><h2>AI application discovery</h2><p>Review application permissions, consent and observed use in Microsoft Entra and Google Workspace.</p></div><div className="result-count"><strong>{applications.length}</strong><span>catalog-matched AI applications</span><small>{categories.length} application categories</small></div></section>
     <section className="shadow-signal-grid">
       <ShadowSignal icon={AppWindow} label="AI applications" value={applications.length} detail="exact catalog matches" coverage={latestCoverage.get(ENTRA_PLANES.applications)} />
       <ShadowSignal icon={Link2} label={hasWorkspaceBoundary ? "OAuth observations" : "Delegated grants"} value={delegatedGrants + workspaceOAuth.length} detail={hasWorkspaceBoundary ? "catalog-matched authorization activity" : "user-context permissions"} coverage={latestCoverage.get(GOOGLE_WORKSPACE_PLANES.oauth) ?? latestCoverage.get(ENTRA_PLANES.delegated)} />
@@ -2482,7 +2516,7 @@ function ShadowAiPage({
       </div>
     </section>
     <section className="panel shadow-activity-panel">
-      <PanelHeader eyebrow="OBSERVED USE" title="Recent directory AI activity" />
+      <div className="panel-header"><h3>Recent directory AI activity</h3></div>
       <div className="runtime-table" role="table" aria-label="Recent directory AI activity">
         <div className="runtime-table-head" role="row"><span>Activity</span><span>Type</span><span>Outcome</span><span>Actor</span><span>Provider</span><span>Occurred</span><span /></div>
         {directoryActivity.slice(0, 8).map((item) => <RuntimeActivityRow key={item.id} item={item} onClick={() => onOpenActivity(item.id)} />)}
@@ -2569,7 +2603,7 @@ function RuntimeActivityPage({
   const metricValue = (value: number) => assessed ? value : "N/A";
 
   return <div className="page-stack runtime-page">
-    <section className="page-intro"><div><span className="eyebrow">OBSERVED BEHAVIOR</span><h2>See how AI is actually used.</h2><p>Provider-neutral model, agent, tool, and AI application activity—kept separate from detections and issues.</p></div><div className="result-count"><strong>{assessed ? summary.last_24h : "N/A"}</strong><span>{assessed ? "observed in the last 24 hours" : "runtime activity coverage"}</span><small>{assessed ? `${summary.total} retained activity records` : "No non-fixture activity collection"}</small></div></section>
+    <section className="page-intro"><div><h2>Runtime activity</h2><p>Explore recorded activity from models, agents, tools and AI applications.</p></div><div className="result-count"><strong>{assessed ? summary.last_24h : "N/A"}</strong><span>{assessed ? "observed in the last 24 hours" : "runtime activity coverage"}</span><small>{assessed ? `${summary.total} retained activity records` : "No non-fixture activity collection"}</small></div></section>
     <section className="runtime-metric-grid">
       <RuntimeMetric icon={Activity} tone="total" label="Total activity" value={metricValue(summary.total)} detail={assessed ? "immutable observations" : "not collected"} />
       <RuntimeMetric icon={Clock3} tone="recent" label="Last 24 hours" value={metricValue(summary.last_24h)} detail={assessed ? "recent observations" : "not collected"} />
@@ -2581,7 +2615,7 @@ function RuntimeActivityPage({
       <button onClick={onToggleFixtures}>{includeFixtures ? "Hide demo data" : "Include demo data"}</button>
     </section>}
     <section className="panel runtime-session-panel">
-      <div className="panel-heading"><div><span className="eyebrow">AGENT EXECUTION GRAPH</span><h3>Agent sessions</h3><p>Ordered provider-native spans correlated to exact agents, models, tools, resources, and detections.</p></div><span className="result-count"><strong>{sessions.length}</strong><small>recent sessions</small></span></div>
+      <div className="panel-heading"><div><h3>Agent sessions</h3><p>Follow the sequence of calls across agents, models, tools and resources.</p></div><span className="result-count"><strong>{sessions.length}</strong><small>recent sessions</small></span></div>
       <div className="runtime-session-table" role="table" aria-label="Agent runtime sessions">
         <div className="runtime-session-table-head" role="row"><span>Agent session</span><span>Execution</span><span>Calls</span><span>Evidence</span><span>Started</span><span /></div>
         {sessions.map((session) => <button className="runtime-session-row" role="row" key={session.session_key} onClick={() => onOpenSession(session.session_key)}>
@@ -2668,9 +2702,9 @@ function RuntimeSessionDrawer({
     }
   };
 
-  return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose} aria-label="Close agent session" /><aside className="resource-drawer runtime-session-drawer" aria-label="Agent session investigation">
-    {!detail && !error ? <LoadingState compact /> : error ? <ErrorState message={error} subject="agent session" /> : detail && <>
-      <div className="drawer-header runtime-drawer-header"><button className="drawer-close" onClick={onClose}><X /></button><span className="asset-icon large violet"><Waypoints /></span><div><span>{titleCase(detail.provider)} AGENT SESSION</span><h2>{detail.agent_names?.join(", ") || "Unresolved agent"}</h2><p>{detail.account_uid ?? "Account unavailable"} · {detail.region ?? "unknown region"}</p></div><span className={`outcome-badge ${detail.outcome}`}>{titleCase(detail.outcome)}</span></div>
+  return <DetailDrawer className="resource-drawer runtime-session-drawer" label="Agent session investigation" onClose={onClose}>
+    {!detail && !error ? <LoadingState layout="drawer" label="Loading agent session…" /> : error ? <ErrorState message={error} subject="agent session" /> : detail && <>
+      <div className="drawer-header runtime-drawer-header"><span className="asset-icon large violet"><Waypoints /></span><div><span>{titleCase(detail.provider)} AGENT SESSION</span><h2>{detail.agent_names?.join(", ") || "Unresolved agent"}</h2><p>{detail.account_uid ?? "Account unavailable"} · {detail.region ?? "unknown region"}</p></div><span className={`outcome-badge ${detail.outcome}`}>{titleCase(detail.outcome)}</span></div>
       <div className="finding-summary-strip"><span><strong>{detail.activity_count}</strong> spans</span><span><strong>{detail.tool_invocation_count}</strong> tool calls</span><span><strong>{detail.correlated_entity_count}</strong> correlated entities</span><span><strong>{detail.detection_count}</strong> detections</span></div>
       <div className="drawer-content"><div className="detail-stack">
         <div className="evidence-principle"><ShieldCheck /><div><strong>Metadata-only by design</strong><p>Prompts, responses, retrieved documents, tool arguments, and tool results are not collected. Investigation links preserve exact provider evidence and span order.</p></div><button className="secondary-action" disabled={exporting} onClick={exportEvidence}>{exporting ? <RefreshCw className="spin" /> : <Download />}{exporting ? "Exporting…" : "Export evidence"}</button></div>
@@ -2686,7 +2720,7 @@ function RuntimeSessionDrawer({
         {detail.truncated && <p className="fixture-note"><CircleAlert size={15} /> Timeline reached the bounded 2,000-event investigation limit.</p>}
       </div></div>
     </>}
-  </aside></div>;
+  </DetailDrawer>;
 }
 
 function RuntimeActivityDrawer({ activityId, tab, onTab, onClose, onOpenAsset }: { activityId: string; tab: "overview" | "evidence"; onTab: (tab: string) => void; onClose: () => void; onOpenAsset: (id: string) => void }) {
@@ -2701,14 +2735,14 @@ function RuntimeActivityDrawer({ activityId, tab, onTab, onClose, onOpenAsset }:
   const activity = detail ? ACTIVITY_META[detail.category] : null;
   const Icon = activity?.icon ?? Activity;
   const correlated = detail?.entities.filter((entity) => entity.asset_id !== null).length ?? 0;
-  return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose} aria-label="Close runtime activity detail" /><aside className="resource-drawer runtime-drawer" aria-label="Runtime activity detail">
-    {!detail && !error ? <LoadingState compact /> : error ? <ErrorState message={error} subject="runtime activity" /> : detail && activity && <>
-      <div className="drawer-header runtime-drawer-header"><button className="drawer-close" onClick={onClose}><X /></button><span className={`asset-icon large ${activity.color}`}><Icon /></span><div><span>{activity.label}</span><h2>{detail.title}</h2><p>{detail.provider} · {detail.source_uid}</p></div><span className={`outcome-badge ${detail.outcome}`}>{titleCase(detail.outcome)}</span></div>
+  return <DetailDrawer className="resource-drawer runtime-drawer" label="Runtime activity detail" onClose={onClose}>
+    {!detail && !error ? <LoadingState layout="drawer" label="Loading runtime activity…" /> : error ? <ErrorState message={error} subject="runtime activity" /> : detail && activity && <>
+      <div className="drawer-header runtime-drawer-header"><span className={`asset-icon large ${activity.color}`}><Icon /></span><div><span>{activity.label}</span><h2>{detail.title}</h2><p>{detail.provider} · {detail.source_uid}</p></div><span className={`outcome-badge ${detail.outcome}`}>{titleCase(detail.outcome)}</span></div>
       <div className="finding-summary-strip"><span><strong>{formatTime(detail.occurred_at)}</strong></span><span><strong>{detail.entities.length}</strong> observed entities</span><span><strong>{correlated}</strong> inventory correlated</span><span>{titleCase(detail.provider)}</span></div>
       <div className="drawer-tabs">{(["overview", "evidence"] as const).map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => onTab(item)}>{titleCase(item)}{item === "overview" && <small>{detail.entities.length}</small>}</button>)}</div>
       <div className="drawer-content">{tab === "overview" ? <RuntimeActivityOverview detail={detail} onOpenAsset={onOpenAsset} /> : <RuntimeActivityEvidence detail={detail} />}</div>
     </>}
-  </aside></div>;
+  </DetailDrawer>;
 }
 
 function RuntimeActivityOverview({ detail, onOpenAsset }: { detail: RuntimeActivityDetail; onOpenAsset: (id: string) => void }) {
@@ -2732,6 +2766,8 @@ function RuntimeDetectionsPage({
   evaluations,
   coverage,
   navigation,
+  canWrite,
+  onRefresh,
   onOpenDetection,
 }: {
   summary: RuntimeDetectionSummary;
@@ -2739,8 +2775,54 @@ function RuntimeDetectionsPage({
   evaluations: RuntimeDetectionEvaluation[];
   coverage: Coverage[];
   navigation: FilterNavigation;
+  canWrite: boolean;
+  onRefresh: () => Promise<void>;
   onOpenDetection: (id: string) => void;
 }) {
+  const [behaviorStatus, setBehaviorStatus] = useState<BehavioralRuntimeStatus | null>(null);
+  const [behaviorEvaluations, setBehaviorEvaluations] = useState<BehavioralRuntimeEvaluation[]>([]);
+  const [behaviorBusy, setBehaviorBusy] = useState(false);
+  const [behaviorError, setBehaviorError] = useState<string | null>(null);
+  const loadBehavior = useCallback(async () => {
+    try {
+      const [statusResult, evaluationsResult] = await Promise.all([
+        api.behavioralRuntimeStatus(),
+        api.behavioralRuntimeEvaluations(),
+      ]);
+      setBehaviorStatus(statusResult);
+      setBehaviorEvaluations(evaluationsResult.items);
+      setBehaviorError(null);
+      return statusResult;
+    } catch (cause) {
+      setBehaviorError(cause instanceof Error ? cause.message : "Unable to load behavioral reasoning");
+      return null;
+    }
+  }, []);
+  useEffect(() => { void loadBehavior(); }, [loadBehavior]);
+  const behaviorRunning = behaviorStatus?.latest_job?.state === "queued" || behaviorStatus?.latest_job?.state === "running";
+  useEffect(() => {
+    if (!behaviorRunning) return undefined;
+    const timer = window.setInterval(() => {
+      void loadBehavior().then((next) => {
+        if (next?.latest_job?.state === "succeeded" || next?.latest_job?.state === "failed") {
+          void onRefresh();
+        }
+      });
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [behaviorRunning, loadBehavior, onRefresh]);
+  const startBehavioralEvaluation = async () => {
+    setBehaviorBusy(true);
+    setBehaviorError(null);
+    try {
+      await api.startBehavioralRuntimeEvaluation(24);
+      await loadBehavior();
+    } catch (cause) {
+      setBehaviorError(cause instanceof Error ? cause.message : "Unable to start behavioral reasoning");
+    } finally {
+      setBehaviorBusy(false);
+    }
+  };
   const search = navigation.values.q ?? "";
   const severity = navigation.values.severity ?? "all";
   const state = navigation.values.state ?? "open";
@@ -2759,7 +2841,40 @@ function RuntimeDetectionsPage({
   const evaluated = applicableEvaluations.length > 0;
 
   return <div className="page-stack detections-page">
-    <section className="page-intro"><div><span className="eyebrow">EVALUATED BEHAVIOR</span><h2>Investigate behavior that crossed an explicit threshold.</h2><p>Evidence-led detections derived from immutable runtime observations. A detection is a reviewable conclusion, not a confirmed incident.</p></div><div className="result-count"><strong>{evaluated ? summary.by_state.open ?? 0 : "N/A"}</strong><span>{evaluated ? "open runtime detections" : "detection applicability"}</span><small>{applicableEvaluations.length} applicable rules evaluated</small></div></section>
+    <section className="page-intro"><div><h2>Runtime detections</h2><p>Review activity that triggered detection rules. A detection alone does not confirm an incident.</p></div><div className="result-count"><strong>{evaluated ? summary.by_state.open ?? 0 : "N/A"}</strong><span>{evaluated ? "open runtime detections" : "detection applicability"}</span><small>{applicableEvaluations.length} applicable rules evaluated</small></div></section>
+    <section className={`behavior-reasoner-panel ${behaviorStatus?.configured ? "configured" : "unconfigured"}`}>
+      <span className="behavior-reasoner-icon"><BrainCircuit /></span>
+      <div className="behavior-reasoner-copy">
+        <small>NON-DETERMINISTIC RUNTIME ANALYSIS</small>
+        <strong>Behavioral policy reasoner</strong>
+        <p>{behaviorStatus?.configured
+          ? "Anomaly-gated, metadata-only reasoning across agent traces, exact inventory, policy, and independent runtime telemetry. Model-only output remains a review candidate."
+          : "The durable analysis path is installed, but the safeguarded model endpoint is not configured in the backend environment."}</p>
+        {behaviorStatus && <code>{behaviorStatus.model} · {behaviorStatus.policy_version}</code>}
+        {behaviorError && <span className="behavior-reasoner-error">{behaviorError}</span>}
+      </div>
+      <div className="behavior-reasoner-state">
+        <span className={behaviorStatus?.configured ? "ready" : "offline"}>{behaviorStatus?.configured ? "READY" : "NOT CONFIGURED"}</span>
+        {behaviorStatus?.latest_job ? <>
+          <strong>{titleCase(behaviorStatus.latest_job.state)}</strong>
+          <small>{behaviorStatus.latest_job.result
+            ? `${behaviorStatus.latest_job.result.windows_reasoned} reasoned · ${behaviorStatus.latest_job.result.behavioral_candidates} candidates`
+            : `24-hour window · ${behaviorStatus.latest_job.attempt_count} attempts`}</small>
+        </> : <small>No retained evaluation</small>}
+        {canWrite && <button
+          className="primary-action"
+          disabled={!behaviorStatus?.configured || behaviorBusy || behaviorRunning}
+          onClick={() => { void startBehavioralEvaluation(); }}
+        >{behaviorBusy || behaviorRunning ? <RefreshCw className="spin" /> : <Sparkles />}{behaviorRunning ? "Evaluating…" : "Evaluate behavior"}</button>}
+      </div>
+    </section>
+    {behaviorEvaluations.length > 0 && <section className="behavior-evaluation-strip" aria-label="Latest behavioral evaluations">
+      {behaviorEvaluations.slice(0, 3).map((item) => <div key={item.id} className={item.disposition}>
+        <span><strong>{item.anomaly_score}</strong><small>anomaly score</small></span>
+        <div><strong>{titleCase(item.reasoner_verdict)}</strong><p>{item.rationale}</p><small>{item.activity_count} activities · {item.asset_count} exact assets · {titleCase(item.evidence_quality)} evidence</small></div>
+        {item.detection_id ? <button onClick={() => onOpenDetection(item.detection_id!)}>Review candidate <ChevronRight /></button> : <em>{titleCase(item.disposition)}</em>}
+      </div>)}
+    </section>}
     <section className="runtime-metric-grid">
       <RuntimeMetric icon={Gauge} tone="total" label="Open detections" value={evaluated ? summary.by_state.open ?? 0 : "N/A"} detail={evaluated ? "evaluated conclusions" : "no applicable evaluation"} />
       <RuntimeMetric icon={CircleAlert} tone="failures" label="High severity" value={evaluated ? summary.open_by_severity.high ?? 0 : "N/A"} detail={evaluated ? "open detections" : "not evaluated"} />
@@ -2768,7 +2883,7 @@ function RuntimeDetectionsPage({
     </section>
     <section className="detection-coverage-grid" aria-label="Detection rule coverage">
       {applicableEvaluations.map((item) => <div className={`detection-coverage-card ${item.state}`} key={item.rule_uid}><span className="detection-coverage-icon">{item.state === "complete" ? <CircleCheck /> : <CircleAlert />}</span><div><strong>{detectionRuleName(item.rule_uid)}</strong><small>{item.rule_uid}</small><p>{item.detail ?? `${item.confirmed_detections} confirmed; ${item.incomplete_candidates} incomplete candidates.`}</p></div><span className="detection-coverage-state">{titleCase(item.state)}</span></div>)}
-      {applicableEvaluations.length === 0 && <div className="lineage-trust-banner detection-applicability-empty"><CircleHelp /><div><strong>No runtime detection rules apply to the collected sources</strong><p>Connect a supported activity source to evaluate its bounded behavior rules. This is an applicability boundary, not evidence that runtime risk is absent.</p></div><span>NOT APPLICABLE</span></div>}
+      {applicableEvaluations.length === 0 && <div className="lineage-trust-banner detection-applicability-empty"><CircleHelp /><div><strong>No runtime detection rules apply to the collected sources</strong><p>Connect a supported activity source to evaluate runtime behavior. Risk remains unassessed.</p></div><span>NOT APPLICABLE</span></div>}
     </section>
     <section className="panel detections-panel">
       <div className="filterbar">
@@ -2789,12 +2904,13 @@ function RuntimeDetectionsPage({
 
 function RuntimeDetectionRow({ item, onClick }: { item: RuntimeDetection; onClick: () => void }) {
   const actor = stringValue(item.attributes.actor_display_name) ?? stringValue(item.attributes.actor_uid) ?? "Not provided";
+  const behavioral = item.attributes.classification === "behavioral_candidate";
   return <button className="detections-table-row" role="row" onClick={onClick}>
-    <span className="detection-title-cell"><span className="asset-icon coral"><Gauge /></span><span><strong>{item.title}</strong><small>{item.rule_uid}</small></span></span>
+    <span className="detection-title-cell"><span className={`asset-icon ${behavioral ? "violet" : "coral"}`}>{behavioral ? <BrainCircuit /> : <Gauge />}</span><span><strong>{item.title}</strong><small>{item.rule_uid}{behavioral ? " · MODEL-ASSISTED CANDIDATE" : ""}</small></span></span>
     <span><span className={`severity-badge ${item.severity}`}>{titleCase(item.severity)}</span></span>
     <span><span className={`finding-state ${item.state}`}>{titleCase(item.state)}</span></span>
     <span className="detection-evidence-count"><strong>{item.activity_count}</strong> activities<small>{item.asset_count} exact assets</small></span>
-    <span className="detection-actor"><strong>{actor}</strong><small>{Math.round(item.confidence * 100)}% evidence confidence</small></span>
+    <span className="detection-actor"><strong>{actor}</strong><small>{Math.round(item.confidence * 100)}% {behavioral ? "calibrated evidence" : "evidence"} confidence</small></span>
     <span>{formatTime(item.last_seen_at)}</span><span><ChevronRight size={17} /></span>
   </button>;
 }
@@ -2829,13 +2945,13 @@ function InvestigationsPage({ navigation, refreshVersion, onOpenInvestigation }:
     query: search, status, priority, ownership,
   }), [investigations, ownership, priority, search, status]);
 
-  if (loading && !summary) return <LoadingState />;
+  if (loading && !summary) return <LoadingState layout="list" label="Loading investigations…" />;
   if (error && !summary) return <ErrorState message={error} onRetry={load} subject="investigation casework" />;
   const metrics = summary ?? { total: 0, by_status: {}, active_by_priority: {}, unassigned_active: 0 };
   const urgent = (metrics.active_by_priority.critical ?? 0) + (metrics.active_by_priority.high ?? 0);
 
   return <div className="page-stack casework-page">
-    <section className="page-intro"><div><span className="eyebrow">ANALYST CASEWORK</span><h2>Move evidence-backed detections through accountable investigation.</h2><p>Cases preserve ownership, triage state, linked detections, and immutable history. They do not change a detection or declare an incident.</p></div><div className="result-count"><strong>{metrics.total}</strong><span>retained cases</span><small>{metrics.by_status.in_progress ?? 0} actively investigated</small></div></section>
+    <section className="page-intro"><div><h2>Investigations</h2><p>Track case ownership, triage, linked detections and the history of each investigation.</p></div><div className="result-count"><strong>{metrics.total}</strong><span>retained cases</span><small>{metrics.by_status.in_progress ?? 0} actively investigated</small></div></section>
     <section className="runtime-metric-grid">
       <RuntimeMetric icon={ClipboardList} tone="total" label="Active cases" value={metrics.total - (metrics.by_status.closed ?? 0)} detail={`${metrics.by_status.closed ?? 0} closed`} />
       <RuntimeMetric icon={CircleAlert} tone="failures" label="Critical or high" value={urgent} detail="active triage priority" />
@@ -2885,14 +3001,14 @@ function InvestigationDrawer({ investigationId, detections, tab, onTab, onClose,
     onChanged();
   }, [onChanged]);
 
-  return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose} aria-label="Close investigation case" /><aside className="resource-drawer casework-drawer" aria-label="Investigation case detail">
-    {!detail && !error ? <LoadingState compact /> : error ? <ErrorState message={error} subject="investigation case" /> : detail && <>
-      <div className="drawer-header casework-drawer-header"><button className="drawer-close" onClick={onClose}><X /></button><span className="asset-icon large teal"><ClipboardList /></span><div><span>INVESTIGATION CASE</span><h2>{detail.title}</h2><p>Version {detail.version} · opened {formatTime(detail.created_at)}</p></div><span className={`severity-badge ${detail.priority}`}>{titleCase(detail.priority)}</span></div>
+  return <DetailDrawer className="resource-drawer casework-drawer" label="Investigation case detail" onClose={onClose}>
+    {!detail && !error ? <LoadingState layout="drawer" label="Loading investigation case…" /> : error ? <ErrorState message={error} subject="investigation case" /> : detail && <>
+      <div className="drawer-header casework-drawer-header"><span className="asset-icon large teal"><ClipboardList /></span><div><span>INVESTIGATION CASE</span><h2>{detail.title}</h2><p>Version {detail.version} · opened {formatTime(detail.created_at)}</p></div><span className={`severity-badge ${detail.priority}`}>{titleCase(detail.priority)}</span></div>
       <div className="finding-summary-strip"><span className={`finding-state ${detail.status}`}>{titleCase(detail.status)}</span><span><strong>{detail.owner_user_id ? "Assigned" : "Unassigned"}</strong> ownership</span><span><strong>{detail.detection_count}</strong> linked detections</span><span><strong>{detail.events.length}</strong> retained events</span><span>Updated <strong>{formatTime(detail.updated_at)}</strong></span></div>
       <div className="drawer-tabs">{(["overview", "detections", "history"] as const).map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => onTab(item)}>{titleCase(item)}{item === "detections" && <small>{detail.detection_count}</small>}{item === "history" && <small>{detail.events.length}</small>}</button>)}</div>
       <div className="drawer-content">{tab === "overview" ? <InvestigationOverview detail={detail} canWrite={canWrite} onUpdated={acceptUpdate} /> : tab === "detections" ? <InvestigationDetections detail={detail} detections={detections} canWrite={canWrite} onUpdated={acceptUpdate} onOpenDetection={onOpenDetection} /> : <InvestigationHistory detail={detail} />}</div>
     </>}
-  </aside></div>;
+  </DetailDrawer>;
 }
 
 function InvestigationOverview({ detail, canWrite, onUpdated }: { detail: RuntimeInvestigationDetail; canWrite: boolean; onUpdated: (detail: RuntimeInvestigationDetail) => void }) {
@@ -3033,14 +3149,14 @@ function RuntimeDetectionDrawer({ detectionId, evaluations, tab, onTab, onClose,
     api.detection(detectionId).then(setDetail).catch((cause) => setError(cause instanceof Error ? cause.message : "Unable to load runtime detection"));
   }, [detectionId]);
   useEffect(() => { loadDetail(); }, [loadDetail]);
-  return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose} aria-label="Close runtime detection detail" /><aside className="resource-drawer detection-drawer" aria-label="Runtime detection detail">
-    {!detail && !error ? <LoadingState compact /> : error ? <ErrorState message={error} subject="runtime detection" /> : detail && <>
-      <div className="drawer-header detection-drawer-header"><button className="drawer-close" onClick={onClose}><X /></button><span className="asset-icon large coral"><Gauge /></span><div><span>BEHAVIOR DETECTION</span><h2>{detail.title}</h2><p>{detail.rule_uid}</p></div><span className={`severity-badge ${detail.severity}`}>{titleCase(detail.severity)}</span></div>
+  return <DetailDrawer className="resource-drawer detection-drawer" label="Runtime detection detail" onClose={onClose}>
+    {!detail && !error ? <LoadingState layout="drawer" label="Loading runtime detection…" /> : error ? <ErrorState message={error} subject="runtime detection" /> : detail && <>
+      <div className="drawer-header detection-drawer-header"><span className="asset-icon large coral"><Gauge /></span><div><span>BEHAVIOR DETECTION</span><h2>{detail.title}</h2><p>{detail.rule_uid}</p></div><span className={`severity-badge ${detail.severity}`}>{titleCase(detail.severity)}</span></div>
       <div className="finding-summary-strip"><span className={`finding-state ${detail.state}`}>{titleCase(detail.state)}</span><span><strong>{Math.round(detail.confidence * 100)}%</strong> evidence confidence</span><span><strong>{detail.activities.length}</strong> activities</span><span><strong>{detail.assets.length}</strong> exact assets</span><span>Last seen <strong>{formatTime(detail.last_seen_at)}</strong></span></div>
       <div className="drawer-tabs">{(["overview", "investigation", "evidence"] as const).map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => onTab(item)}>{titleCase(item)}{item === "evidence" && <small>{detail.activities.length + detail.assets.length}</small>}</button>)}</div>
       <div className="drawer-content">{tab === "overview" ? <RuntimeDetectionOverview detail={detail} onOpenAsset={onOpenAsset} canWrite={canWrite} onChanged={loadDetail} /> : tab === "investigation" ? <RuntimeDetectionInvestigation detail={detail} evaluation={evaluations.find((item) => item.rule_uid === detail.rule_uid) ?? null} onOpenActivity={onOpenActivity} onOpenAsset={onOpenAsset} onOpenInvestigation={onOpenInvestigation} canWrite={canWrite} /> : <RuntimeDetectionEvidence detail={detail} onOpenActivity={onOpenActivity} onOpenAsset={onOpenAsset} />}</div>
     </>}
-  </aside></div>;
+  </DetailDrawer>;
 }
 
 function RuntimeDetectionOverview({ detail, onOpenAsset, canWrite, onChanged }: { detail: RuntimeDetectionDetail; onOpenAsset: (id: string) => void; canWrite: boolean; onChanged: () => void }) {
@@ -3152,6 +3268,7 @@ function RuntimeDetectionEvidence({ detail, onOpenActivity, onOpenAsset }: { det
 }
 
 function detectionRuleName(ruleUid: string) {
+  if (ruleUid === "DENALI-RUNTIME-BEHAVIORAL-001") return "Model-assisted behavioral policy deviation";
   if (ruleUid === "DENALI-RUNTIME-ENTRA-FAILURES-001") return "Repeated failed access to an AI application";
   if (ruleUid === "DENALI-RUNTIME-ENTRA-CONSENT-001") return "Consent changed for an unreviewed AI application";
   if (ruleUid === "DENALI-RUNTIME-AWS-UNDECLARED-MODEL-001") return "Observed model absent from the agent declaration";
@@ -3861,13 +3978,13 @@ export function ConnectionsPage({
 
   return <div ref={connectionsRoot} className="page-stack connections-page">
     {!setupOpen && <section className="page-intro connection-intro">
-      <div><span className="eyebrow">EVIDENCE SOURCES</span><h2>Connect and manage your evidence sources.</h2><p>Grant read-only access, verify the selected resources, then collect evidence. Existing connections and their saved access stay unchanged.</p></div>
+      <div><h2>Connections</h2><p>Manage read-only access, validate resources and collect evidence.</p></div>
       {canWrite && <div className="connection-intro-actions">
         <button data-connector-focus="add" className="primary-action" onClick={() => { setNativeRequested(false); setWizardPhase("grant"); onShowCreate(!showCreate); }}><Plus /> {showCreate ? "Close setup" : "Add connection"}</button>
       </div>}
     </section>}
     {!canWrite && !temporaryReadOnly && <section className="read-only-banner"><ShieldCheck /><div><strong>Read-only organization role</strong><span>An organization admin must create, validate, disable, or delete connections.</span></div></section>}
-    {!setupOpen && <section className="connection-boundary"><ShieldCheck /><div><strong>Connection health is not a risk verdict.</strong><span>A healthy connection means the configured role and declared validation calls worked. It does not mean collection is complete, findings are absent, or the connected environment is safe.</span></div></section>}
+    {!setupOpen && <section className="connection-boundary"><ShieldCheck /><div><strong>Connection health measures access only.</strong><span>Successful validation does not guarantee complete collection or an absence of risk.</span></div></section>}
     {entraSetupReturn && <div className={`connection-consent-return ${entraSetupReturn.state}`}>
       {entraSetupReturn.state === "succeeded" ? <CircleCheck /> : <CircleAlert />}
       <span><strong>{entraSetupReturn.state === "succeeded" ? "Microsoft Entra admin consent recorded" : "Microsoft Entra admin consent was not completed"}</strong><small>{entraSetupReturn.state === "succeeded" ? "Denali verified the one-time callback, bound the exact customer tenant, discarded the setup state, and started read-only Microsoft Graph validation." : entraSetupReturn.detail ?? "Return to this connection and launch consent again. No tenant access was recorded."}</small></span>
@@ -3931,14 +4048,26 @@ export function ConnectionsPage({
     </ConnectionOnboardingWizard>}
     {!setupOpen && <div className="connections-layout">
       <section className="panel connection-list-panel">
-        <PanelHeader eyebrow="SOURCES" title={`${connections.length} connection${connections.length === 1 ? "" : "s"}`} />
-        <div className="connection-list">{connections.map((connection) => <button key={connection.id} className={selected?.id === connection.id ? "active" : ""} onClick={() => onSelect(connection.id)}><ConnectionProviderIcon provider={connection.provider} /><span><strong>{connection.display_name}</strong><small>{connection.provider === "aws" ? `${connection.configuration.account_id} · ${(connection.configuration.coverage_mode ?? "automatic") === "automatic" ? "all enabled regions" : (connection.configuration.regions ?? []).join(", ")}` : connection.provider === "azure" ? `${connection.configuration.tenant_id} · ${connection.configuration.subscriptions?.length ?? 0} selected subscriptions` : connection.provider === "azure_repos" ? `${connection.configuration.organization} · ${connection.configuration.repositories?.length ?? 0} exact repositories` : connection.provider === "entra" ? `${connection.configuration.tenant_id} · tenant-wide Graph read` : connection.provider === "gcp" ? `${connection.configuration.projects?.length ?? 0} selected projects` : connection.provider === "google_workspace" ? `${connection.configuration.domain} · domain-wide audit read` : `${connection.configuration.account_login ?? "not installed"} · ${connection.configuration.repositories?.length ?? 0} exact repositories`}</small></span><ConnectionHealth connection={connection} /></button>)}{connections.length === 0 && <div className="empty-state"><CloudCog /><strong>No connections configured</strong><span>Create a cloud, directory, workspace, or source-repository connection to begin.</span></div>}</div>
+        <div className="panel-header"><h3>Connected sources</h3><span>{connections.length}</span></div>
+        <div className="connection-list">
+          {connections.map((connection) => (
+            <button key={connection.id} aria-pressed={selected?.id === connection.id}
+              className={selected?.id === connection.id ? "active" : ""} onClick={() => onSelect(connection.id)}>
+              <ConnectionProviderIcon provider={connection.provider} />
+              <span><strong>{connection.display_name}</strong><small>{connectionScopeLabel(connection)}</small></span>
+              <ConnectionHealth connection={connection} busy={busy} />
+            </button>
+          ))}
+          {connections.length === 0 && <div className="empty-state"><CloudCog /><strong>No connections configured</strong>
+            <span>{canWrite ? "Add a cloud, directory, workspace or repository connection to begin." : "Ask a workspace admin to add a connection."}</span>
+          </div>}
+        </div>
       </section>
       {selected && <div className={`connection-detail-stack ${canWrite ? "" : "read-only-detail"}`} data-connector-focus="detail" tabIndex={-1} role="region" aria-label="Connection details">
         {!canWrite && <p className="connector-read-only-note">{temporaryReadOnly ? "Connection changes are paused while the update is verified." : "Read-only access. Organization administrators manage setup and run connection actions."}</p>}
-        <ConnectionActionContext.Provider value={canWrite}>
+        <ConnectionActionContext.Provider value={{ canWrite, submitting: Boolean(busyAction(selected, busy)) }}>
         <fieldset className="connection-detail-access" aria-label="Connection evidence and actions">
-        <ConnectionJourney connection={selected} />
+        <ConnectionJourney connection={selected} busy={busy} />
         {canWrite && selected.credential_reference.type.startsWith("platform_shared_") && <button data-connector-focus="manage" className="secondary-action" onClick={() => { setNativeRequested(false); setWizardPhase("grant"); navigation.update({ new: "1", provider: selected.provider, manage: selected.id, onboarding: null }); }}>Manage access and selected resources</button>}
         <ConnectionDetail connection={selected} busy={busy} navigation={navigation} azureLaunch={azureLaunches[selected.id]} azureCompletionCode={azureCompletionCode[selected.id] ?? ""} onAzureCompletionCode={(value) => setAzureCompletionCode((current) => ({ ...current, [selected.id]: value }))} onPrepareAzure={() => void prepareAzureSetup(selected)} onCompleteAzure={() => void completeAzureSetup(selected)} onCollectAzure={() => void collectAzureDeployments(selected)} onPrepareAzureRepos={() => void prepareAzureReposSetup(selected)} onCompleteAzureRepos={(repositoryIds) => void completeAzureReposSetup(selected, repositoryIds)} onCollectAzureRepos={() => void collectAzureReposSource(selected)} onPrepareEntra={() => void prepareEntraSetup(selected)} onCollectEntra={() => void collectEntraEvidence(selected)} onCompleteGoogleWorkspace={() => void completeGoogleWorkspaceSetup(selected)} onCollectGoogleWorkspace={() => void collectGoogleWorkspaceEvidence(selected)} gcpLaunch={gcpLaunches[selected.id]} gcpCompletionCode={gcpCompletionCode[selected.id] ?? ""} onGcpCompletionCode={(value) => setGcpCompletionCode((current) => ({ ...current, [selected.id]: value }))} onPrepareGcp={() => void prepareGcpSetup(selected)} onCompleteGcp={() => void completeGcpSetup(selected)} onCollectGcp={() => void collectGcpDeployments(selected)} onCollectAws={() => void collectAwsDeployments(selected)} onPrepareGitHub={() => void prepareGitHubSetup(selected)} onCollectGitHub={(retryOf) => void collectGitHubSource(selected, retryOf)} onLaunch={() => void launchConnection(selected)} onDownload={() => void downloadCloudFormation(selected)} onValidate={() => void validateConnection(selected)} onDisable={() => void disableConnection(selected)} onDelete={() => void deleteConnection(selected)} />
         </fieldset>
@@ -3981,7 +4110,7 @@ function ConnectionBackgroundStatus({
   </aside>;
 }
 
-function ConnectionHealth({ connection, state }: { connection?: Connection; state?: Connection["health_state"] }) {
+function ConnectionHealth({ connection, state, busy = null }: { connection?: Connection; state?: Connection["health_state"]; busy?: string | null }) {
   if (!connection) {
     const rawState = state ?? "unknown";
     const Icon = rawState === "healthy" ? CircleCheck : rawState === "partial" || rawState === "unknown" ? CircleHelp : CircleAlert;
@@ -3991,13 +4120,16 @@ function ConnectionHealth({ connection, state }: { connection?: Connection; stat
   if (connection.platform_availability === "disabled") return <span className="connection-health unhealthy"><CircleAlert />Organization access disabled</span>;
   if (connection.platform_status_freshness === "unavailable") return <span className="connection-health unknown"><CircleHelp />Access status unavailable</span>;
   if (connection.platform_availability && !["ready", "not_applicable"].includes(connection.platform_availability)) return <span className="connection-health partial"><CircleAlert />Access needs attention</span>;
-  if (connection.validation_state === "running") return <span className="connection-health unknown"><RefreshCw className="spin" />Validating</span>;
+  const phase = getConnectionProgress(connection, busy)?.phase;
+  if (phase) {
+    const label = phase === "preparing" ? "Preparing" : phase === "validating" ? "Validating" : "Collecting";
+    return <span className="connection-health unknown"><RefreshCw className="spin" aria-hidden="true" />{label}</span>;
+  }
   if (connection.health_state !== "healthy") {
     const Icon = connection.health_state === "partial" || connection.health_state === "unknown" ? CircleHelp : CircleAlert;
     return <span className={`connection-health ${connection.health_state}`}><Icon />{titleCase(connection.health_state)}</span>;
   }
   const collection = connectionCollectionStatus(connection);
-  if (collection.running) return <span className="connection-health unknown"><RefreshCw className="spin" />Collecting</span>;
   if (collection.attention) return <span className="connection-health partial"><CircleAlert />Needs attention</span>;
   if (!collection.complete) return <span className="connection-health unknown"><CircleHelp />Collection needed</span>;
   return <span className="connection-health healthy"><CircleCheck />Ready</span>;
@@ -4091,21 +4223,28 @@ function ConnectionCollectionResults({ connection }: { connection: Connection })
 }
 
 // Inspection controls stay usable for members; only provider/setup mutations inherit this boundary.
-const ConnectionActionContext = createContext(false);
+const ConnectionActionContext = createContext({ canWrite: false, submitting: false });
 
 function ConnectionActionButton({ disabled, ...props }: ComponentProps<"button">) {
-  const canWrite = useContext(ConnectionActionContext);
-  return <button {...props} disabled={!canWrite || disabled} />;
+  const { canWrite, submitting } = useContext(ConnectionActionContext);
+  return <button {...props} disabled={!canWrite || submitting || disabled} />;
 }
 
 function ConnectionSetupLink(props: ComponentProps<"a">) {
-  const canWrite = useContext(ConnectionActionContext);
+  const { canWrite } = useContext(ConnectionActionContext);
   return canWrite ? <a {...props} /> : null;
+}
+
+function ConnectionSetupStep({ number, state, children }: { number: number; state: ConnectionProgressStepState; children: ReactNode }) {
+  return <div className={state} aria-current={state === "current" ? "step" : undefined}>
+    <span aria-hidden="true">{state === "complete" ? <Check /> : number}</span>
+    {children}
+  </div>;
 }
 
 function ConnectionDetail({ connection, busy, navigation, azureLaunch, azureCompletionCode, onAzureCompletionCode, onPrepareAzure, onCompleteAzure, onCollectAzure, onPrepareAzureRepos, onCompleteAzureRepos, onCollectAzureRepos, onPrepareEntra, onCollectEntra, onCompleteGoogleWorkspace, onCollectGoogleWorkspace, gcpLaunch, gcpCompletionCode, onGcpCompletionCode, onPrepareGcp, onCompleteGcp, onCollectGcp, onCollectAws, onPrepareGitHub, onCollectGitHub, onLaunch, onDownload, onValidate, onDisable, onDelete }: { connection: Connection; busy: string | null; navigation: FilterNavigation; azureLaunch?: AzureSetupLaunch; azureCompletionCode: string; onAzureCompletionCode: (value: string) => void; onPrepareAzure: () => void; onCompleteAzure: () => void; onCollectAzure: () => void; onPrepareAzureRepos: () => void; onCompleteAzureRepos: (repositoryIds: string[]) => void; onCollectAzureRepos: () => void; onPrepareEntra: () => void; onCollectEntra: () => void; onCompleteGoogleWorkspace: () => void; onCollectGoogleWorkspace: () => void; gcpLaunch?: GcpSetupLaunch; gcpCompletionCode: string; onGcpCompletionCode: (value: string) => void; onPrepareGcp: () => void; onCompleteGcp: () => void; onCollectGcp: () => void; onCollectAws: () => void; onPrepareGitHub: () => void; onCollectGitHub: (retryOf?: string) => void; onLaunch: () => void; onDownload: () => void; onValidate: () => void; onDisable: () => void; onDelete: () => void }) {
   if (connection.credential_reference.type === "platform_shared_azure" || connection.credential_reference.type === "platform_shared_entra") return <section className="panel connection-detail" aria-label="Platform shared Microsoft connection">
-    <div className="connection-detail-head"><div><span>SHARED {connection.provider.toUpperCase()}</span><h3>{connection.display_name}</h3><code>Platform connection {connection.credential_reference.platform_connection_id}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>SHARED {connection.provider.toUpperCase()}</span><h3>{connection.display_name}</h3><code>Platform connection {connection.credential_reference.platform_connection_id}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <p>Platform owns Microsoft consent and access. Denali reads bounded metadata through its existing evidence pipeline.</p>
     <p>Tenant {connection.configuration.tenant_id} · {connection.declared_scopes.join(", ")}. Activity collection covers the latest {connection.provider === "entra" ? "7 days" : "24 hours"}.</p>
     {connection.lifecycle_state === "active" && <div className="connection-launch-actions"><ConnectionActionButton disabled={busy !== null || !connectionActionAvailable(connection, "validate")} onClick={onValidate}>Validate metadata access</ConnectionActionButton><ConnectionActionButton disabled={busy !== null || !connectionActionAvailable(connection, "collect")} onClick={connection.provider === "azure" ? onCollectAzure : onCollectEntra}>Collect Microsoft evidence</ConnectionActionButton><ConnectionActionButton disabled={busy !== null} onClick={onDisable}>Disconnect from Denali</ConnectionActionButton></div>}
@@ -4115,7 +4254,7 @@ function ConnectionDetail({ connection, busy, navigation, azureLaunch, azureComp
     <p>Validation and collection use durable jobs. Global disconnect belongs to Platform; removing Denali configuration does not revoke Microsoft consent, Azure Reader assignments, or collected evidence.</p>
   </section>;
   if (connection.credential_reference.type === "platform_shared_gcp") return <section className="panel connection-detail" aria-label="Platform shared Google Cloud connection">
-    <div className="connection-detail-head"><div><span>SHARED GOOGLE CLOUD</span><h3>{connection.display_name}</h3><code>Platform connection {connection.credential_reference.platform_connection_id}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>SHARED GOOGLE CLOUD</span><h3>{connection.display_name}</h3><code>Platform connection {connection.credential_reference.platform_connection_id}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <p>Platform holds the keyless principal and selected project grants. Denali receives only bounded metadata reads; no Google token or service-account key. Existing Denali-managed Google Cloud connections are separate.</p>
     <p>{connection.configuration.projects?.map((project) => `${project.id} (${project.number})`).join(" · ")}</p>
     {connection.lifecycle_state === "active" && <div className="connection-launch-actions"><ConnectionActionButton disabled={busy !== null || !connectionActionAvailable(connection, "validate")} onClick={onValidate}>Validate metadata access</ConnectionActionButton><ConnectionActionButton disabled={busy !== null || !connectionActionAvailable(connection, "collect")} onClick={onCollectGcp}>Collect Google Cloud evidence</ConnectionActionButton><ConnectionActionButton disabled={busy !== null} onClick={onDisable}>Disconnect from Denali</ConnectionActionButton></div>}
@@ -4131,7 +4270,7 @@ function ConnectionDetail({ connection, busy, navigation, azureLaunch, azureComp
   if (connection.provider === "gcp") return <GcpConnectionDetail connection={connection} busy={busy} launch={gcpLaunch} completionCode={gcpCompletionCode} onCompletionCode={onGcpCompletionCode} onPrepare={onPrepareGcp} onComplete={onCompleteGcp} onCollect={onCollectGcp} onValidate={onValidate} onDisable={onDisable} onDelete={onDelete} />;
   if (connection.provider === "github") return <GitHubConnectionDetail connection={connection} busy={busy} navigation={navigation} onPrepare={onPrepareGitHub} onCollect={onCollectGitHub} onValidate={onValidate} onDisable={onDisable} onDelete={onDelete} />;
   if (connection.credential_reference.type === "platform_shared_azure_repos") return <section className="panel connection-detail" aria-label="Platform shared Azure Repos connection">
-    <div className="connection-detail-head"><div><span>AZURE REPOS</span><h3>{connection.display_name}</h3><small>{connection.configuration.organization} · {connection.configuration.repositories?.length ?? 0} pinned repositories</small></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>AZURE REPOS</span><h3>{connection.display_name}</h3><small>{connection.configuration.organization} · {connection.configuration.repositories?.length ?? 0} pinned repositories</small></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <p>Platform manages Microsoft authorization. Denali retains the exact saved repository identities; new or renamed repositories require a separate review and replacement attachment.</p>
     <ul>{connection.configuration.repositories?.map((repo) => <li key={String(repo.id)}>{repo.full_name}</li>)}</ul>
     {connection.lifecycle_state === "active" && <div className="connection-launch-actions"><ConnectionActionButton disabled={busy !== null || !connectionActionAvailable(connection, "validate")} onClick={onValidate}>Verify repository access</ConnectionActionButton><ConnectionActionButton disabled={busy !== null || !connectionActionAvailable(connection, "collect")} onClick={onCollectAzureRepos}>Collect source evidence</ConnectionActionButton><ConnectionActionButton disabled={busy !== null} onClick={onDisable}>Disconnect from Denali</ConnectionActionButton></div>}
@@ -4145,7 +4284,7 @@ function ConnectionDetail({ connection, busy, navigation, azureLaunch, azureComp
     const validating = connection.validation_state === "running" || busy === `validate:${connection.id}`;
     const collecting = connectionCollectionStatus(connection).running || busy === `collect-aws:${connection.id}`;
     return <section className="panel connection-detail" aria-label="Platform shared AWS connection">
-      <div className="connection-detail-head"><div><span>PLATFORM SHARED AWS</span><h3>{connection.display_name}</h3><small>Account {connection.configuration.account_id} · {(connection.configuration.regions ?? []).join(", ")} · {connection.declared_scopes.join(", ")}</small></div><ConnectionHealth connection={connection} /></div>
+      <div className="connection-detail-head"><div><span>PLATFORM SHARED AWS</span><h3>{connection.display_name}</h3><small>Account {connection.configuration.account_id} · {(connection.configuration.regions ?? []).join(", ")} · {connection.declared_scopes.join(", ")}</small></div><ConnectionHealth connection={connection} busy={busy} /></div>
       <p>The read-only role is managed by the shared platform. Denali requests a fresh, scope-limited lease for validation and collection; it does not hold the role trust or AWS keys.</p>
       <div className="connection-launch-actions">
         {connection.lifecycle_state === "active" && <ConnectionActionButton className="primary-action" disabled={validating || collecting || !connectionActionAvailable(connection, "validate")} onClick={onValidate}>{validating ? "Validating…" : "Validate in Denali"}</ConnectionActionButton>}
@@ -4162,6 +4301,7 @@ function ConnectionDetail({ connection, busy, navigation, azureLaunch, azureComp
   const launching = busy === `launch:${connection.id}`;
   const validating = connection.validation_state === "running" || busy === `validate:${connection.id}` || launching;
   const validatedRole = validation?.credential_state === "passed";
+  const [grantStep, validationStep, collectionStep] = getConnectionProgress(connection, busy)?.steps ?? [];
   const waitingForAwsRole = !validatedRole && validating;
   const collecting = connection.deployment_collection_state === "running"
     || connection.runtime_collection_state === "running"
@@ -4190,19 +4330,31 @@ function ConnectionDetail({ connection, busy, navigation, azureLaunch, azureComp
   }, new Map<string, { label: string; total: number; passed: number; failed: number; unknown: number; notApplicable: number }>()).values()];
   const coverageMode = connection.configuration.coverage_mode ?? "automatic";
   return <section className="panel connection-detail">
-    <div className="connection-detail-head"><div><span>AMAZON WEB SERVICES</span><h3>{connection.display_name}</h3><code>{awsCredential?.role_arn}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>AMAZON WEB SERVICES</span><h3>{connection.display_name}</h3><code>{awsCredential?.role_arn}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     {exactResource && <div className="connection-section"><h4>Exact-resource read boundary</h4><p>Account-wide inventory and enabled Regions are not assessed. The overall connection remains partial even when this resource is verified.</p><div><code>{connection.configuration.selected_resource?.function_arn}</code></div><div><code>{connection.configuration.selected_resource?.execution_role_arn}</code></div><div><code>{connection.configuration.selected_resource?.expected_model_id}</code></div>{collection?.resource_coverage_state && <p>Selected-resource coverage: {collection.resource_coverage_state}. No cloud remediation is authorized by this reader.</p>}</div>}
     {exactResource ? <div className="setup-progress">
       <div className="complete"><span><Check /></span><div><strong>1. Exact read plan created</strong><small>The Lambda ARN, execution role, expected model and single Region are pinned. This Denali-only plan does not alter existing native or shared connections.</small></div></div>
-      <div className={validatedRole ? "complete" : "current"}><span>{validatedRole ? <Check /> : "2"}</span><div><strong>2. Review and deploy a separate reader role</strong><small>Inspect the template in AWS before creating a new stack. Do not delete or replace an existing discovery stack. The role grants metadata reads only on the selected Lambda and execution role, with an external-ID trust condition.</small><div className="connection-launch-actions"><ConnectionActionButton className="primary-action" disabled={validating || !connection.setup_capabilities.cloudformation_quick_create} onClick={onLaunch}><ExternalLink />{waitingForAwsRole ? "Waiting for AWS role…" : "Launch in AWS"}</ConnectionActionButton><ConnectionActionButton className="secondary-action" disabled={busy === `download:${connection.id}`} onClick={onDownload}><Download />Download template</ConnectionActionButton></div></div></div>
-      <div className={validation ? "attention" : "pending"}><span>3</span><div><strong>3. Verify the selected resource and role</strong><small>STS account and reader identity, exact Zip Lambda ARN, returned execution role and model metadata must match. Each read proof is reported separately; no Regions or other services are discovered.</small>{connection.lifecycle_state === "active" && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating selected resource…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div></div>
-      <div className={collectionAvailable ? "attention" : "pending"}><span>4</span><div><strong>4. Collect selected-resource evidence</strong><small>Persist observed deployment/model/role relationships and reuse Denali's IAM posture evaluation for that exact role. Only approved model-ID metadata is retained from configuration; no code, logs, prompts, responses or invocation are read. Other environment values and arbitrary tags are not retained.</small>{connection.lifecycle_state === "active" && <ConnectionActionButton className="primary-action" disabled={collecting || validating || !validatedRole} onClick={onCollectAws}><CloudCog />{collecting ? "Collecting selected resource…" : collectionAvailable ? "Collect evidence again" : "Collect selected resource"}</ConnectionActionButton>}{collection && <small>Selected-resource result: {collection.resource_coverage_state ?? collection.state} · account inventory: not assessed · finished {formatTime(collection.completed_at)}</small>}</div></div>
+      <ConnectionSetupStep number={2} state={grantStep?.state ?? (validatedRole ? "complete" : "current")}>
+        <div><strong>2. Review and deploy a separate reader role</strong><small>Inspect the template in AWS before creating a new stack. Do not delete or replace an existing discovery stack. The role grants metadata reads only on the selected Lambda and execution role, with an external-ID trust condition.</small><div className="connection-launch-actions"><ConnectionActionButton className="primary-action" disabled={validating || !connection.setup_capabilities.cloudformation_quick_create} onClick={onLaunch}><ExternalLink />{waitingForAwsRole ? "Waiting for AWS role…" : "Launch in AWS"}</ConnectionActionButton><ConnectionActionButton className="secondary-action" disabled={busy === `download:${connection.id}`} onClick={onDownload}><Download />Download template</ConnectionActionButton></div></div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={3} state={validationStep?.state ?? (accessVerified(connection) ? "complete" : validation ? "attention" : "pending")}>
+        <div><strong>3. Verify the selected resource and role</strong><small>STS account and reader identity, exact Zip Lambda ARN, returned execution role and model metadata must match. Each read proof is reported separately; no Regions or other services are discovered.</small>{connection.lifecycle_state === "active" && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating selected resource…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={4} state={collectionStep?.state ?? (collectionComplete ? "complete" : collectionAvailable ? "attention" : "pending")}>
+        <div><strong>4. Collect selected-resource evidence</strong><small>Persist observed deployment/model/role relationships and reuse Denali's IAM posture evaluation for that exact role. Only approved model-ID metadata is retained from configuration; no code, logs, prompts, responses or invocation are read. Other environment values and arbitrary tags are not retained.</small>{connection.lifecycle_state === "active" && <ConnectionActionButton className="primary-action" disabled={collecting || validating || !validatedRole} onClick={onCollectAws}><CloudCog />{collecting ? "Collecting selected resource…" : collectionAvailable ? "Collect evidence again" : "Collect selected resource"}</ConnectionActionButton>}{collection && <small>Selected-resource result: {collection.resource_coverage_state ?? collection.state} · account inventory: not assessed · finished {formatTime(collection.completed_at)}</small>}</div>
+      </ConnectionSetupStep>
     </div> : <>
     <div className="setup-progress">
       <div className="complete"><span><Check /></span><div><strong>1. Connection plan created</strong><small>Account, scopes, role ARN, and {exactResource ? "the exact Lambda, execution role and expected model pins" : coverageMode === "automatic" ? "automatic enabled-region coverage" : "the selected-region boundary"} are recorded.</small></div></div>
-      <div className={validatedRole ? "complete" : "current"}><span>{validatedRole ? <Check /> : "2"}</span><div><strong>2. Deploy the CloudFormation stack</strong><small>The stack is managed in {connection.configuration.deployment_region ?? "us-east-1"}; its account-wide IAM role does not restrict inventory to that Region. If this account already has a Denali stack, delete that stack and wait for its role to be removed before launching the replacement. AWS lets you inspect the exact template and permissions before creating it.</small><div className="connection-launch-actions"><ConnectionActionButton className="primary-action" aria-busy={waitingForAwsRole} disabled={validating || !connection.setup_capabilities.cloudformation_quick_create} onClick={onLaunch}>{waitingForAwsRole ? <RefreshCw className="spin" /> : <ExternalLink />}{waitingForAwsRole ? "Waiting for AWS role…" : "Launch in AWS"}</ConnectionActionButton><ConnectionActionButton className="secondary-action" aria-busy={busy === `download:${connection.id}`} disabled={busy === `download:${connection.id}`} onClick={onDownload}>{busy === `download:${connection.id}` ? <RefreshCw className="spin" /> : <Download />}{busy === `download:${connection.id}` ? "Downloading…" : "Download template"}</ConnectionActionButton></div>{waitingForAwsRole && <small className="connection-inline-progress"><RefreshCw className="spin" />CloudFormation may need several minutes. Denali is continuing the role check in the background.</small>}{!connection.setup_capabilities.cloudformation_quick_create && <small className="launch-unavailable">One-click launch requires the Denali onboarding bucket and runtime principal configuration. Manual template download remains available.</small>}{connection.configuration.onboarding?.template_sha256 && connection.configuration.onboarding.published_at && <small className="launch-record">Last launch prepared {formatTime(connection.configuration.onboarding.published_at)} · template {connection.configuration.onboarding.template_sha256.slice(0, 12)}</small>}</div></div>
-      <div className={validating ? "current" : validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending"}><span>{connection.health_state === "healthy" ? <Check /> : "3"}</span><div><strong>3. Discover Regions and validate every plane</strong><small>Role assumption and account binding run first. Enabled Regions are observed next; each applicable regional plane then succeeds or fails independently.</small>{connection.lifecycle_state === "active" && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating across AWS…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}{validating && <small className="validation-progress-note">For a new launch, Denali retries role assumption every 10 seconds for up to 15 minutes while CloudFormation creates the role. If AWS reports a rollback, review the stack Events; the final failure appears here when the validation window ends.</small>}</div></div>
-      <div className={collecting ? "current" : collectionAvailable ? (collectionComplete ? "complete" : "attention") : "pending"}><span>{collectionComplete ? <Check /> : "4"}</span><div><strong>4. Collect declared AWS evidence</strong><small>Denali collects the selected Bedrock, AgentCore, activity, logging-configuration, and deployment planes across the declared Region boundary without reading code, prompts, responses, or environment values.</small>{connection.lifecycle_state === "active" && collectionScopeSelected && <ConnectionActionButton className="primary-action" disabled={collecting || validating || !validatedRole} onClick={onCollectAws}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting AWS evidence…" : collectionAvailable ? "Collect evidence again" : "Collect AWS evidence"}</ConnectionActionButton>}{!collectionScopeSelected && <small className="launch-unavailable">This connection has no supported AWS evidence scope. Create a new plan and select at least one collection plane.</small>}{collection && <small className="validation-progress-note">{collection.region_count - collection.failed_count - collection.partial_count} complete · {collection.partial_count} partial · {collection.failed_count} failed · finished {formatTime(collection.completed_at)}</small>}{runtimeCollection && <small className="validation-progress-note">AgentCore sensor: {runtimeCollection.activities ?? 0} new spans · {runtimeCollection.partial_regions ?? 0} partial Regions · {runtimeCollection.failed_regions ?? 0} failed Regions · metadata only · finished {formatTime(runtimeCollection.completed_at)}</small>}</div></div>
+      <ConnectionSetupStep number={2} state={grantStep?.state ?? (validatedRole ? "complete" : "current")}>
+        <div><strong>2. Deploy the CloudFormation stack</strong><small>The stack is managed in {connection.configuration.deployment_region ?? "us-east-1"}; its account-wide IAM role does not restrict inventory to that Region. If this account already has a Denali stack, delete that stack and wait for its role to be removed before launching the replacement. AWS lets you inspect the exact template and permissions before creating it.</small><div className="connection-launch-actions"><ConnectionActionButton className="primary-action" aria-busy={waitingForAwsRole} disabled={validating || !connection.setup_capabilities.cloudformation_quick_create} onClick={onLaunch}>{waitingForAwsRole ? <RefreshCw className="spin" /> : <ExternalLink />}{waitingForAwsRole ? "Waiting for AWS role…" : "Launch in AWS"}</ConnectionActionButton><ConnectionActionButton className="secondary-action" aria-busy={busy === `download:${connection.id}`} disabled={busy === `download:${connection.id}`} onClick={onDownload}>{busy === `download:${connection.id}` ? <RefreshCw className="spin" /> : <Download />}{busy === `download:${connection.id}` ? "Downloading…" : "Download template"}</ConnectionActionButton></div>{waitingForAwsRole && <small className="connection-inline-progress"><RefreshCw className="spin" />CloudFormation may need several minutes. Denali is continuing the role check in the background.</small>}{!connection.setup_capabilities.cloudformation_quick_create && <small className="launch-unavailable">One-click launch requires the Denali onboarding bucket and runtime principal configuration. Manual template download remains available.</small>}{connection.configuration.onboarding?.template_sha256 && connection.configuration.onboarding.published_at && <small className="launch-record">Last launch prepared {formatTime(connection.configuration.onboarding.published_at)} · template {connection.configuration.onboarding.template_sha256.slice(0, 12)}</small>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={3} state={validationStep?.state ?? (validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending")}>
+        <div><strong>3. Discover Regions and validate every plane</strong><small>Role assumption and account binding run first. Enabled Regions are observed next; each applicable regional plane then succeeds or fails independently.</small>{connection.lifecycle_state === "active" && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating across AWS…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}{validating && <small className="validation-progress-note">For a new launch, Denali retries role assumption every 10 seconds for up to 15 minutes while CloudFormation creates the role. If AWS reports a rollback, review the stack Events; the final failure appears here when the validation window ends.</small>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={4} state={collectionStep?.state ?? (collectionAvailable ? (collectionComplete ? "complete" : "attention") : "pending")}>
+        <div><strong>4. Collect declared AWS evidence</strong><small>Denali collects the selected Bedrock, AgentCore, activity, logging-configuration, and deployment planes across the declared Region boundary without reading code, prompts, responses, or environment values.</small>{connection.lifecycle_state === "active" && collectionScopeSelected && <ConnectionActionButton className="primary-action" disabled={collecting || validating || !validatedRole} onClick={onCollectAws}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting AWS evidence…" : collectionAvailable ? "Collect evidence again" : "Collect AWS evidence"}</ConnectionActionButton>}{!collectionScopeSelected && <small className="launch-unavailable">This connection has no supported AWS evidence scope. Create a new plan and select at least one collection plane.</small>}{collection && <small className="validation-progress-note">{collection.region_count - collection.failed_count - collection.partial_count} complete · {collection.partial_count} partial · {collection.failed_count} failed · finished {formatTime(collection.completed_at)}</small>}{runtimeCollection && <small className="validation-progress-note">AgentCore sensor: {runtimeCollection.activities ?? 0} new spans · {runtimeCollection.partial_regions ?? 0} partial Regions · {runtimeCollection.failed_regions ?? 0} failed Regions · metadata only · finished {formatTime(runtimeCollection.completed_at)}</small>}</div>
+      </ConnectionSetupStep>
     </div>
     </>}
     <div className="connection-section"><h4>Validation coverage</h4>{validation ? <><div className={`validation-summary ${validation.health_state}`}><strong>{validation.summary}</strong><small>Checked {formatTime(validation.completed_at)} · observed account {validation.account_id_observed ?? "not established"}</small></div>{regionDiscovery && <div className={`region-discovery ${regionDiscovery.state}`}><span>{regionDiscovery.state === "passed" ? <CircleCheck /> : regionDiscovery.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{coverageMode === "automatic" ? "Automatic enabled-region coverage" : "Selected-region coverage"}</strong><p>{regionDiscovery.detail}</p>{regionDiscovery.discovered_regions && regionDiscovery.discovered_regions.length > 0 && <small>{regionDiscovery.discovered_regions.join(", ")}</small>}{regionDiscovery.excluded_enabled_regions && regionDiscovery.excluded_enabled_regions.length > 0 && <small className="excluded-regions">Outside declared scope: {regionDiscovery.excluded_enabled_regions.join(", ")}</small>}</div></div>}<div className="validation-plane-rollup">{planeSummaries.map((summary) => <div className={summary.failed || summary.unknown ? "attention" : "complete"} key={summary.label}><span>{summary.failed || summary.unknown ? <CircleAlert /> : <CircleCheck />}</span><div><strong>{summary.label}</strong><small>{summary.total} Region checks</small></div><div className="rollup-counts"><b className="passed">{summary.passed} passed</b>{summary.notApplicable > 0 && <b>{summary.notApplicable} not applicable</b>}{summary.failed > 0 && <b className="failed">{summary.failed} failed</b>}{summary.unknown > 0 && <b className="failed">{summary.unknown} unknown</b>}</div></div>)}</div><details className="plane-validation-results"><summary>View all {planeResults.length} raw plane/Region results</summary><div className="validation-grid">{planeResults.map((result) => <div key={`${result.scope}:${result.plane}:${result.region}`} className={result.state}><span>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{result.label}</strong><small>{result.region} · {result.state === "not_applicable" ? "Not applicable" : titleCase(result.plane)}</small><p>{result.detail}</p></div></div>)}</div></details></> : <div className="connection-unknown"><CircleHelp /><span><strong>Not validated</strong><small>No coverage conclusion is available until the stack is deployed and validation runs.</small></span></div>}</div>
@@ -4214,19 +4366,26 @@ function ConnectionDetail({ connection, busy, navigation, azureLaunch, azureComp
 function EntraConnectionDetail({ connection, busy, onPrepare, onCollect, onValidate, onDisable, onDelete }: { connection: Connection; busy: string | null; onPrepare: () => void; onCollect: () => void; onValidate: () => void; onDisable: () => void; onDelete: () => void }) {
   const validation = connection.last_validation;
   const setupComplete = connection.configuration.onboarding?.status === "completed";
+  const [grantStep, validationStep, collectionStep] = getConnectionProgress(connection, busy)?.steps ?? [];
   const preparing = busy === `launch:${connection.id}`;
   const validating = connection.validation_state === "running" || busy === `validate:${connection.id}`;
   const collecting = connection.evidence_collection_state === "running" || busy === `collect-entra:${connection.id}`;
   const collection = connection.last_evidence_collection;
   const permissions = [...new Set(connection.coverage_plan.flatMap((item) => item.permissions))].sort();
   return <section className="panel connection-detail">
-    <div className="connection-detail-head"><div><span>MICROSOFT ENTRA</span><h3>{connection.display_name}</h3><code>Tenant {connection.configuration.tenant_id}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>MICROSOFT ENTRA</span><h3>{connection.display_name}</h3><code>Tenant {connection.configuration.tenant_id}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <div className="microsoft-account-guidance"><CircleHelp /><span><strong>Use an administrator from this exact tenant</strong><small>Microsoft will reject a personal or work account that is not a native or invited guest user in tenant {connection.configuration.tenant_id}. Sign in with a Global Administrator of that directory.</small></span></div>
     <div className="setup-progress">
       <div className="complete"><span><Check /></span><div><strong>1. Connection plan created</strong><small>The exact customer tenant and disclosed Microsoft Graph evidence bundle are recorded. No delegated user session, customer secret, or access token is stored.</small></div></div>
-      <div className={setupComplete ? "complete" : "current"}><span>{setupComplete ? <Check /> : "2"}</span><div><strong>2. Grant tenant-wide admin consent</strong><small>A Global Administrator reviews and grants Directory.Read.All and AuditLog.Read.All to Denali’s multitenant application. Microsoft returns through a verified, expiring, one-time callback bound to this connection.</small><ConnectionActionButton className="primary-action" aria-busy={preparing} disabled={preparing || !connection.setup_capabilities.entra_admin_consent} onClick={onPrepare}>{preparing ? <RefreshCw className="spin" /> : <ExternalLink />}{preparing ? "Opening Microsoft consent…" : setupComplete ? "Grant consent again" : "Review and grant consent"}</ConnectionActionButton>{!connection.setup_capabilities.entra_admin_consent && <small className="launch-unavailable">Entra onboarding requires Denali’s configured multitenant application and same-origin callback.</small>}</div></div>
-      <div className={validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending"}><span>{connection.health_state === "healthy" ? <Check /> : "3"}</span><div><strong>3. Validate every Graph plane</strong><small>Denali mints a short-lived application token for this exact tenant and tests each declared read plane independently.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Microsoft Entra…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div></div>
-      <div className={collection ? (collection.state === "complete" ? "complete" : "attention") : "pending"}><span>{collection?.state === "complete" ? <Check /> : "4"}</span><div><strong>4. Collect AI application evidence</strong><small>Denali inventories catalog-matched enterprise applications, grants, application permissions, bounded sign-in metadata, and application-management audits. Access tokens and raw Graph payloads are not retained.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={collecting || validating || connection.health_state !== "healthy"} onClick={onCollect}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting Entra evidence…" : collection ? "Collect evidence again" : "Collect Entra evidence"}</ConnectionActionButton>}{collection && <small className="validation-progress-note">{collection.matched_ai_applications ?? 0} matched AI applications · {collection.activity_events ?? 0} activity events · {collection.coverage_complete ?? 0} complete planes · finished {formatTime(collection.completed_at)}</small>}</div></div>
+      <ConnectionSetupStep number={2} state={grantStep?.state ?? (setupComplete ? "complete" : "current")}>
+        <div><strong>2. Grant tenant-wide admin consent</strong><small>A Global Administrator reviews and grants Directory.Read.All and AuditLog.Read.All to Denali’s multitenant application. Microsoft returns through a verified, expiring, one-time callback bound to this connection.</small><ConnectionActionButton className="primary-action" aria-busy={preparing} disabled={preparing || !connection.setup_capabilities.entra_admin_consent} onClick={onPrepare}>{preparing ? <RefreshCw className="spin" /> : <ExternalLink />}{preparing ? "Opening Microsoft consent…" : setupComplete ? "Grant consent again" : "Review and grant consent"}</ConnectionActionButton>{!connection.setup_capabilities.entra_admin_consent && <small className="launch-unavailable">Entra onboarding requires Denali’s configured multitenant application and same-origin callback.</small>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={3} state={validationStep?.state ?? (validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending")}>
+        <div><strong>3. Validate every Graph plane</strong><small>Denali mints a short-lived application token for this exact tenant and tests each declared read plane independently.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Microsoft Entra…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={4} state={collectionStep?.state ?? (collection ? (collection.state === "complete" ? "complete" : "attention") : "pending")}>
+        <div><strong>4. Collect AI application evidence</strong><small>Denali inventories catalog-matched enterprise applications, grants, application permissions, bounded sign-in metadata, and application-management audits. Access tokens and raw Graph payloads are not retained.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={collecting || validating || connection.health_state !== "healthy"} onClick={onCollect}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting Entra evidence…" : collection ? "Collect evidence again" : "Collect Entra evidence"}</ConnectionActionButton>}{collection && <small className="validation-progress-note">{collection.matched_ai_applications ?? 0} matched AI applications · {collection.activity_events ?? 0} activity events · {collection.coverage_complete ?? 0} complete planes · finished {formatTime(collection.completed_at)}</small>}</div>
+      </ConnectionSetupStep>
     </div>
     <div className="connection-section"><h4>Validation coverage</h4>{validation ? <><div className={`validation-summary ${validation.health_state}`}><strong>{validation.summary}</strong><small>Checked {formatTime(validation.completed_at)} · observed tenant {validation.account_id_observed ?? "not established"}</small></div><div className="validation-grid">{validation.results.map((result) => <div key={`${result.tenant_id}:${result.plane}`} className={result.state}><span>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{result.label}</strong><small>{titleCase(result.plane)} · tenant-wide</small><p>{result.detail}</p></div></div>)}</div></> : <div className="connection-unknown"><CircleHelp /><span><strong>Not validated</strong><small>Grant Microsoft Entra admin consent before validation.</small></span></div>}</div>
     <details className="connection-permissions"><summary>Review {permissions.length || 2} Microsoft Graph application permissions</summary><div>{(permissions.length ? permissions : ["Directory.Read.All", "AuditLog.Read.All"]).map((permission) => <code key={permission}>{permission}</code>)}</div><p>These are application-only read permissions. Denali cannot create users, change applications, grant consent, modify policies, read mail, or remediate the tenant.</p></details>
@@ -4241,7 +4400,7 @@ function SharedGoogleWorkspaceConnectionDetail({ connection, busy, onCollect, on
   const validation = connection.last_validation;
   const collection = connection.last_evidence_collection;
   return <section className="panel connection-detail" aria-label="Platform shared Google Workspace connection">
-    <div className="connection-detail-head"><div><span>SHARED GOOGLE WORKSPACE</span><h3>{connection.display_name}</h3><code>Platform connection {credential?.platform_connection_id}</code><small>Customer {connection.configuration.customer_id} · domain {connection.configuration.domain} · delegated administrator {connection.configuration.admin_email}</small></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>SHARED GOOGLE WORKSPACE</span><h3>{connection.display_name}</h3><code>Platform connection {credential?.platform_connection_id}</code><small>Customer {connection.configuration.customer_id} · domain {connection.configuration.domain} · delegated administrator {connection.configuration.admin_email}</small></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <p>Platform binds access to this exact Workspace customer and domain. Denali uses that shared connection to read bounded Gemini and OAuth audit metadata, then creates its own inventory, activity, and coverage evidence.</p>
     <div className="connection-launch-actions">
       {connection.lifecycle_state === "active" && <ConnectionActionButton className="primary-action" disabled={busy !== null || validating || collecting || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Workspace…" : "Validate in Denali"}</ConnectionActionButton>}
@@ -4257,18 +4416,18 @@ function SharedGoogleWorkspaceConnectionDetail({ connection, busy, onCollect, on
 function GoogleWorkspaceConnectionDetail({ connection, busy, onComplete, onCollect, onValidate, onDisable, onDelete }: { connection: Connection; busy: string | null; onComplete: () => void; onCollect: () => void; onValidate: () => void; onDisable: () => void; onDelete: () => void }) {
   const validation = connection.last_validation;
   const setupComplete = connection.configuration.onboarding?.status === "completed";
+  const [grantStep, validationStep, collectionStep] = getConnectionProgress(connection, busy)?.steps ?? [];
   const validating = connection.validation_state === "running" || busy === `validate:${connection.id}` || busy === `complete:${connection.id}`;
   const collecting = connection.evidence_collection_state === "running" || busy === `collect-workspace:${connection.id}`;
   const collection = connection.last_evidence_collection;
   const credential = connection.credential_reference.type === "google_workspace_domain_wide_delegation" ? connection.credential_reference : null;
   const auditScope = "https://www.googleapis.com/auth/admin.reports.audit.readonly";
   return <section className="panel connection-detail">
-    <div className="connection-detail-head"><div><span>GOOGLE WORKSPACE</span><h3>{connection.display_name}</h3><code>{connection.configuration.domain} · delegated as {connection.configuration.admin_email}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>GOOGLE WORKSPACE</span><h3>{connection.display_name}</h3><code>{connection.configuration.domain} · delegated as {connection.configuration.admin_email}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <div className="microsoft-account-guidance"><CircleHelp /><span><strong>A Workspace super administrator must authorize this client once</strong><small>The authorization is domain-wide but limited to one read-only Admin Reports scope. Denali uses short-lived keyless credentials and does not store a Workspace user token or service-account key.</small></span></div>
     <div className="setup-progress">
       <div className="complete"><span><Check /></span><div><strong>1. Connection plan created</strong><small>The Workspace domain, delegated administrator, exact OAuth client ID, and fixed read-only evidence bundle are recorded.</small></div></div>
-      <div className={setupComplete ? "complete" : "current"}>
-        <span>{setupComplete ? <Check /> : "2"}</span>
+      <ConnectionSetupStep number={2} state={grantStep?.state ?? (setupComplete ? "complete" : "current")}>
         <div>
           <strong>2. Authorize domain-wide delegation</strong>
           <small>Open Google Admin Console → API controls → Domain-wide delegation. Add the client ID and OAuth scope shown below, then return here.</small>
@@ -4282,9 +4441,13 @@ function GoogleWorkspaceConnectionDetail({ connection, busy, onComplete, onColle
             </div>
           </div>
         </div>
-      </div>
-      <div className={validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending"}><span>{connection.health_state === "healthy" ? <Check /> : "3"}</span><div><strong>3. Validate both audit planes</strong><small>Denali independently calls Gemini in Workspace activity and OAuth token activity. A failure stays visible and is never interpreted as zero.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Workspace…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div></div>
-      <div className={collection ? (collection.state === "complete" ? "complete" : "attention") : "pending"}><span>{collection?.state === "complete" ? <Check /> : "4"}</span><div><strong>4. Collect Workspace evidence</strong><small>Denali imports bounded Gemini feature-use and catalog-matched OAuth application events, then refreshes AI application inventory and runtime activity.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={collecting || validating || connection.health_state !== "healthy"} onClick={onCollect}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting Workspace evidence…" : collection ? "Collect evidence again" : "Collect Workspace evidence"}</ConnectionActionButton>}{collection && <small className="validation-progress-note">{collection.matched_ai_applications ?? 0} observed AI applications · {collection.activity_events ?? 0} activity events · {collection.coverage_complete ?? 0} complete planes · finished {formatTime(collection.completed_at)}</small>}</div></div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={3} state={validationStep?.state ?? (validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending")}>
+        <div><strong>3. Validate both audit planes</strong><small>Denali independently calls Gemini in Workspace activity and OAuth token activity. A failure stays visible and is never interpreted as zero.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Workspace…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={4} state={collectionStep?.state ?? (collection ? (collection.state === "complete" ? "complete" : "attention") : "pending")}>
+        <div><strong>4. Collect Workspace evidence</strong><small>Denali imports bounded Gemini feature-use and catalog-matched OAuth application events, then refreshes AI application inventory and runtime activity.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={collecting || validating || connection.health_state !== "healthy"} onClick={onCollect}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting Workspace evidence…" : collection ? "Collect evidence again" : "Collect Workspace evidence"}</ConnectionActionButton>}{collection && <small className="validation-progress-note">{collection.matched_ai_applications ?? 0} observed AI applications · {collection.activity_events ?? 0} activity events · {collection.coverage_complete ?? 0} complete planes · finished {formatTime(collection.completed_at)}</small>}</div>
+      </ConnectionSetupStep>
     </div>
     <div className="connection-section"><h4>Validation coverage</h4>{validation ? <><div className={`validation-summary ${validation.health_state}`}><strong>{validation.summary}</strong><small>Checked {formatTime(validation.completed_at)} · observed domain {validation.account_id_observed ?? "not established"}</small></div><div className="validation-grid">{validation.results.map((result) => <div key={`${result.domain}:${result.plane}`} className={result.state}><span>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{result.label}</strong><small>{titleCase(result.plane)} · domain-wide audit</small><p>{result.detail}</p></div></div>)}</div></> : <div className="connection-unknown"><CircleHelp /><span><strong>Not validated</strong><small>Authorize the client in Google Admin Console, then verify access.</small></span></div>}</div>
     <details className="connection-permissions"><summary>Review the Google Workspace permission</summary><div><code>{auditScope}</code></div><p>This grants read-only Admin Reports access. It cannot read Gmail or Drive content, manage users, revoke OAuth grants, change applications, alter policies, or remediate the domain.</p></details>
@@ -4293,10 +4456,11 @@ function GoogleWorkspaceConnectionDetail({ connection, busy, onComplete, onColle
 }
 
 function AzureConnectionDetail({ connection, busy, launch, completionCode, onCompletionCode, onPrepare, onComplete, onCollect, onValidate, onDisable, onDelete }: { connection: Connection; busy: string | null; launch?: AzureSetupLaunch; completionCode: string; onCompletionCode: (value: string) => void; onPrepare: () => void; onComplete: () => void; onCollect: () => void; onValidate: () => void; onDisable: () => void; onDelete: () => void }) {
-  const canWrite = useContext(ConnectionActionContext);
+  const { canWrite, submitting } = useContext(ConnectionActionContext);
   const validation = connection.last_validation;
   const subscriptions = connection.configuration.subscriptions ?? [];
   const setupComplete = subscriptions.length > 0;
+  const [grantStep, validationStep, collectionStep] = getConnectionProgress(connection, busy)?.steps ?? [];
   const preparing = busy === `launch:${connection.id}`;
   const completing = busy === `complete:${connection.id}`;
   const validating = connection.validation_state === "running" || busy === `validate:${connection.id}` || completing;
@@ -4307,12 +4471,11 @@ function AzureConnectionDetail({ connection, busy, launch, completionCode, onCom
   const credential = connection.credential_reference.type === "azure_multitenant_app" ? connection.credential_reference : null;
   const permissions = [...new Set(connection.coverage_plan.flatMap((item) => item.permissions))].sort();
   return <section className="panel connection-detail">
-    <div className="connection-detail-head"><div><span>MICROSOFT AZURE</span><h3>{connection.display_name}</h3><code>Tenant {connection.configuration.tenant_id}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>MICROSOFT AZURE</span><h3>{connection.display_name}</h3><code>Tenant {connection.configuration.tenant_id}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <div className="microsoft-account-guidance"><CircleHelp /><span><strong>Tenant and subscription administration are required</strong><small>Use an identity in tenant {connection.configuration.tenant_id} that can create its enterprise application, plus Owner or User Access Administrator on every subscription you select. The identity must also be able to see at least one enabled subscription in this tenant.</small></span></div>
     <div className="setup-progress">
       <div className="complete"><span><Check /></span><div><strong>1. Connection plan created</strong><small>Tenant, application ID, scopes, and subscription-selection boundary are recorded. Entra directory access is not included.</small></div></div>
-      <div className={setupComplete ? "complete" : "current"}>
-        <span>{setupComplete ? <Check /> : "2"}</span>
+      <ConnectionSetupStep number={2} state={grantStep?.state ?? (setupComplete ? "complete" : "current")}>
         <div>
           <strong>2. Create Denali’s tenant identity and select subscriptions</strong>
           <small>The reviewable Cloud Shell script creates—or confirms—Denali’s tenant-local enterprise application, then enumerates enabled subscriptions and assigns Reader only to those you select. It requests no Microsoft Graph permissions and stores no Azure user token.</small>
@@ -4327,16 +4490,20 @@ function AzureConnectionDetail({ connection, busy, launch, completionCode, onCom
             </div>
             <div className="connection-setup-card">
               <div className="connection-setup-card-head"><span>Step 3</span><div><strong>Paste the completion code</strong><small>Cloud Shell prints this code after creating the tenant identity and assigning Reader.</small></div></div>
-              <textarea className="connection-completion-code" aria-label="Azure setup completion code" disabled={!canWrite || completing} value={completionCode} onChange={(event) => onCompletionCode(event.target.value)} placeholder="DENALI_SETUP_COMPLETE=…" spellCheck={false} />
+              <textarea className="connection-completion-code" aria-label="Azure setup completion code" disabled={!canWrite || submitting} value={completionCode} onChange={(event) => onCompletionCode(event.target.value)} placeholder="DENALI_SETUP_COMPLETE=…" spellCheck={false} />
               <div className="connection-completion-actions"><small>Denali verifies its tenant-local identity before accepting the selected subscriptions. New Reader assignments can take several minutes to propagate.</small><ConnectionActionButton className={`primary-action ${completing ? "is-loading" : ""}`} type="button" aria-busy={completing} disabled={completing || !completionCode.trim()} onClick={onComplete}>{completing && <RefreshCw className="spin" />}{completing ? "Verifying Azure access…" : "Complete setup and validate"}</ConnectionActionButton></div>
             </div>
           </div>}
           {!connection.setup_capabilities.azure_cloud_shell && <small className="launch-unavailable">Cloud Shell setup requires Denali’s multi-tenant Azure application and private onboarding-script publisher.</small>}
           {setupComplete && <div className="azure-subscriptions"><strong>{subscriptions.length} selected subscription{subscriptions.length === 1 ? "" : "s"}</strong>{subscriptions.map((subscription) => <code key={subscription.id}>{subscription.name} · {subscription.id}</code>)}</div>}
         </div>
-      </div>
-      <div className={validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending"}><span>{connection.health_state === "healthy" ? <Check /> : "3"}</span><div><strong>3. Validate every selected subscription</strong><small>Denali binds the customer tenant and each exact subscription first, then validates every declared subscription-wide plane independently.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Azure…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div></div>
-      <div className={collecting ? "current" : collectionStatus.complete ? "complete" : collectionStatus.hasResults ? "attention" : "pending"}><span>{collectionStatus.complete ? <Check /> : "4"}</span><div><strong>4. Collect declared Azure evidence</strong><small>Read the selected Azure control-plane evidence and opt-in Foundry runtime metadata without storing app-setting values, prompts, responses, or caller identities. Each selected collection plane has its own result.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={collecting || validating || !connectionActionAvailable(connection, "collect")} onClick={onCollect}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting Azure evidence…" : collectionStatus.hasResults ? "Collect evidence again" : "Collect Azure evidence"}</ConnectionActionButton>}{collection && <small className="validation-progress-note">Deployment evidence: {collection.subscription_count - collection.failed_count - collection.partial_count} complete · {collection.partial_count} partial · {collection.failed_count} failed · finished {formatTime(collection.completed_at)}</small>}{runtimeCollection && connection.declared_scopes.includes("azure.agent_runtime_activity") && <small className="validation-progress-note">Foundry runtime: {runtimeCollection.state} · {runtimeCollection.activities ?? 0} activity events · finished {formatTime(runtimeCollection.completed_at)}</small>}</div></div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={3} state={validationStep?.state ?? (validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending")}>
+        <div><strong>3. Validate every selected subscription</strong><small>Denali binds the customer tenant and each exact subscription first, then validates every declared subscription-wide plane independently.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Azure…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={4} state={collectionStep?.state ?? (collectionStatus.complete ? "complete" : collectionStatus.hasResults ? "attention" : "pending")}>
+        <div><strong>4. Collect declared Azure evidence</strong><small>Read the selected Azure control-plane evidence and opt-in Foundry runtime metadata without storing app-setting values, prompts, responses, or caller identities. Each selected collection plane has its own result.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={collecting || validating || !connectionActionAvailable(connection, "collect")} onClick={onCollect}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting Azure evidence…" : collectionStatus.hasResults ? "Collect evidence again" : "Collect Azure evidence"}</ConnectionActionButton>}{collection && <small className="validation-progress-note">Deployment evidence: {collection.subscription_count - collection.failed_count - collection.partial_count} complete · {collection.partial_count} partial · {collection.failed_count} failed · finished {formatTime(collection.completed_at)}</small>}{runtimeCollection && connection.declared_scopes.includes("azure.agent_runtime_activity") && <small className="validation-progress-note">Foundry runtime: {runtimeCollection.state} · {runtimeCollection.activities ?? 0} activity events · finished {formatTime(runtimeCollection.completed_at)}</small>}</div>
+      </ConnectionSetupStep>
     </div>
     <div className="connection-section"><h4>Validation coverage</h4>{validation ? <><div className={`validation-summary ${validation.health_state}`}><strong>{validation.summary}</strong><small>Checked {formatTime(validation.completed_at)} · observed subscriptions {validation.account_id_observed ?? "not established"}</small></div><div className="validation-grid">{validation.results.map((result) => <div key={`${result.subscription_id}:${result.plane}`} className={result.state}><span>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{result.label}</strong><small>{result.subscription_name ?? result.subscription_id} · all resource locations</small><p>{result.detail}</p></div></div>)}</div></> : <div className="connection-unknown"><CircleHelp /><span><strong>Not validated</strong><small>Run the Cloud Shell setup, select subscriptions, and paste its completion code first.</small></span></div>}</div>
     <details className="connection-permissions"><summary>Review {permissions.length || 2} declared Azure permissions</summary><div>{(permissions.length ? permissions : ["Microsoft.Resources/subscriptions/read", "Microsoft.Authorization/roleAssignments/read"]).map((permission) => <code key={permission}>{permission}</code>)}</div><p>The customer grants Azure Reader only at selected subscription scopes. This does not grant Microsoft Graph/Entra directory reads, data-plane access, secret access, prompt access, response access, or remediation.</p></details>
@@ -4345,10 +4512,11 @@ function AzureConnectionDetail({ connection, busy, launch, completionCode, onCom
 }
 
 function GcpConnectionDetail({ connection, busy, launch, completionCode, onCompletionCode, onPrepare, onComplete, onCollect, onValidate, onDisable, onDelete }: { connection: Connection; busy: string | null; launch?: GcpSetupLaunch; completionCode: string; onCompletionCode: (value: string) => void; onPrepare: () => void; onComplete: () => void; onCollect: () => void; onValidate: () => void; onDisable: () => void; onDelete: () => void }) {
-  const canWrite = useContext(ConnectionActionContext);
+  const { canWrite, submitting } = useContext(ConnectionActionContext);
   const validation = connection.last_validation;
   const projects = connection.configuration.projects ?? [];
   const setupComplete = projects.length > 0;
+  const [grantStep, validationStep, collectionStep] = getConnectionProgress(connection, busy)?.steps ?? [];
   const preparing = busy === `launch:${connection.id}`;
   const completing = busy === `complete:${connection.id}`;
   const validating = connection.validation_state === "running" || busy === `validate:${connection.id}` || completing;
@@ -4357,11 +4525,10 @@ function GcpConnectionDetail({ connection, busy, launch, completionCode, onCompl
   const credential = connection.credential_reference.type === "gcp_service_account" ? connection.credential_reference : null;
   const permissions = [...new Set(connection.coverage_plan.flatMap((item) => item.permissions))].sort();
   return <section className="panel connection-detail">
-    <div className="connection-detail-head"><div><span>GOOGLE CLOUD</span><h3>{connection.display_name}</h3><code>{credential?.principal_email}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>GOOGLE CLOUD</span><h3>{connection.display_name}</h3><code>{credential?.principal_email}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <div className="setup-progress">
       <div className="complete"><span><Check /></span><div><strong>1. Connection plan created</strong><small>A unique keyless Denali service account, declared scopes, and customer-controlled project-selection boundary are recorded. No customer key or user token is requested.</small></div></div>
-      <div className={setupComplete ? "complete" : "current"}>
-        <span>{setupComplete ? <Check /> : "2"}</span>
+      <ConnectionSetupStep number={2} state={grantStep?.state ?? (setupComplete ? "complete" : "current")}>
         <div>
           <strong>2. Select projects and grant bounded read access</strong>
           <small>Google Cloud Shell enumerates active projects visible to your signed-in identity. Cloud Asset Viewer and Logs Viewer are granted only to projects you select; every resource location inside them remains in scope.</small>
@@ -4376,16 +4543,20 @@ function GcpConnectionDetail({ connection, busy, launch, completionCode, onCompl
             </div>
             <div className="connection-setup-card">
               <div className="connection-setup-card-head"><span>Step 3</span><div><strong>Paste the completion code</strong><small>Cloud Shell prints this code after you select projects and approve their read-only access.</small></div></div>
-              <textarea className="connection-completion-code" aria-label="Google Cloud setup completion code" disabled={!canWrite || completing} value={completionCode} onChange={(event) => onCompletionCode(event.target.value)} placeholder="DENALI_GCP_SETUP_COMPLETE=…" spellCheck={false} />
+              <textarea className="connection-completion-code" aria-label="Google Cloud setup completion code" disabled={!canWrite || submitting} value={completionCode} onChange={(event) => onCompletionCode(event.target.value)} placeholder="DENALI_GCP_SETUP_COMPLETE=…" spellCheck={false} />
               <div className="connection-completion-actions"><small>New Google Cloud IAM bindings can take several minutes to propagate. Denali retries before recording a partial result.</small><ConnectionActionButton className={`primary-action ${completing ? "is-loading" : ""}`} type="button" aria-busy={completing} disabled={completing || !completionCode.trim()} onClick={onComplete}>{completing && <RefreshCw className="spin" />}{completing ? "Waiting for IAM propagation…" : "Complete setup and validate"}</ConnectionActionButton></div>
             </div>
           </div>}
           {!connection.setup_capabilities.gcp_cloud_shell && <small className="launch-unavailable">Cloud Shell setup requires Denali’s Google Cloud service account and private onboarding-script publisher.</small>}
           {setupComplete && <div className="azure-subscriptions"><strong>{projects.length} selected project{projects.length === 1 ? "" : "s"}</strong>{projects.map((project) => <code key={project.id}>{project.name} · {project.id} · {project.number}</code>)}</div>}
         </div>
-      </div>
-      <div className={validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending"}><span>{connection.health_state === "healthy" ? <Check /> : "3"}</span><div><strong>3. Validate every selected project</strong><small>Denali binds each exact project ID and immutable project number first, then validates every declared project-wide plane independently.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Google Cloud…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div></div>
-      <div className={collection ? (collection.state === "complete" ? "complete" : "attention") : "pending"}><span>{collection?.state === "complete" ? <Check /> : "4"}</span><div><strong>4. Collect declared Google Cloud evidence</strong><small>Read selected Vertex AI, Agent Builder, Dialogflow, audit activity, and deployment planes through bounded Google Cloud APIs without storing environment values, prompts, or responses.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={collecting || validating || !connectionActionAvailable(connection, "collect")} onClick={onCollect}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting Google Cloud evidence…" : collection ? "Collect evidence again" : "Collect Google Cloud evidence"}</ConnectionActionButton>}{collection && <small className="validation-progress-note">{collection.project_count - collection.failed_count - collection.partial_count} complete · {collection.partial_count} partial · {collection.failed_count} failed · finished {formatTime(collection.completed_at)}</small>}</div></div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={3} state={validationStep?.state ?? (validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending")}>
+        <div><strong>3. Validate every selected project</strong><small>Denali binds each exact project ID and immutable project number first, then validates every declared project-wide plane independently.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating Google Cloud…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={4} state={collectionStep?.state ?? (collection ? (collection.state === "complete" ? "complete" : "attention") : "pending")}>
+        <div><strong>4. Collect declared Google Cloud evidence</strong><small>Read selected Vertex AI, Agent Builder, Dialogflow, audit activity, and deployment planes through bounded Google Cloud APIs without storing environment values, prompts, or responses.</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={collecting || validating || !connectionActionAvailable(connection, "collect")} onClick={onCollect}><CloudCog className={collecting ? "spin" : undefined} />{collecting ? "Collecting Google Cloud evidence…" : collection ? "Collect evidence again" : "Collect Google Cloud evidence"}</ConnectionActionButton>}{collection && <small className="validation-progress-note">{collection.project_count - collection.failed_count - collection.partial_count} complete · {collection.partial_count} partial · {collection.failed_count} failed · finished {formatTime(collection.completed_at)}</small>}</div>
+      </ConnectionSetupStep>
     </div>
     <div className="connection-section"><h4>Validation coverage</h4>{validation ? <><div className={`validation-summary ${validation.health_state}`}><strong>{validation.summary}</strong><small>Checked {formatTime(validation.completed_at)} · observed projects {validation.account_id_observed ?? "not established"}</small></div><div className="validation-grid">{validation.results.map((result) => <div key={`${result.project_id}:${result.plane}`} className={result.state}><span>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{result.label}</strong><small>{result.project_name ?? result.project_id} · all resource locations</small><p>{result.detail}</p></div></div>)}</div></> : <div className="connection-unknown"><CircleHelp /><span><strong>Not validated</strong><small>Select projects in Cloud Shell and paste its completion code first.</small></span></div>}</div>
     <details className="connection-permissions"><summary>Review {permissions.length || 2} declared Google Cloud permissions</summary><div>{(permissions.length ? permissions : ["cloudasset.assets.searchAllResources", "logging.logEntries.list"]).map((permission) => <code key={permission}>{permission}</code>)}</div><p>The customer grants Cloud Asset Viewer and Logs Viewer only on selected projects. This does not grant writes, service-account key access, prompt or response contents, or remediation.</p></details>
@@ -4394,24 +4565,41 @@ function GcpConnectionDetail({ connection, busy, launch, completionCode, onCompl
 }
 
 function AzureReposConnectionDetail({ connection, busy, onPrepare, onComplete, onCollect, onValidate, onDisable, onDelete }: { connection: Connection; busy: string | null; onPrepare: () => void; onComplete: (repositoryIds: string[]) => void; onCollect: () => void; onValidate: () => void; onDisable: () => void; onDelete: () => void }) {
-  const canWrite = useContext(ConnectionActionContext);
+  const { canWrite, submitting } = useContext(ConnectionActionContext);
   const candidates = connection.configuration.repository_candidates ?? [];
   const repositories = connection.configuration.repositories ?? [];
   const candidateKey = candidates.map((item) => String(item.id)).join(",");
   const [selectedIds, setSelectedIds] = useState<string[]>(() => candidates.map((item) => String(item.id)));
   useEffect(() => setSelectedIds(candidateKey ? candidateKey.split(",") : []), [connection.id, candidateKey]);
   const setupComplete = repositories.length > 0;
+  const [grantStep, validationStep, collectionStep] = getConnectionProgress(connection, busy)?.steps ?? [];
   const selectionPending = connection.configuration.onboarding?.status === "selection_pending" && candidates.length > 0;
   const completing = busy === `complete:${connection.id}`;
   const validating = connection.validation_state === "running" || busy === `validate:${connection.id}`;
+  const collecting = connection.source_collection_state === "running" || busy === `collect:${connection.id}`;
+  const collectionComplete = connectionCollectionStatus(connection).complete;
   return <section className="panel connection-detail">
-    <div className="connection-detail-head"><div><span>AZURE REPOS</span><h3>{connection.display_name}</h3><code>dev.azure.com/{connection.configuration.organization}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>AZURE REPOS</span><h3>{connection.display_name}</h3><code>dev.azure.com/{connection.configuration.organization}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <div className="setup-progress">
       <div className="complete"><span><Check /></span><div><strong>1. Connection plan created</strong><small>The Microsoft Entra tenant, Azure DevOps organization, and read-only vso.code boundary are recorded.</small></div></div>
-      <div className={selectionPending || setupComplete ? "complete" : "current"}><span>{selectionPending || setupComplete ? <Check /> : "2"}</span><div><strong>2. Prove Azure DevOps access</strong><small>Sign in with a user who can see this organization. Denali lists repository metadata, then immediately discards the delegated token.</small><ConnectionActionButton className="primary-action" aria-busy={busy === `launch:${connection.id}`} disabled={busy === `launch:${connection.id}` || !connection.setup_capabilities.azure_repos_oauth} onClick={onPrepare}>{busy === `launch:${connection.id}` ? <RefreshCw className="spin" /> : <ExternalLink />}{busy === `launch:${connection.id}` ? "Opening Microsoft…" : "Authorize with Microsoft"}</ConnectionActionButton></div></div>
-      <div className={setupComplete ? "complete" : selectionPending ? "current" : "pending"}><span>{setupComplete ? <Check /> : "3"}</span><div><strong>3. Select exact repositories</strong><small>Add Denali’s enterprise application as a Basic Azure DevOps user, grant read access only to the intended projects or repositories, then choose the exact retained boundary.</small>{selectionPending && <fieldset className="azure-subscriptions connection-selection-fieldset" disabled={!canWrite || completing}><legend className="sr-only">Select exact Azure Repos repositories</legend><strong>{candidates.length} authorized repositories</strong>{candidates.map((repository) => <label key={String(repository.id)}><input type="checkbox" checked={selectedIds.includes(String(repository.id))} onChange={() => setSelectedIds((current) => current.includes(String(repository.id)) ? current.filter((id) => id !== String(repository.id)) : [...current, String(repository.id)])} /><span>{repository.full_name}</span></label>)}<ConnectionActionButton className="primary-action" type="button" aria-busy={completing} disabled={selectedIds.length === 0 || completing} onClick={() => onComplete(selectedIds)}>{completing && <RefreshCw className="spin" />}{completing ? "Verifying app access…" : "Save and verify selection"}</ConnectionActionButton>{completing && <small className="connection-field-lock-note">Repository selection is locked while Denali verifies the app identity.</small>}</fieldset>}{setupComplete && <div className="azure-subscriptions"><strong>{repositories.length} exact repositor{repositories.length === 1 ? "y" : "ies"}</strong>{repositories.map((repository) => <code key={String(repository.id)}>{repository.full_name} · {repository.id}</code>)}</div>}</div></div>
-      <div className={connection.last_validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending"}><span>{connection.health_state === "healthy" ? <Check /> : "4"}</span><div><strong>4. Validate app-only read access</strong><small>Denali rebinds repository and project UUIDs, then validates metadata and the default revision independently.</small>{setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating…" : "Validate again"}</ConnectionActionButton>}</div></div>
-      <div className={connection.last_source_collection ? (connection.last_source_collection.state === "complete" ? "complete" : "attention") : "pending"}><span>{connection.last_source_collection?.state === "complete" ? <Check /> : "5"}</span><div><strong>5. Collect source and correlate</strong><small>Each default branch is resolved to an immutable commit. Bounded files are analyzed transiently for inventory, posture, and exact code-to-cloud evidence.</small>{setupComplete && <ConnectionActionButton className="primary-action" disabled={connection.source_collection_state === "running" || validating} onClick={onCollect}><GitBranch />{connection.source_collection_state === "running" ? "Collecting…" : "Collect source & correlate"}</ConnectionActionButton>}</div></div>
+      <ConnectionSetupStep number={2} state={grantStep?.state ?? (selectionPending || setupComplete ? "complete" : "current")}>
+        <div><strong>2. Prove Azure DevOps access</strong><small>Sign in with a user who can see this organization. Denali lists repository metadata, then immediately discards the delegated token.</small><ConnectionActionButton className="primary-action" aria-busy={busy === `launch:${connection.id}`} disabled={busy === `launch:${connection.id}` || !connection.setup_capabilities.azure_repos_oauth} onClick={onPrepare}>{busy === `launch:${connection.id}` ? <RefreshCw className="spin" /> : <ExternalLink />}{busy === `launch:${connection.id}` ? "Opening Microsoft…" : "Authorize with Microsoft"}</ConnectionActionButton></div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={3} state={grantStep ? (grantStep.state === "complete" ? "complete" : "pending") : (setupComplete ? "complete" : selectionPending ? "current" : "pending")}>
+        <div><strong>3. Select exact repositories</strong><small>Add Denali’s enterprise application as a Basic Azure DevOps user, grant read access only to the intended projects or repositories, then choose the exact retained boundary.</small>{selectionPending && <fieldset className="azure-subscriptions connection-selection-fieldset" disabled={!canWrite || submitting}><legend className="sr-only">Select exact Azure Repos repositories</legend><strong>{candidates.length} authorized repositories</strong>{candidates.map((repository) => <label key={String(repository.id)}><input type="checkbox" checked={selectedIds.includes(String(repository.id))} onChange={() => setSelectedIds((current) => current.includes(String(repository.id)) ? current.filter((id) => id !== String(repository.id)) : [...current, String(repository.id)])} /><span>{repository.full_name}</span></label>)}<ConnectionActionButton className="primary-action" type="button" aria-busy={completing} disabled={selectedIds.length === 0 || completing} onClick={() => onComplete(selectedIds)}>{completing && <RefreshCw className="spin" />}{completing ? "Verifying app access…" : "Save and verify selection"}</ConnectionActionButton>{completing && <small className="connection-field-lock-note">Repository selection is locked while Denali verifies the app identity.</small>}</fieldset>}{setupComplete && <div className="azure-subscriptions"><strong>{repositories.length} exact repositor{repositories.length === 1 ? "y" : "ies"}</strong>{repositories.map((repository) => <code key={String(repository.id)}>{repository.full_name} · {repository.id}</code>)}</div>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={4} state={validationStep?.state ?? (connection.last_validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending")}>
+        <div><strong>4. Validate app-only read access</strong><small>Denali rebinds repository and project UUIDs, then validates metadata and the default revision independently.</small>{setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || collecting || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating…" : "Validate again"}</ConnectionActionButton>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={5} state={collectionStep?.state ?? (collectionComplete ? "complete" : connection.last_source_collection ? "attention" : "pending")}>
+        <div>
+          <strong>5. Collect source and correlate</strong>
+          <small>Each default branch is resolved to an immutable commit. Bounded files are analyzed transiently for inventory, posture, and exact code-to-cloud evidence.</small>
+          {setupComplete && <ConnectionActionButton className="primary-action" aria-busy={collecting} disabled={collecting || validating || !connectionActionAvailable(connection, "collect")} onClick={onCollect}>
+            {collecting ? <RefreshCw className="spin" aria-hidden="true" /> : <GitBranch />}{collecting ? "Collecting…" : "Collect source & correlate"}
+          </ConnectionActionButton>}
+        </div>
+      </ConnectionSetupStep>
     </div>
     <div className="connection-section"><h4>Validation coverage</h4>{connection.last_validation ? <><div className={`validation-summary ${connection.last_validation.health_state}`}><strong>{connection.last_validation.summary}</strong><small>Checked {formatTime(connection.last_validation.completed_at)} · observed organization {connection.last_validation.account_id_observed ?? "not established"}</small></div><div className="validation-grid">{connection.last_validation.results.map((result) => <div key={`${result.repository_id}:${result.plane}`} className={result.state}><span>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{result.label}</strong><small>{result.repository_full_name}</small><p>{result.detail}</p></div></div>)}</div></> : <div className="connection-unknown"><CircleHelp /><span><strong>Not validated</strong><small>Authorize, select repositories, and verify Denali’s app access first.</small></span></div>}</div>
     <ConnectionCollectionResults connection={connection} />
@@ -4421,11 +4609,12 @@ function AzureReposConnectionDetail({ connection, busy, onPrepare, onComplete, o
 }
 
 function GitHubConnectionDetail({ connection, busy, navigation, onPrepare, onCollect, onValidate, onDisable, onDelete }: { connection: Connection; busy: string | null; navigation: FilterNavigation; onPrepare: () => void; onCollect: (retryOf?: string) => void; onValidate: () => void; onDisable: () => void; onDelete: () => void }) {
-  const canWrite = useContext(ConnectionActionContext);
+  const { canWrite, submitting } = useContext(ConnectionActionContext);
   const validation = connection.last_validation;
   const presentation = githubConnectionPresentation(connection.credential_reference.type);
   const repositories = connection.configuration.repositories ?? [];
   const setupComplete = repositories.length > 0;
+  const [grantStep, validationStep, collectionStep] = getConnectionProgress(connection, busy)?.steps ?? [];
   const preparing = busy === `launch:${connection.id}`;
   const validating = connection.validation_state === "running" || busy === `validate:${connection.id}`;
   const credential = ["github_app_installation", "platform_shared_github"].includes(connection.credential_reference.type) ? connection.credential_reference as { installation_id?: number; app_slug?: string } : null;
@@ -4476,12 +4665,15 @@ function GitHubConnectionDetail({ connection, busy, navigation, onPrepare, onCol
   const sourceProgress = githubSourceCollectionProgress(connection);
   const collectionComplete = connectionCollectionStatus(connection).complete;
   return <section className="panel connection-detail">
-    <div className="connection-detail-head"><div><span>GITHUB</span><h3>{connection.display_name}</h3><code>{connection.configuration.account_login ? `${connection.configuration.account_type ?? "Account"} ${connection.configuration.account_login}` : credential ? `GitHub App ${credential.app_slug}` : "GitHub App"}</code></div><ConnectionHealth connection={connection} /></div>
+    <div className="connection-detail-head"><div><span>GITHUB</span><h3>{connection.display_name}</h3><code>{connection.configuration.account_login ? `${connection.configuration.account_type ?? "Account"} ${connection.configuration.account_login}` : credential ? `GitHub App ${credential.app_slug}` : "GitHub App"}</code></div><ConnectionHealth connection={connection} busy={busy} /></div>
     <div className="setup-progress">
       <div className="complete"><span><Check /></span><div><strong>{presentation.planTitle}</strong><small>{presentation.planDetail}</small></div></div>
-      <GitHubSetupStep credentialType={connection.credential_reference.type} setupComplete={setupComplete} preparing={preparing} canLaunch={canWrite && connection.setup_capabilities.github_app} onPrepare={onPrepare}>{setupComplete && <div className="azure-subscriptions github-saved-repositories" role="region" aria-label="Saved GitHub repositories" tabIndex={0}><strong>{repositories.length} exact repositor{repositories.length === 1 ? "y" : "ies"}</strong>{repositories.map((repository) => <code key={repository.id}>{repository.full_name} · ID {repository.id}{repository.private ? " · private" : " · public"}</code>)}{connection.configuration.installation_repository_selection === "all" && <small>{presentation.allRepositoriesDetail}</small>}</div>}</GitHubSetupStep>
-      <div className={validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending"}><span>{connection.health_state === "healthy" ? <Check /> : "3"}</span><div><strong>3. Validate every exact repository</strong><small>{presentation.validationDetail}</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating GitHub…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}{validating && <small className="validation-progress-note">Validation continues in the background. This page refreshes automatically when every repository is complete.</small>}</div></div>
-      <div className={collecting ? "current" : collection ? (collectionComplete ? "complete" : "attention") : "pending"}><span>{!collecting && collectionComplete ? <Check /> : "4"}</span><div className="github-collection-content"><strong>4. Collect source and correlate</strong><small>Denali resolves each default branch to an immutable commit, downloads only bounded analysis inputs with a repository-scoped token, and joins literal deployment identifiers to independently observed cloud workloads.</small>
+      <GitHubSetupStep credentialType={connection.credential_reference.type} setupComplete={grantStep ? grantStep.state === "complete" : setupComplete} preparing={preparing} canLaunch={canWrite && !submitting && connection.setup_capabilities.github_app} onPrepare={onPrepare}>{setupComplete && <div className="azure-subscriptions github-saved-repositories" role="region" aria-label="Saved GitHub repositories" tabIndex={0}><strong>{repositories.length} exact repositor{repositories.length === 1 ? "y" : "ies"}</strong>{repositories.map((repository) => <code key={repository.id}>{repository.full_name} · ID {repository.id}{repository.private ? " · private" : " · public"}</code>)}{connection.configuration.installation_repository_selection === "all" && <small>{presentation.allRepositoriesDetail}</small>}</div>}</GitHubSetupStep>
+      <ConnectionSetupStep number={3} state={validationStep?.state ?? (validation ? (connection.health_state === "healthy" ? "complete" : "attention") : "pending")}>
+        <div><strong>3. Validate every exact repository</strong><small>{presentation.validationDetail}</small>{connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton className="primary-action" disabled={validating || !connectionActionAvailable(connection, "validate")} onClick={onValidate}><RefreshCw className={validating ? "spin" : undefined} />{validating ? "Validating GitHub…" : validation ? "Validate again" : "Validate connection"}</ConnectionActionButton>}{validating && <small className="validation-progress-note">Validation continues in the background. This page refreshes automatically when every repository is complete.</small>}</div>
+      </ConnectionSetupStep>
+      <ConnectionSetupStep number={4} state={collectionStep?.state ?? (collection ? (collectionComplete ? "complete" : "attention") : "pending")}>
+        <div className="github-collection-content"><strong>4. Collect source and correlate</strong><small>Denali resolves each default branch to an immutable commit, downloads only bounded analysis inputs with a repository-scoped token, and joins literal deployment identifiers to independently observed cloud workloads.</small>
         {(retryAvailable || (connection.lifecycle_state === "active" && setupComplete)) && <div className="github-collection-actions" role="group" aria-label="GitHub source collection actions" aria-busy={collecting}>
           {retryAvailable && <ConnectionActionButton type="button" className="primary-action" aria-describedby={retryHintId} disabled={collecting || validating || !connectionActionAvailable(connection, "collect")} onClick={() => onCollect(collection!.job_id)}><RefreshCw aria-hidden="true" />Retry incomplete repositories only</ConnectionActionButton>}
           {connection.lifecycle_state === "active" && setupComplete && <ConnectionActionButton type="button" className={retryAvailable ? "secondary-action" : "primary-action"} aria-busy={collecting} disabled={collecting || validating || !connectionActionAvailable(connection, "collect")} onClick={() => onCollect()}>{collecting ? <RefreshCw className="spin" aria-hidden="true" /> : <GitBranch aria-hidden="true" />}{collecting ? sourceProgress?.waiting ? "Waiting for GitHub quota…" : "Collecting and correlating…" : collection ? "Collect and correlate again" : "Collect source & correlate"}</ConnectionActionButton>}
@@ -4489,7 +4681,8 @@ function GitHubConnectionDetail({ connection, busy, navigation, onPrepare, onCol
         {retryAvailable && <small className="github-collection-hint" id={retryHintId}>Retry targets {incompleteCount} incomplete {incompleteCount === 1 ? "repository" : "repositories"}; completed results keep their original timestamps. Collect and correlate again re-reads all saved repositories. File and parser limits may still leave partial coverage.</small>}
         {collecting && <div className="validation-progress-note github-collection-progress" aria-label="GitHub source collection progress" role="status" aria-live="polite" aria-atomic="true"><strong>{sourceProgress?.summary ?? "Starting resumable source collection"}</strong><p>{sourceProgress?.detail ?? "Denali is preparing the first batch. Collection continues in the background; no new collection is needed."}</p>{sourceProgress && <p>{sourceProgress.complete} complete · {sourceProgress.partial} partial · {sourceProgress.failed} failed so far. Access health is separate from source coverage.</p>}{connection.source_collection_progress?.job_id && <small>Collection run <code>{connection.source_collection_progress.job_id}</code></small>}{sourceProgress?.updatedAt && <small>Progress updated <time dateTime={sourceProgress.updatedAt}>{formatTime(sourceProgress.updatedAt)}</time></small>}</div>}
         {collection && (collecting ? <details className="github-collection-history" aria-label="Previous GitHub collection result"><summary>Previous run: {titleCase(collection.state)} · finished <time dateTime={collection.completed_at}>{formatTime(collection.completed_at)}</time></summary><GitHubCollectionResult collection={collection} /></details> : <div className="github-collection-result" data-state={collection.state} aria-label="GitHub collection result"><p className="github-collection-result-heading">Latest result: <span>{titleCase(collection.state)}</span> · finished <time dateTime={collection.completed_at}>{formatTime(collection.completed_at)}</time></p><GitHubCollectionResult collection={collection} /></div>)}
-      </div></div>
+        </div>
+      </ConnectionSetupStep>
     </div>
     <div className="connection-section"><h4>Validation coverage</h4>{validation ? <><div className={`validation-summary ${validation.health_state}`}><strong>{validation.summary}</strong><small>Checked {formatTime(validation.completed_at)} · observed GitHub account ID {validation.account_id_observed ?? "not established"}</small></div><div className="github-validation-overview"><div><small>Exact repositories</small><strong>{repositories.length}</strong><span>{attentionRepositories > 0 ? `${attentionRepositories} need attention` : unboundResults.length > 0 ? `${unboundResults.length} unbound result${unboundResults.length === 1 ? "" : "s"}` : "All repository boundaries checked"}</span></div><div><small>Independent plane checks</small><strong>{repositoryGroups.reduce((total, group) => total + group.results.length, 0)}</strong><span>Metadata · Contents · Actions</span></div><div className="passed"><small>Passed</small><strong>{totalPassed}</strong><span>Successful read checks</span></div><div className={totalAttention > 0 ? "attention" : "passed"}><small>Failed or unknown</small><strong>{totalAttention}</strong><span>{totalAttention > 0 ? "Expanded below" : "No unresolved checks"}</span></div></div><div className="github-validation-toolbar"><div><strong>Repository results</strong><small>Failures and unknowns are listed first. Passing repositories stay compact until expanded.</small></div><div role="group" aria-label="Filter repository validation results"><button type="button" className={effectiveFilter === "attention" ? "active" : ""} disabled={attentionRepositories === 0 && unboundResults.length === 0} onClick={() => navigation.set("validation", "attention", "attention")}>Needs attention <span>{attentionRepositories + (unboundResults.length > 0 ? 1 : 0)}</span></button><button type="button" className={effectiveFilter === "all" ? "active" : ""} onClick={() => navigation.set("validation", "all", "attention")}>All <span>{repositoryGroups.length + (unboundResults.length > 0 ? 1 : 0)}</span></button><button type="button" className={effectiveFilter === "passed" ? "active" : ""} disabled={passingRepositories === 0} onClick={() => navigation.set("validation", "passed", "attention")}>Passing <span>{passingRepositories}</span></button></div></div>{effectiveFilter !== "passed" && unboundResults.length > 0 && <details className="github-repository-validation attention" open><summary><span className="github-repository-state"><CircleAlert /></span><span><strong>Unbound validation results</strong><small>These results do not match a repository in the recorded exact boundary.</small></span><span className="github-plane-statuses" /><span className="github-repository-counts"><b>{unboundResults.length} unknown</b></span></summary><div className="github-plane-results">{unboundResults.map((result, index) => <GitHubValidationResult key={`${result.repository_id ?? "unbound"}:${result.plane}:${index}`} result={result} />)}</div></details>}<div className="github-repository-validations">{visibleGroups.map((group) => <details className={`github-repository-validation ${group.attention > 0 ? "attention" : "passed"}`} key={group.repository.id} open={group.attention > 0}><summary><span className="github-repository-state">{group.attention > 0 ? <CircleAlert /> : <CircleCheck />}</span><span><strong>{group.repository.full_name}</strong><small><code>Repository ID {group.repository.id}</code><code>Node ID {group.repository.node_id}</code></small></span><span className="github-plane-statuses">{group.results.map((result) => <i className={result.state} key={result.plane} title={`${result.label}: ${titleCase(result.state)}`}>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}<em>{result.label.replace("Repository ", "")}</em></i>)}</span><span className="github-repository-counts"><b className={group.attention > 0 ? "attention" : "passed"}>{group.attention > 0 ? `${group.attention} need attention` : `${group.passed} passed`}</b><small>{group.attention > 0 ? "Details expanded" : "Details collapsed"}</small></span></summary><div className="github-plane-results">{group.results.map((result) => <GitHubValidationResult key={`${group.repository.id}:${result.plane}`} result={result} />)}</div></details>)}</div>{visibleGroups.length === 0 && <div className="connection-unknown"><CircleHelp /><span><strong>No repositories match this filter</strong><small>Choose another result filter to inspect the recorded repository boundary.</small></span></div>}</> : <div className="connection-unknown"><CircleHelp /><span><strong>Not validated</strong><small>{presentation.notValidatedDetail}</small></span></div>}</div>
     <details className="connection-permissions"><summary>Review {permissions.length || 3} declared GitHub permissions</summary><div>{(permissions.length ? permissions : ["metadata:read", "contents:read", "actions:read"]).map((permission) => <code key={permission}>{permission}</code>)}</div><p>This slice cannot write source, dispatch workflows, read Actions secrets, administer repositories, receive webhooks, or access repositories outside the recorded immutable IDs. Branch-protection posture is not claimed.</p></details>
@@ -4512,20 +4705,33 @@ function GitHubValidationResult({ result }: { result: ConnectionValidationResult
   return <div className={result.state}><span>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{result.label}</strong><small>{titleCase(result.state)} · {titleCase(result.plane)}</small><p>{result.detail}</p></div></div>;
 }
 
-function Sources({ coverage }: { coverage: Coverage[] }) {
+function Sources({ coverage, connections }: { coverage: Coverage[]; connections: Connection[] }) {
+  const byId = new Map(connections.map((connection) => [connection.id, connection]));
   const grouped = coverage.reduce<Map<string, Coverage[]>>((result, item) => {
     const key = `${item.connector_id}:${item.connection_id}`;
     result.set(key, [...(result.get(key) ?? []), item]);
     return result;
   }, new Map());
-  return <div className="page-stack"><section className="page-intro"><div><span className="eyebrow">COVERAGE BEFORE COUNTS</span><h2>Know exactly what each source could see.</h2><p>Denali keeps partial, failed, unsupported, and unknown coverage visible—never disguised as zero risk.</p></div></section><section className="source-grid">{[...grouped.entries()].map(([key, items]) => {
-    const healthy = items.every((item) => item.state === "complete");
+  return <div className="page-stack"><section className="page-intro"><div><h2>Sources and coverage</h2><p>Check collection scope and gaps for each source before interpreting results.</p></div></section><section className="source-grid">{!grouped.size && <div className="panel overview-empty"><Waypoints /><strong>No collection results yet</strong><span>Review your connections and collect evidence to see source coverage.</span></div>}{[...grouped.entries()].map(([key, items]) => {
+    const connection = byId.get(items[0].connection_id);
+    const complete = items.every((item) => item.state === "complete");
     const scopes = [...new Set(items.map((item) => item.scope))];
     const latestCollection = items.reduce((latest, item) => item.collected_at > latest ? item.collected_at : latest, items[0].collected_at);
     const fixtureSource = items[0].connector_id === "denali.demo" || items[0].connector_id.startsWith("denali.demo.");
-    const HealthIcon = healthy ? CircleCheck : CircleAlert;
+    const HealthIcon = complete ? CircleCheck : CircleAlert;
     return <div className="panel source-card" key={key}>
-      <div className="source-card-head"><span className="connector-icon"><Waypoints /></span><div><span>CONNECTOR</span><h3>{items[0].connector_id}</h3><p>{items[0].connection_id}</p></div><span className={`source-health ${healthy ? "healthy" : "attention"}`}><HealthIcon /> {healthy ? "Healthy" : "Needs attention"}</span></div>
+      <div className="source-card-head">
+        {connection ? <ConnectionProviderIcon provider={connection.provider} /> : <span className="connector-icon"><Waypoints /></span>}
+        <div>
+          <span>{connection ? CONNECTION_PROVIDER_LABELS[connection.provider] : "Connector"}</span>
+          <h3>{connection?.display_name ?? items[0].connector_id}</h3>
+          {connection && <p>{items[0].connector_id}</p>}
+          <p>{items[0].connection_id}</p>
+        </div>
+        <span className={complete ? "source-health healthy" : "source-health attention"}>
+          <HealthIcon /> {complete ? "Complete" : "Incomplete"}
+        </span>
+      </div>
       <div className="source-meta"><span><Clock3 />Last collection <strong>{formatTime(latestCollection)}</strong></span><span><Fingerprint />{scopes.length === 1 ? "Scope" : "Scopes"} <strong>{scopes.length === 1 ? scopes[0] : `${scopes.length} declared scopes`}</strong></span></div>
       <div className="source-planes"><h4>Declared collection planes</h4>{items.map((item) => <CoverageRow key={`${item.plane}-${item.scope}`} item={item} />)}</div>
       {fixtureSource && <div className="fixture-banner"><CircleHelp /><span><strong>Transparent fixture source</strong>This connector exists only to exercise the local product experience.</span></div>}
@@ -4579,16 +4785,16 @@ function ResourceDrawer({
 
   const itemMeta = detail ? meta(detail.kind) : FALLBACK_META;
   const Icon = itemMeta.icon;
-  return <div className="drawer-layer"><button className="drawer-scrim" onClick={onClose} aria-label="Close resource detail" /><aside className="resource-drawer" aria-label="Resource detail">
-    {!detail && !error ? <LoadingState compact /> : error ? <ErrorState message={error} /> : detail && <>
-      <div className="drawer-header"><button className="drawer-close" onClick={onClose}><X /></button><span className={`asset-icon large ${itemMeta.color}`}><Icon /></span><div><span>{itemMeta.label}</span><h2>{detail.assertions[0]?.display_name ?? shortKey(detail.natural_key)}</h2><p>{detail.natural_key}</p></div><span className={`lifecycle-badge ${detail.lifecycle_state}`}><span />{titleCase(detail.lifecycle_state)}</span></div>
+  return <DetailDrawer className="resource-drawer" label="Resource detail" onClose={onClose}>
+    {!detail && !error ? <LoadingState layout="drawer" label="Loading resource…" /> : error ? <ErrorState message={error} subject="resource" /> : detail && <>
+      <div className="drawer-header"><span className={`asset-icon large ${itemMeta.color}`}><Icon /></span><div><span>{itemMeta.label}</span><h2>{detail.assertions[0]?.display_name ?? shortKey(detail.natural_key)}</h2><p>{detail.natural_key}</p></div><span className={`lifecycle-badge ${detail.lifecycle_state}`}><span />{titleCase(detail.lifecycle_state)}</span></div>
       {canWrite ? <div className="drawer-actions"><span>Governance</span>{(["approved", "unreviewed", "unwanted"] as const).map((status) => <button key={status} disabled={saving} className={detail.governance_status === status ? "active" : ""} onClick={() => void updateGovernance(status)}>{status === "approved" ? <CircleCheck /> : status === "unwanted" ? <CircleAlert /> : <CircleHelp />}{titleCase(status)}</button>)}</div> : <div className="drawer-read-only"><ShieldCheck /> Governance is read-only for organization members.</div>}
       <div className="drawer-tabs">{(["overview", "relationships", "evidence"] as const).map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => onTab(item)}>{titleCase(item)}{item === "relationships" && <small>{detail.relationships.length}</small>}{item === "evidence" && <small>{detail.assertions.length}</small>}</button>)}</div>
       <div className="drawer-content">
         {tab === "overview" ? <OverviewTab detail={detail} activities={assetActivities} onOpenAsset={onOpenAsset} onOpenActivity={onOpenActivity} /> : tab === "relationships" ? <RelationshipsTab detail={detail} onOpenAsset={onOpenAsset} /> : <EvidenceTab detail={detail} />}
       </div>
     </>}
-  </aside></div>;
+  </DetailDrawer>;
 }
 
 function OverviewTab({
@@ -4717,7 +4923,15 @@ function EvidenceTab({ detail }: { detail: AssetDetail }) {
 function DetailSection({ title, children }: { title: string; children: React.ReactNode }) { return <section className="detail-section"><h3>{title}</h3>{children}</section>; }
 function Property({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) { return <div className={`property ${mono ? "mono" : ""}`}><span>{label}</span><strong>{value}</strong></div>; }
 
-function ErrorState({ message, onRetry, subject = "inventory" }: { message: string; onRetry?: () => void; subject?: string }) { return <div className="state-page"><CircleAlert /><h2>Denali could not load {subject}</h2><p>{message}</p>{onRetry && <button onClick={() => void onRetry()}><RefreshCw />Try again</button>}</div>; }
-function LoadingState({ compact = false }: { compact?: boolean }) { return <div className={`loading-state ${compact ? "compact" : ""}`}><Mountain /><span /><p>Mapping the AI system…</p></div>; }
+function ErrorState({ message, onRetry, subject }: { message: string; onRetry?: () => void; subject: string }) {
+  return (
+    <div className="state-page panel" role="alert">
+      <CircleAlert aria-hidden="true" />
+      <h2>Denali could not load {subject}</h2>
+      <p>{message}</p>
+      {onRetry && <button type="button" onClick={() => void onRetry()}><RefreshCw aria-hidden="true" />Try again</button>}
+    </div>
+  );
+}
 
 export default App;
