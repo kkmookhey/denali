@@ -99,6 +99,12 @@ _RUNTIME_EVIDENCE_SCHEMA_VERSIONS = {
     "openshell": {"1": "1"},
     "runtime_sensor": {"1": "1"},
 }
+_RUNTIME_SENSOR_AUTH_FAILURE_CODES = {
+    "invalid_signature",
+    "body_digest_mismatch",
+    "request_binding_mismatch",
+    "nonce_replay_or_window",
+}
 _RUNTIME_EVIDENCE_COUNT_FIELDS = {
     "normalized_activities",
     "normalized_assets",
@@ -5882,6 +5888,158 @@ class PostgresInventoryRepository:
             ).fetchone()
         return None if row is None else dict(row)
 
+    def record_runtime_sensor_auth_failure(
+        self, *, sensor_id: str, key_id: str, error_code: str
+    ) -> bool:
+        """Record bounded auth health only for a server-resolved active sensor/key pair."""
+
+        if error_code not in _RUNTIME_SENSOR_AUTH_FAILURE_CODES:
+            raise ValueError("runtime sensor authentication error code is unsupported")
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_sensor sensor
+                SET auth_failure_count = auth_failure_count + 1,
+                    last_auth_failure_at = now(),
+                    last_auth_failure_code = %s,
+                    updated_at = now()
+                FROM runtime_sensor_key key
+                WHERE sensor.id = %s::uuid
+                  AND key.id = %s::uuid
+                  AND key.tenant_id = sensor.tenant_id
+                  AND key.sensor_id = sensor.id
+                  AND sensor.lifecycle_state = 'active'
+                  AND key.state = 'active'
+                RETURNING sensor.id
+                """,
+                (error_code, sensor_id, key_id),
+            ).fetchone()
+        return row is not None
+
+    def rotate_runtime_sensor_key(
+        self,
+        *,
+        sensor_id: str,
+        new_key_id: str,
+        public_key: bytes,
+        tenant_id: str | None = None,
+        current_key_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Rotate one active key under either tenant-admin or current-key authority."""
+
+        if (tenant_id is None) == (current_key_id is None):
+            raise ValueError("exactly one runtime sensor rotation authority is required")
+        if not isinstance(public_key, bytes) or len(public_key) != 32:
+            raise ValueError("runtime sensor Ed25519 public key must be 32 bytes")
+        fingerprint = hashlib.sha256(public_key).hexdigest()
+        cleanup_job_ids: list[str] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                sensor = connection.execute(
+                    """
+                    SELECT id, tenant_id, epoch
+                    FROM runtime_sensor
+                    WHERE id = %s::uuid
+                      AND lifecycle_state = 'active'
+                      AND (%s::uuid IS NULL OR tenant_id = %s::uuid)
+                    FOR UPDATE
+                    """,
+                    (sensor_id, tenant_id, tenant_id),
+                ).fetchone()
+                if sensor is None:
+                    return None
+                active = connection.execute(
+                    """
+                    SELECT id, key_version
+                    FROM runtime_sensor_key
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND state = 'active'
+                    FOR UPDATE
+                    """,
+                    (sensor["tenant_id"], sensor_id),
+                ).fetchone()
+                if active is None or (
+                    current_key_id is not None and str(active["id"]) != current_key_id
+                ):
+                    return None
+                duplicate = connection.execute(
+                    """
+                    SELECT 1
+                    FROM runtime_sensor_key
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND public_key_fingerprint = %s
+                    """,
+                    (sensor["tenant_id"], sensor_id, fingerprint),
+                ).fetchone()
+                if duplicate is not None:
+                    raise ValueError("runtime sensor public key was already used")
+                connection.execute(
+                    """
+                    UPDATE runtime_sensor_key
+                    SET state = 'superseded', superseded_at = now()
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND id = %s::uuid AND state = 'active'
+                    """,
+                    (sensor["tenant_id"], sensor_id, active["id"]),
+                )
+                row = connection.execute(
+                    """
+                    INSERT INTO runtime_sensor_key
+                      (id, tenant_id, sensor_id, key_version, public_key,
+                       public_key_fingerprint)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s)
+                    RETURNING id, sensor_id, key_version, algorithm,
+                              public_key_fingerprint, state, created_at
+                    """,
+                    (
+                        new_key_id,
+                        sensor["tenant_id"],
+                        sensor_id,
+                        int(active["key_version"]) + 1,
+                        public_key,
+                        fingerprint,
+                    ),
+                ).fetchone()
+                connection.execute(
+                    """
+                    DELETE FROM runtime_sensor_nonce
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND key_id = %s::uuid
+                    """,
+                    (sensor["tenant_id"], sensor_id, active["id"]),
+                )
+                intents = connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent
+                    SET state = 'expired'
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND key_id = %s::uuid AND state = 'staging'
+                    RETURNING id
+                    """,
+                    (sensor["tenant_id"], sensor_id, active["id"]),
+                ).fetchall()
+                for intent in intents:
+                    cleanup_job_ids.append(
+                        self._queue_runtime_evidence_cleanup(
+                            connection,
+                            str(sensor["tenant_id"]),
+                            str(intent["id"]),
+                            reason="expired",
+                        )
+                    )
+                connection.execute(
+                    """
+                    UPDATE runtime_sensor SET updated_at = now()
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    """,
+                    (sensor["tenant_id"], sensor_id),
+                )
+        if row is None:
+            return None
+        result = dict(row)
+        result["cleanup_job_ids"] = cleanup_job_ids
+        return result
+
     def consume_runtime_sensor_nonce(
         self,
         *,
@@ -5979,6 +6137,9 @@ class PostgresInventoryRepository:
                        sensor.schema_rejection_count,
                        sensor.last_schema_rejection_at,
                        sensor.last_unsupported_schema_version,
+                       sensor.auth_failure_count,
+                       sensor.last_auth_failure_at,
+                       sensor.last_auth_failure_code,
                        key.id AS active_key_id, key.key_version,
                        key.public_key_fingerprint,
                        checkpoint.highest_contiguous_sequence,
@@ -6136,6 +6297,78 @@ class PostgresInventoryRepository:
                 (tenant_id, enrollment_id),
             ).fetchone()
         return row is not None
+
+    def disable_runtime_sensor(
+        self, tenant_id: str, sensor_id: str
+    ) -> dict[str, Any] | None:
+        """Stop future ingestion and expire staged objects while preserving key history."""
+
+        cleanup_job_ids: list[str] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                sensor = connection.execute(
+                    """
+                    SELECT id, lifecycle_state
+                    FROM runtime_sensor
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchone()
+                if sensor is None:
+                    return None
+                if sensor["lifecycle_state"] == "deleted":
+                    return None
+                if sensor["lifecycle_state"] == "active":
+                    connection.execute(
+                        """
+                        UPDATE runtime_sensor
+                        SET lifecycle_state = 'disabled', disabled_at = now(),
+                            updated_at = now()
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (tenant_id, sensor_id),
+                    )
+                    connection.execute(
+                        """
+                        DELETE FROM runtime_sensor_nonce
+                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                        """,
+                        (tenant_id, sensor_id),
+                    )
+                intents = connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent
+                    SET state = 'expired'
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND state = 'staging'
+                    RETURNING id
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchall()
+                for intent in intents:
+                    cleanup_job_ids.append(
+                        self._queue_runtime_evidence_cleanup(
+                            connection,
+                            tenant_id,
+                            str(intent["id"]),
+                            reason="expired",
+                        )
+                    )
+                retained = connection.execute(
+                    """
+                    SELECT count(*) AS receipt_count
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchone()
+        return {
+            "sensor_id": sensor["id"],
+            "state": "disabled",
+            "cleanup_job_ids": cleanup_job_ids,
+            "retained_receipt_count": int(retained["receipt_count"]),
+        }
 
     def teardown_runtime_sensor(
         self, tenant_id: str, sensor_id: str
@@ -6423,6 +6656,42 @@ class PostgresInventoryRepository:
         if row is None:
             raise RuntimeError("runtime evidence upload intent was not created")
         return dict(row), True
+
+    def runtime_evidence_upload_context(
+        self, *, sensor_id: str, key_id: str, intent_id: str
+    ) -> dict[str, Any] | None:
+        """Resolve one completion target from active sensor identity without a tenant selector."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                SELECT intent.id, intent.state, intent.sensor_epoch,
+                       intent.source_contract, intent.requested_schema_version,
+                       intent.resolved_schema_version, intent.content_type,
+                       intent.object_key, intent.expected_bytes, intent.batch_digest,
+                       intent.storage_observed_bytes, intent.storage_observed_digest,
+                       intent.sequence_start, intent.sequence_end,
+                       intent.source_observed_started_at,
+                       intent.source_observed_ended_at,
+                       intent.created_at, intent.expires_at, intent.accepted_at
+                FROM runtime_evidence_upload_intent intent
+                JOIN runtime_sensor sensor
+                  ON sensor.tenant_id = intent.tenant_id
+                 AND sensor.id = intent.sensor_id
+                JOIN runtime_sensor_key key
+                  ON key.tenant_id = intent.tenant_id
+                 AND key.sensor_id = intent.sensor_id
+                 AND key.id = intent.key_id
+                WHERE intent.id = %s::uuid AND intent.sensor_id = %s::uuid
+                  AND intent.key_id = %s::uuid
+                  AND sensor.lifecycle_state = 'active'
+                  AND sensor.epoch = intent.sensor_epoch
+                  AND key.state = 'active'
+                  AND intent.state IN ('staging', 'accepted')
+                """,
+                (intent_id, sensor_id, key_id),
+            ).fetchone()
+        return None if row is None else dict(row)
 
     def accept_runtime_evidence_upload(
         self,
