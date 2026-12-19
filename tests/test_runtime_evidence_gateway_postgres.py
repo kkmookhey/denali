@@ -79,7 +79,6 @@ def _reserve_and_accept(
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         intent_id=intent_id,
-        object_key=f"denali/runtime-evidence/{identity['sensor_id']}/{intent_id}.zip",
         source_contract="runtime_sensor",
         schema_version="runtime-sensor.ocsf.v1",
         content_type="application/zip",
@@ -93,6 +92,8 @@ def _reserve_and_accept(
     )
     assert created is True
     assert str(intent["id"]) == intent_id
+    assert intent["object_key"].endswith(f"/{identity['sensor_id']}/1/{intent_id}.zip")
+    assert intent["object_key"].startswith("runtime-evidence/v1/")
     accepted, accepted_created = repository.accept_runtime_evidence_upload(
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
@@ -205,6 +206,21 @@ def test_enrollment_is_single_use_server_resolved_and_replay_safe() -> None:
         assert connection.execute(
             "SELECT count(*) FROM runtime_sensor_nonce WHERE nonce_digest = %s",
             (nonce_digest,),
+        ).fetchone()[0] == 0
+        connection.execute(
+            """
+            UPDATE runtime_sensor_nonce
+            SET signed_at = now() - interval '2 seconds',
+                expires_at = now() - interval '1 second'
+            WHERE nonce_digest = %s
+            """,
+            (_digest("nonce:purge-trigger"),),
+        )
+    assert repository.purge_runtime_sensor_nonces(limit=10) >= 1
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM runtime_sensor_nonce WHERE nonce_digest = %s",
+            (_digest("nonce:purge-trigger"),),
         ).fetchone()[0] == 0
 
     expired_digest = _digest(f"expired:{uuid.uuid4()}")
@@ -364,7 +380,6 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         intent_id=str(uuid.uuid4()),
-        object_key="denali/runtime-evidence/unused.zip",
         source_contract="runtime_sensor",
         schema_version="runtime-sensor.ocsf.v1",
         content_type="application/zip",
@@ -379,7 +394,62 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
     assert exact_repeat_created is False
     assert str(exact_repeat["receipt_id"]) == third_receipt
 
+    cross_epoch_intent, cross_epoch_intent_created = (
+        repository.create_runtime_evidence_upload_intent(
+            sensor_id=identity["sensor_id"],
+            key_id=identity["key_id"],
+            intent_id=str(uuid.uuid4()),
+            source_contract="runtime_sensor",
+            schema_version="runtime-sensor.ocsf.v1",
+            content_type="application/zip",
+            expected_bytes=2048,
+            batch_digest=_digest("batch:cross-epoch"),
+            sequence_start=8,
+            sequence_end=8,
+            source_observed_started_at=observed_at,
+            source_observed_ended_at=observed_at + timedelta(seconds=5),
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+    )
+    assert cross_epoch_intent_created is True
+
     with psycopg.connect(DSN) as connection:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            connection.execute(
+                """
+                UPDATE runtime_evidence_upload_intent
+                SET storage_observed_bytes = NULL,
+                    storage_observed_digest = NULL,
+                    storage_checked_at = NULL
+                WHERE id = %s::uuid
+                """,
+                (third_intent,),
+            )
+        connection.rollback()
+        with pytest.raises(psycopg.errors.RaiseException, match="does not match"):
+            connection.execute(
+                """
+                UPDATE runtime_evidence_upload_intent
+                SET state = 'accepted', accepted_at = now(),
+                    accepted_receipt_id = %s::uuid,
+                    storage_observed_bytes = expected_bytes,
+                    storage_observed_digest = batch_digest,
+                    storage_checked_at = now()
+                WHERE id = %s::uuid
+                """,
+                (third_receipt, cross_epoch_intent["id"]),
+            )
+        connection.rollback()
+        with pytest.raises(psycopg.errors.CheckViolation):
+            connection.execute(
+                """
+                UPDATE runtime_evidence_upload_intent
+                SET object_key = 'runtime-evidence/v1/caller-controlled.zip'
+                WHERE id = %s::uuid
+                """,
+                (cross_epoch_intent["id"],),
+            )
+        connection.rollback()
         with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
             connection.execute(
                 "UPDATE runtime_evidence_receipt SET sequence_end = 9 WHERE id = %s::uuid",
@@ -414,7 +484,7 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
                     tenant_id,
                     identity["sensor_id"],
                     identity["key_id"],
-                    third_intent,
+                    cross_epoch_intent["id"],
                     _digest("wrong-epoch-receipt"),
                 ),
             )
@@ -445,7 +515,6 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         intent_id=intent_id,
-        object_key=f"denali/runtime-evidence/{identity['sensor_id']}/{intent_id}.zip",
         source_contract="runtime_sensor",
         schema_version="runtime-sensor.ocsf.v1",
         content_type="application/zip",
@@ -476,6 +545,7 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
     assert cleanup is not None and cleanup["object_key"].endswith(f"/{intent_id}.zip")
     assert repository.record_runtime_evidence_cleanup_failure(
         cleanup_job_id,
+        generation=int(cleanup["generation"]),
         attempt_count=int(cleanup["attempt_count"]),
         error_code="object_delete_failed",
     )
@@ -484,7 +554,9 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
     )
     assert retried_cleanup is not None and retried_cleanup["attempt_count"] == 2
     assert repository.complete_runtime_evidence_cleanup_job(
-        cleanup_job_id, attempt_count=int(retried_cleanup["attempt_count"])
+        cleanup_job_id,
+        generation=int(retried_cleanup["generation"]),
+        attempt_count=int(retried_cleanup["attempt_count"]),
     )
 
     _, _, retained_receipt, _ = _reserve_and_accept(
@@ -500,7 +572,6 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         intent_id=pending_intent,
-        object_key=f"denali/runtime-evidence/{identity['sensor_id']}/{pending_intent}.zip",
         source_contract="runtime_sensor",
         schema_version="runtime-sensor.ocsf.v1",
         content_type="application/zip",
@@ -512,6 +583,14 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
         source_observed_ended_at=observed_at + timedelta(seconds=1),
         expires_at=datetime.now(UTC) + timedelta(minutes=10),
     )
+    teardown_nonce_at = datetime.now(UTC)
+    assert repository.consume_runtime_sensor_nonce(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        nonce_digest=_digest("nonce:teardown"),
+        signed_at=teardown_nonce_at,
+        expires_at=teardown_nonce_at + timedelta(minutes=5),
+    )
     teardown = repository.teardown_runtime_sensor(tenant_id, identity["sensor_id"])
     assert teardown is not None
     assert teardown["state"] == "deleted"
@@ -520,6 +599,47 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
     assert repository.runtime_sensor_auth_context(
         identity["sensor_id"], identity["key_id"]
     ) is None
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            """
+            SELECT count(*) FROM runtime_sensor_nonce
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()[0] == 0
+    teardown_cleanup_id = str(teardown["cleanup_job_ids"][0])
+    teardown_cleanup_first = repository.claim_runtime_evidence_cleanup_job(
+        teardown_cleanup_id, lease_seconds=60
+    )
+    assert teardown_cleanup_first is not None
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            """
+            UPDATE runtime_evidence_object_cleanup_job
+            SET max_attempts = 2, lease_expires_at = now() - interval '1 second'
+            WHERE id = %s::uuid
+            """,
+            (teardown_cleanup_id,),
+        )
+    cleanup_reconciled = repository.reconcile_runtime_evidence_cleanup_jobs()
+    assert {str(item["id"]): item["state"] for item in cleanup_reconciled}[
+        teardown_cleanup_id
+    ] == "queued"
+    teardown_cleanup_second = repository.claim_runtime_evidence_cleanup_job(
+        teardown_cleanup_id, lease_seconds=60
+    )
+    assert teardown_cleanup_second is not None
+    assert teardown_cleanup_second["attempt_count"] == 2
+    assert not repository.complete_runtime_evidence_cleanup_job(
+        teardown_cleanup_id,
+        generation=int(teardown_cleanup_first["generation"]),
+        attempt_count=int(teardown_cleanup_first["attempt_count"]),
+    )
+    assert repository.complete_runtime_evidence_cleanup_job(
+        teardown_cleanup_id,
+        generation=int(teardown_cleanup_second["generation"]),
+        attempt_count=int(teardown_cleanup_second["attempt_count"]),
+    )
     assert repository.teardown_runtime_sensor(other_tenant, identity["sensor_id"]) is None
     assert str(
         repository.list_runtime_evidence_receipts(tenant_id, identity["sensor_id"])[0]["id"]
@@ -529,7 +649,6 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
             sensor_id=identity["sensor_id"],
             key_id=identity["key_id"],
             intent_id=str(uuid.uuid4()),
-            object_key="denali/runtime-evidence/revoked.zip",
             source_contract="runtime_sensor",
             schema_version="runtime-sensor.ocsf.v1",
             content_type="application/zip",
@@ -583,6 +702,37 @@ def test_gaps_are_canonical_and_loss_overlap_is_a_contradiction() -> None:
     }
     assert gaps == {(11, 19), (21, 29)}
 
+    partial_loss_id = str(uuid.uuid4())
+    repository.record_runtime_evidence_loss(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        receipt_id=partial_loss_id,
+        schema_version="runtime-sensor.ocsf.v1",
+        sequence_start=25,
+        sequence_end=35,
+        loss_reason="partial_buffer_report",
+    )
+    gaps_after_partial_loss = {
+        (int(event["sequence_start"]), int(event["sequence_end"]))
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, identity["sensor_id"]
+        )
+        if event["event_type"] == "gap_detected"
+    }
+    assert gaps_after_partial_loss == {(11, 19), (21, 29), (31, 35)}
+    partial_loss_events = [
+        event
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, identity["sensor_id"]
+        )
+        if str(event["receipt_id"]) == partial_loss_id
+    ]
+    assert {event["event_type"] for event in partial_loss_events} == {
+        "loss",
+        "contradiction",
+        "gap_detected",
+    }
+
     loss_id = str(uuid.uuid4())
     repository.record_runtime_evidence_loss(
         sensor_id=identity["sensor_id"],
@@ -603,10 +753,10 @@ def test_gaps_are_canonical_and_loss_overlap_is_a_contradiction() -> None:
     assert {event["event_type"] for event in loss_events} == {"loss", "contradiction"}
     sensor = repository.list_runtime_sensors(tenant_id)[0]
     assert sensor["highest_contiguous_sequence"] == 10
-    assert sensor["contradiction_count"] == 1
+    assert sensor["contradiction_count"] == 2
 
 
-def test_exhausted_lease_reconciliation_preserves_cleanup_locator() -> None:
+def test_exhausted_leases_and_cleanup_requeue_preserve_locator() -> None:
     assert DSN
     migrate(DSN)
     repository = PostgresInventoryRepository(DSN)
@@ -665,6 +815,8 @@ def test_exhausted_lease_reconciliation_preserves_cleanup_locator() -> None:
         str(cleanup_job_id), lease_seconds=60
     )
     assert cleanup is not None
+    assert cleanup["generation"] == 1
+    assert cleanup["total_attempt_count"] == 1
     with psycopg.connect(DSN) as connection:
         connection.execute(
             """
@@ -674,15 +826,55 @@ def test_exhausted_lease_reconciliation_preserves_cleanup_locator() -> None:
             """,
             (cleanup_job_id,),
         )
-    cleanup_reconciled = repository.reconcile_runtime_evidence_cleanup_jobs()
-    assert {str(item["id"]): item["state"] for item in cleanup_reconciled}[
-        str(cleanup_job_id)
-    ] == "failed"
+    assert (
+        repository.claim_runtime_evidence_cleanup_job(
+            str(cleanup_job_id), lease_seconds=60
+        )
+        is None
+    )
+    failed_cleanup = repository.runtime_evidence_cleanup_job_status(
+        tenant_id, str(cleanup_job_id)
+    )
+    assert failed_cleanup is not None
+    assert failed_cleanup["state"] == "failed"
+    assert failed_cleanup["error_code"] == "lease_exhausted"
+    other_tenant = repository.resolve_tenant(
+        f"org_RuntimeExhaustedOther{uuid.uuid4().hex}"
+    )
+    assert (
+        repository.requeue_runtime_evidence_cleanup_job(
+            other_tenant, str(cleanup_job_id)
+        )
+        is None
+    )
+    requeued = repository.requeue_runtime_evidence_cleanup_job(
+        tenant_id, str(cleanup_job_id)
+    )
+    assert requeued is not None
+    assert requeued["state"] == "queued"
+    assert requeued["generation"] == 2
+    second_generation = repository.claim_runtime_evidence_cleanup_job(
+        str(cleanup_job_id), lease_seconds=60
+    )
+    assert second_generation is not None
+    assert second_generation["generation"] == 2
+    assert second_generation["attempt_count"] == 1
+    assert second_generation["total_attempt_count"] == 2
+    assert not repository.complete_runtime_evidence_cleanup_job(
+        str(cleanup_job_id),
+        generation=int(cleanup["generation"]),
+        attempt_count=int(cleanup["attempt_count"]),
+    )
+    assert repository.complete_runtime_evidence_cleanup_job(
+        str(cleanup_job_id),
+        generation=int(second_generation["generation"]),
+        attempt_count=int(second_generation["attempt_count"]),
+    )
     with psycopg.connect(DSN) as connection:
         assert connection.execute(
             "SELECT object_key FROM runtime_evidence_upload_intent WHERE id = %s::uuid",
             (intent_id,),
-        ).fetchone()[0] == object_key
+        ).fetchone()[0] is None
 
 
 def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
@@ -787,7 +979,9 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
     )
     assert cleanup is not None and cleanup["object_key"] == object_key
     assert repository.complete_runtime_evidence_cleanup_job(
-        str(cleanup_job_id), attempt_count=int(cleanup["attempt_count"])
+        str(cleanup_job_id),
+        generation=int(cleanup["generation"]),
+        attempt_count=int(cleanup["attempt_count"]),
     )
     with psycopg.connect(DSN) as connection:
         assert connection.execute(
@@ -840,5 +1034,7 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
     )
     assert completed_cleanup is not None
     assert repository.complete_runtime_evidence_cleanup_job(
-        str(row[2]), attempt_count=int(completed_cleanup["attempt_count"])
+        str(row[2]),
+        generation=int(completed_cleanup["generation"]),
+        attempt_count=int(completed_cleanup["attempt_count"]),
     )

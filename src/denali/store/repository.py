@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
@@ -152,6 +153,31 @@ def _aware_datetime(value: datetime, *, field: str) -> datetime:
     return value
 
 
+def _runtime_evidence_object_key(
+    tenant_id: str,
+    sensor_id: str,
+    sensor_epoch: int,
+    intent_id: str,
+    content_type: str,
+) -> str:
+    extension = {
+        "application/gzip": ".gz",
+        "application/zip": ".zip",
+    }.get(content_type)
+    if extension is None:
+        raise ValueError("runtime evidence content type is unsupported")
+    try:
+        tenant_uuid = UUID(tenant_id)
+        sensor_uuid = UUID(sensor_id)
+        intent_uuid = UUID(intent_id)
+    except (TypeError, ValueError, AttributeError) as error:
+        raise ValueError("runtime evidence object identity is invalid") from error
+    return (
+        f"runtime-evidence/v1/{tenant_uuid}/{sensor_uuid}/"
+        f"{sensor_epoch}/{intent_uuid}{extension}"
+    )
+
+
 def _runtime_evidence_result_json(value: dict[str, Any]) -> str:
     if not isinstance(value, dict):
         raise ValueError("runtime evidence result must be an object")
@@ -165,10 +191,16 @@ def _runtime_evidence_result_json(value: dict[str, Any]) -> str:
         ):
             raise ValueError(f"runtime evidence {field} is invalid")
     evaluation_job_id = value.get("evaluation_job_id")
-    if evaluation_job_id is not None and (
-        not isinstance(evaluation_job_id, str) or len(evaluation_job_id) != 36
-    ):
-        raise ValueError("runtime evidence evaluation job identifier is invalid")
+    if evaluation_job_id is not None:
+        try:
+            valid_evaluation_job_id = (
+                isinstance(evaluation_job_id, str)
+                and str(UUID(evaluation_job_id)) == evaluation_job_id
+            )
+        except (ValueError, AttributeError):
+            valid_evaluation_job_id = False
+        if not valid_evaluation_job_id:
+            raise ValueError("runtime evidence evaluation job identifier is invalid")
     evaluation_state = value.get("evaluation_state")
     if (
         evaluation_state is not None
@@ -5941,6 +5973,34 @@ class PostgresInventoryRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def purge_runtime_sensor_nonces(self, *, limit: int = 1000) -> int:
+        """Delete a bounded set of expired replay nonces for inactive senders."""
+
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("runtime sensor nonce purge limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                WITH expired AS (
+                  SELECT tenant_id, sensor_id, key_id, nonce_digest
+                  FROM runtime_sensor_nonce
+                  WHERE expires_at <= now()
+                  ORDER BY expires_at, tenant_id, sensor_id, key_id, nonce_digest
+                  LIMIT %s
+                  FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM runtime_sensor_nonce nonce
+                USING expired
+                WHERE nonce.tenant_id = expired.tenant_id
+                  AND nonce.sensor_id = expired.sensor_id
+                  AND nonce.key_id = expired.key_id
+                  AND nonce.nonce_digest = expired.nonce_digest
+                RETURNING nonce.nonce_digest
+                """,
+                (limit,),
+            ).fetchall()
+        return len(rows)
+
     def revoke_runtime_sensor_enrollment(
         self, tenant_id: str, enrollment_id: str
     ) -> bool:
@@ -5997,6 +6057,13 @@ class PostgresInventoryRepository:
                         """,
                         (tenant_id, sensor_id),
                     )
+                    connection.execute(
+                        """
+                        DELETE FROM runtime_sensor_nonce
+                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                        """,
+                        (tenant_id, sensor_id),
+                    )
                 intents = connection.execute(
                     """
                     UPDATE runtime_evidence_upload_intent
@@ -6037,7 +6104,6 @@ class PostgresInventoryRepository:
         sensor_id: str,
         key_id: str,
         intent_id: str,
-        object_key: str,
         source_contract: str,
         schema_version: str,
         content_type: str,
@@ -6077,6 +6143,13 @@ class PostgresInventoryRepository:
                     raise ValueError("runtime sensor identity or contract is unavailable")
                 tenant_id = str(context["tenant_id"])
                 epoch = int(context["epoch"])
+                object_key = _runtime_evidence_object_key(
+                    tenant_id,
+                    sensor_id,
+                    epoch,
+                    intent_id,
+                    content_type,
+                )
                 expired_intents = connection.execute(
                     """
                     UPDATE runtime_evidence_upload_intent
@@ -6278,20 +6351,31 @@ class PostgresInventoryRepository:
                         raise ValueError("accepted runtime evidence storage proof differs")
                     existing = connection.execute(
                         """
-                        SELECT receipt.id AS receipt_id, receipt.sensor_id,
+                        SELECT 'accepted'::text AS state,
+                               receipt.id AS receipt_id, receipt.sensor_id,
                                receipt.sensor_epoch, receipt.source_contract,
                                receipt.schema_version, receipt.batch_digest,
                                receipt.byte_count, receipt.sequence_start,
                                receipt.sequence_end, receipt.server_received_at,
-                               job.id AS job_id, job.state AS job_state
+                               job.id AS job_id, job.state AS job_state,
+                               cleanup.id AS cleanup_job_id,
+                               receipt.upload_intent_id <> %s::uuid AS duplicate
                         FROM runtime_evidence_receipt receipt
                         LEFT JOIN runtime_evidence_normalization_job job
                           ON job.tenant_id = receipt.tenant_id
                          AND job.receipt_id = receipt.id
+                        LEFT JOIN runtime_evidence_object_cleanup_job cleanup
+                          ON cleanup.tenant_id = receipt.tenant_id
+                         AND cleanup.upload_intent_id = %s::uuid
                         WHERE receipt.tenant_id = %s::uuid
                           AND receipt.id = %s::uuid
                         """,
-                        (intent["tenant_id"], intent["accepted_receipt_id"]),
+                        (
+                            intent_id,
+                            intent_id,
+                            intent["tenant_id"],
+                            intent["accepted_receipt_id"],
+                        ),
                     ).fetchone()
                     if existing is None:
                         raise RuntimeError("accepted runtime evidence receipt is missing")
@@ -6460,9 +6544,29 @@ class PostgresInventoryRepository:
                         intent_id,
                         reason="duplicate",
                     )
+                    canonical_job = connection.execute(
+                        """
+                        SELECT id, state
+                        FROM runtime_evidence_normalization_job
+                        WHERE tenant_id = %s::uuid AND receipt_id = %s::uuid
+                        """,
+                        (intent["tenant_id"], duplicate["id"]),
+                    ).fetchone()
+                    if canonical_job is None:
+                        raise RuntimeError("duplicate runtime evidence job is missing")
                     return {
                         "state": "accepted",
                         "receipt_id": duplicate["id"],
+                        "sensor_id": sensor_id,
+                        "sensor_epoch": intent["sensor_epoch"],
+                        "source_contract": intent["source_contract"],
+                        "schema_version": intent["schema_version"],
+                        "batch_digest": intent["batch_digest"],
+                        "byte_count": intent["expected_bytes"],
+                        "sequence_start": intent["sequence_start"],
+                        "sequence_end": intent["sequence_end"],
+                        "job_id": canonical_job["id"],
+                        "job_state": canonical_job["state"],
                         "duplicate": True,
                         "cleanup_job_id": cleanup_job_id,
                         "server_received_at": duplicate["server_received_at"],
@@ -6721,18 +6825,28 @@ class PostgresInventoryRepository:
             return
         connection.execute(
             """
-            WITH covered AS (
-              SELECT range_agg(
-                       int8range(
-                         GREATEST(sequence_start, %s),
-                         LEAST(sequence_end, %s) + 1,
-                         '[)'
-                       )
-                     ) AS spans
+            WITH known_ranges AS (
+              SELECT int8range(
+                       GREATEST(sequence_start, %s),
+                       LEAST(sequence_end, %s) + 1,
+                       '[)'
+                     ) AS span
               FROM runtime_evidence_receipt
               WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
                 AND sensor_epoch = %s AND receipt_kind = 'evidence'
                 AND sequence_start <= %s AND sequence_end >= %s
+              UNION ALL
+              SELECT int8range(
+                       GREATEST(sequence_start, %s),
+                       LEAST(sequence_end, %s) + 1,
+                       '[)'
+                     ) AS span
+              FROM runtime_evidence_order_event
+              WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                AND sensor_epoch = %s AND event_type = 'gap_detected'
+                AND sequence_start <= %s AND sequence_end >= %s
+            ), covered AS (
+              SELECT range_agg(span) AS spans FROM known_ranges
             ), missing AS (
               SELECT unnest(
                        int8multirange(int8range(%s, %s + 1, '[)'))
@@ -6751,6 +6865,13 @@ class PostgresInventoryRepository:
             DO NOTHING
             """,
             (
+                interval_start,
+                interval_end,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                interval_end,
+                interval_start,
                 interval_start,
                 interval_end,
                 tenant_id,
@@ -6795,7 +6916,7 @@ class PostgresInventoryRepository:
             ).fetchone()
         if row is None:
             raise RuntimeError("runtime evidence cleanup job was not created")
-        return str(row[0])
+        return str(row["id"])
 
     @staticmethod
     def _record_runtime_sensor_rate_acceptance(
@@ -6961,26 +7082,14 @@ class PostgresInventoryRepository:
                     sequence_start,
                 )
                 if gap_start <= sequence_end:
-                    connection.execute(
-                        """
-                        INSERT INTO runtime_evidence_order_event
-                          (tenant_id, sensor_id, sensor_epoch, event_type,
-                           sequence_start, sequence_end, receipt_id)
-                        VALUES (%s::uuid, %s::uuid, %s, 'gap_detected', %s, %s,
-                                %s::uuid)
-                        ON CONFLICT
-                          (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
-                          WHERE event_type = 'gap_detected'
-                        DO NOTHING
-                        """,
-                        (
-                            context["tenant_id"],
-                            sensor_id,
-                            context["epoch"],
-                            gap_start,
-                            sequence_end,
-                            receipt_id,
-                        ),
+                    self._record_runtime_evidence_gaps(
+                        connection,
+                        tenant_id=str(context["tenant_id"]),
+                        sensor_id=sensor_id,
+                        sensor_epoch=int(context["epoch"]),
+                        interval_start=gap_start,
+                        interval_end=sequence_end,
+                        receipt_id=receipt_id,
                     )
                 connection.execute(
                     """
@@ -7316,33 +7425,48 @@ class PostgresInventoryRepository:
         if type(lease_seconds) is not int or not 10 <= lease_seconds <= 3600:
             raise ValueError("runtime evidence cleanup lease is invalid")
         with self._connect(row_factory=dict_row) as connection:
-            row = connection.execute(
-                """
-                WITH claimed AS (
-                  UPDATE runtime_evidence_object_cleanup_job
-                  SET state = 'running', started_at = COALESCE(started_at, now()),
-                      attempt_count = attempt_count + 1,
-                      lease_expires_at = now() + make_interval(secs => %s),
-                      completed_at = NULL, error_code = NULL
-                  WHERE id = %s::uuid AND attempt_count < max_attempts
-                    AND (
-                      state = 'queued'
-                      OR (state = 'running' AND lease_expires_at < now())
+            with connection.transaction():
+                exhausted = connection.execute(
+                    """
+                    UPDATE runtime_evidence_object_cleanup_job
+                    SET state = 'failed', completed_at = now(), lease_expires_at = NULL,
+                        error_code = 'lease_exhausted'
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND lease_expires_at <= now() AND attempt_count >= max_attempts
+                    RETURNING id
+                    """,
+                    (job_id,),
+                ).fetchone()
+                if exhausted is not None:
+                    return None
+                row = connection.execute(
+                    """
+                    WITH claimed AS (
+                      UPDATE runtime_evidence_object_cleanup_job
+                      SET state = 'running', started_at = COALESCE(started_at, now()),
+                          attempt_count = attempt_count + 1,
+                          total_attempt_count = total_attempt_count + 1,
+                          lease_expires_at = now() + make_interval(secs => %s),
+                          completed_at = NULL, error_code = NULL
+                      WHERE id = %s::uuid AND attempt_count < max_attempts
+                        AND (
+                          state = 'queued'
+                          OR (state = 'running' AND lease_expires_at < now())
+                        )
+                      RETURNING *
                     )
-                  RETURNING *
-                )
-                SELECT claimed.*, upload.object_key
-                FROM claimed
-                JOIN runtime_evidence_upload_intent upload
-                  ON upload.tenant_id = claimed.tenant_id
-                 AND upload.id = claimed.upload_intent_id
-                """,
-                (lease_seconds, job_id),
-            ).fetchone()
+                    SELECT claimed.*, upload.object_key
+                    FROM claimed
+                    JOIN runtime_evidence_upload_intent upload
+                      ON upload.tenant_id = claimed.tenant_id
+                     AND upload.id = claimed.upload_intent_id
+                    """,
+                    (lease_seconds, job_id),
+                ).fetchone()
         return None if row is None else dict(row)
 
     def complete_runtime_evidence_cleanup_job(
-        self, job_id: str, *, attempt_count: int
+        self, job_id: str, *, generation: int, attempt_count: int
     ) -> bool:
         """Record verified deletion and only then remove the durable object locator."""
 
@@ -7353,11 +7477,12 @@ class PostgresInventoryRepository:
                     UPDATE runtime_evidence_object_cleanup_job
                     SET state = 'succeeded', completed_at = now(), lease_expires_at = NULL,
                         error_code = NULL
-                    WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND generation = %s AND attempt_count = %s
                       AND lease_expires_at > now()
                     RETURNING tenant_id, upload_intent_id
                     """,
-                    (job_id, attempt_count),
+                    (job_id, generation, attempt_count),
                 ).fetchone()
                 if row is None:
                     return False
@@ -7374,6 +7499,7 @@ class PostgresInventoryRepository:
         self,
         job_id: str,
         *,
+        generation: int,
         attempt_count: int,
         error_code: str,
     ) -> bool | None:
@@ -7392,11 +7518,12 @@ class PostgresInventoryRepository:
                                      ELSE now()
                                    END,
                     lease_expires_at = NULL, error_code = %s
-                WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                WHERE id = %s::uuid AND state = 'running'
+                  AND generation = %s AND attempt_count = %s
                   AND lease_expires_at > now()
                 RETURNING state
                 """,
-                (error_code, job_id, attempt_count),
+                (error_code, job_id, generation, attempt_count),
             ).fetchone()
         return None if row is None else row["state"] == "queued"
 
@@ -7440,6 +7567,33 @@ class PostgresInventoryRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def requeue_runtime_evidence_cleanup_job(
+        self, tenant_id: str, job_id: str
+    ) -> dict[str, Any] | None:
+        """Start a new bounded cleanup generation after an inspected terminal failure."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_evidence_object_cleanup_job job
+                SET state = 'queued', generation = generation + 1,
+                    attempt_count = 0, error_code = NULL,
+                    started_at = NULL, completed_at = NULL,
+                    lease_expires_at = NULL, last_requeued_at = now()
+                FROM runtime_evidence_upload_intent upload
+                WHERE job.tenant_id = %s::uuid AND job.id = %s::uuid
+                  AND job.state = 'failed' AND job.generation < 100
+                  AND upload.tenant_id = job.tenant_id
+                  AND upload.id = job.upload_intent_id
+                  AND upload.object_key IS NOT NULL
+                RETURNING job.id, job.state, job.generation,
+                          job.attempt_count, job.total_attempt_count,
+                          job.last_requeued_at
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
     def runtime_evidence_cleanup_job_status(
         self, tenant_id: str, job_id: str
     ) -> dict[str, Any] | None:
@@ -7447,7 +7601,8 @@ class PostgresInventoryRepository:
             row = connection.execute(
                 """
                 SELECT id, upload_intent_id, cleanup_reason, state, attempt_count,
-                       max_attempts, error_code, created_at, started_at, completed_at
+                       max_attempts, generation, total_attempt_count, error_code,
+                       created_at, started_at, completed_at, last_requeued_at
                 FROM runtime_evidence_object_cleanup_job
                 WHERE tenant_id = %s::uuid AND id = %s::uuid
                 """,

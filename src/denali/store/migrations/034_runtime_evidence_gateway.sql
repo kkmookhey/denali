@@ -157,7 +157,14 @@ CREATE TABLE runtime_evidence_upload_intent (
     schema_version text NOT NULL CHECK (char_length(schema_version) BETWEEN 1 AND 64),
     content_type text NOT NULL CHECK (content_type IN ('application/gzip', 'application/zip')),
     object_key text CHECK (
-        object_key IS NULL OR char_length(object_key) BETWEEN 1 AND 1024
+        object_key IS NULL
+        OR object_key =
+          'runtime-evidence/v1/' || tenant_id::text || '/' || sensor_id::text || '/'
+          || sensor_epoch::text || '/' || id::text
+          || CASE content_type
+               WHEN 'application/zip' THEN '.zip'
+               WHEN 'application/gzip' THEN '.gz'
+             END
     ),
     expected_bytes bigint NOT NULL CHECK (expected_bytes BETWEEN 1 AND 262144000),
     batch_digest text NOT NULL CHECK (batch_digest ~ '^[0-9a-f]{64}$'),
@@ -198,7 +205,10 @@ CREATE TABLE runtime_evidence_upload_intent (
     CHECK (
         state <> 'accepted'
         OR (
-            storage_observed_bytes = expected_bytes
+            storage_observed_bytes IS NOT NULL
+            AND storage_observed_digest IS NOT NULL
+            AND storage_checked_at IS NOT NULL
+            AND storage_observed_bytes = expected_bytes
             AND storage_observed_digest = batch_digest
         )
     ),
@@ -216,6 +226,10 @@ CREATE TABLE runtime_evidence_upload_intent (
 CREATE INDEX runtime_evidence_upload_sensor_state_idx
     ON runtime_evidence_upload_intent
        (tenant_id, sensor_id, state, created_at DESC, id);
+
+CREATE UNIQUE INDEX runtime_evidence_upload_object_key_idx
+    ON runtime_evidence_upload_intent (object_key)
+    WHERE object_key IS NOT NULL;
 
 CREATE UNIQUE INDEX runtime_evidence_upload_active_digest_idx
     ON runtime_evidence_upload_intent
@@ -302,6 +316,37 @@ ALTER TABLE runtime_evidence_upload_intent
     ADD CONSTRAINT runtime_evidence_upload_accepted_receipt_state CHECK (
         (state = 'accepted') = (accepted_receipt_id IS NOT NULL)
     );
+
+CREATE FUNCTION validate_runtime_evidence_accepted_intent()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.state = 'accepted' AND NOT EXISTS (
+        SELECT 1
+        FROM runtime_evidence_receipt receipt
+        WHERE receipt.tenant_id = NEW.tenant_id
+          AND receipt.sensor_id = NEW.sensor_id
+          AND receipt.key_id = NEW.key_id
+          AND receipt.sensor_epoch = NEW.sensor_epoch
+          AND receipt.id = NEW.accepted_receipt_id
+          AND receipt.receipt_kind = 'evidence'
+          AND receipt.source_contract = NEW.source_contract
+          AND receipt.schema_version = NEW.schema_version
+          AND receipt.batch_digest = NEW.batch_digest
+          AND receipt.byte_count = NEW.expected_bytes
+          AND receipt.sequence_start = NEW.sequence_start
+          AND receipt.sequence_end = NEW.sequence_end
+          AND receipt.source_observed_started_at = NEW.source_observed_started_at
+          AND receipt.source_observed_ended_at = NEW.source_observed_ended_at
+    ) THEN
+        RAISE EXCEPTION 'accepted runtime evidence metadata does not match its receipt';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER runtime_evidence_accepted_intent_matches_receipt
+    BEFORE INSERT OR UPDATE ON runtime_evidence_upload_intent
+    FOR EACH ROW EXECUTE FUNCTION validate_runtime_evidence_accepted_intent();
 
 CREATE TABLE runtime_sensor_checkpoint (
     tenant_id uuid NOT NULL,
@@ -420,11 +465,16 @@ CREATE TABLE runtime_evidence_object_cleanup_job (
     ),
     attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count BETWEEN 0 AND 5),
     max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 5),
+    generation integer NOT NULL DEFAULT 1 CHECK (generation BETWEEN 1 AND 100),
+    total_attempt_count integer NOT NULL DEFAULT 0 CHECK (
+        total_attempt_count BETWEEN 0 AND 500
+    ),
     error_code text CHECK (error_code IS NULL OR char_length(error_code) BETWEEN 1 AND 64),
     created_at timestamptz NOT NULL DEFAULT now(),
     started_at timestamptz,
     completed_at timestamptz,
     lease_expires_at timestamptz,
+    last_requeued_at timestamptz,
     CHECK (attempt_count <= max_attempts),
     CHECK (
         (state = 'queued' AND completed_at IS NULL AND lease_expires_at IS NULL)
