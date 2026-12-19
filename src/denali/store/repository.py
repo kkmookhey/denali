@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -88,6 +89,16 @@ _MAX_DETECTION_ACTIVITIES = 50_000
 _MAX_DETECTION_ASSETS = 100_000
 _MAX_COLLECTION_CHECKPOINT_BYTES = 2_000_000
 _MAX_RUNTIME_EVIDENCE_RESULT_BYTES = 32_000
+_MAX_RUNTIME_EVIDENCE_INITIATIONS_PER_MINUTE = 120
+_MAX_RUNTIME_EVIDENCE_ACCEPTED_BATCHES_PER_MINUTE = 120
+_MAX_RUNTIME_EVIDENCE_ACCEPTED_BYTES_PER_MINUTE = 524_288_000
+_RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN = re.compile(
+    r"^[a-z0-9][a-z0-9._-]{0,63}$"
+)
+_RUNTIME_EVIDENCE_SCHEMA_VERSIONS = {
+    "openshell": {"1": "1"},
+    "runtime_sensor": {"1": "1"},
+}
 _RUNTIME_EVIDENCE_COUNT_FIELDS = {
     "normalized_activities",
     "normalized_assets",
@@ -175,6 +186,20 @@ def _runtime_evidence_object_key(
     return (
         f"runtime-evidence/v1/{tenant_uuid}/{sensor_uuid}/"
         f"{sensor_epoch}/{intent_uuid}{extension}"
+    )
+
+
+def _runtime_evidence_schema_version(
+    source_contract: str, requested_schema_version: str
+) -> str | None:
+    """Resolve one allowlisted wire version without reflecting unbounded client input."""
+
+    if not isinstance(requested_schema_version, str) or not (
+        _RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN.fullmatch(requested_schema_version)
+    ):
+        return None
+    return _RUNTIME_EVIDENCE_SCHEMA_VERSIONS.get(source_contract, {}).get(
+        requested_schema_version
     )
 
 
@@ -5951,6 +5976,9 @@ class PostgresInventoryRepository:
                        sensor.source_contract, sensor.workload_asset_id,
                        sensor.expected_cadence_seconds, sensor.epoch,
                        sensor.lifecycle_state, sensor.created_at, sensor.updated_at,
+                       sensor.schema_rejection_count,
+                       sensor.last_schema_rejection_at,
+                       sensor.last_unsupported_schema_version,
                        key.id AS active_key_id, key.key_version,
                        key.public_key_fingerprint,
                        checkpoint.highest_contiguous_sequence,
@@ -6000,6 +6028,97 @@ class PostgresInventoryRepository:
                 (limit,),
             ).fetchall()
         return len(rows)
+
+    def purge_runtime_sensor_rate_windows(
+        self, *, retention_hours: int = 24, limit: int = 1000
+    ) -> int:
+        """Delete only bounded, expired rate buckets while retaining the live window."""
+
+        if type(retention_hours) is not int or not 1 <= retention_hours <= 24 * 31:
+            raise ValueError("runtime sensor rate retention is invalid")
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("runtime sensor rate purge limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                WITH expired AS (
+                  SELECT tenant_id, sensor_id, window_started_at
+                  FROM runtime_sensor_rate_window
+                  WHERE window_started_at <
+                        date_bin(
+                          '1 minute', now(),
+                          timestamptz '2000-01-01 00:00:00+00'
+                        ) - make_interval(hours => %s)
+                  ORDER BY window_started_at, tenant_id, sensor_id
+                  LIMIT %s
+                  FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM runtime_sensor_rate_window rate
+                USING expired
+                WHERE rate.tenant_id = expired.tenant_id
+                  AND rate.sensor_id = expired.sensor_id
+                  AND rate.window_started_at = expired.window_started_at
+                RETURNING rate.window_started_at
+                """,
+                (retention_hours, limit),
+            ).fetchall()
+        return len(rows)
+
+    def _resolve_runtime_evidence_schema_for_sensor(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        requested_schema_version: str,
+        source_contract: str | None = None,
+    ) -> tuple[str, str]:
+        """Resolve the exact bundle contract and durably count bounded rejections."""
+
+        safe_requested = (
+            requested_schema_version
+            if isinstance(requested_schema_version, str)
+            and _RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN.fullmatch(
+                requested_schema_version
+            )
+            else None
+        )
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                context = connection.execute(
+                    """
+                    SELECT sensor.tenant_id, sensor.source_contract
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                      AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+                    FOR UPDATE OF sensor
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+                if context is None or (
+                    source_contract is not None
+                    and context["source_contract"] != source_contract
+                ):
+                    raise ValueError("runtime sensor identity or contract is unavailable")
+                resolved = _runtime_evidence_schema_version(
+                    str(context["source_contract"]), requested_schema_version
+                )
+                if resolved is None:
+                    connection.execute(
+                        """
+                        UPDATE runtime_sensor
+                        SET schema_rejection_count = schema_rejection_count + 1,
+                            last_schema_rejection_at = now(),
+                            last_unsupported_schema_version = %s,
+                            updated_at = now()
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (safe_requested, context["tenant_id"], sensor_id),
+                    )
+        if resolved is None:
+            raise ValueError("runtime evidence schema version is unsupported")
+        return str(context["source_contract"]), resolved
 
     def revoke_runtime_sensor_enrollment(
         self, tenant_id: str, enrollment_id: str
@@ -6105,7 +6224,7 @@ class PostgresInventoryRepository:
         key_id: str,
         intent_id: str,
         source_contract: str,
-        schema_version: str,
+        requested_schema_version: str,
         content_type: str,
         expected_bytes: int,
         batch_digest: str,
@@ -6125,6 +6244,12 @@ class PostgresInventoryRepository:
             raise ValueError("runtime evidence observation interval is reversed")
         if expires_at <= datetime.now(UTC):
             raise ValueError("runtime evidence upload expiry must be in the future")
+        _, resolved_schema_version = self._resolve_runtime_evidence_schema_for_sensor(
+            sensor_id=sensor_id,
+            key_id=key_id,
+            requested_schema_version=requested_schema_version,
+            source_contract=source_contract,
+        )
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 context = connection.execute(
@@ -6170,7 +6295,8 @@ class PostgresInventoryRepository:
                 receipt = connection.execute(
                     """
                     SELECT id AS receipt_id, 'accepted'::text AS state,
-                           source_contract, schema_version, byte_count AS expected_bytes,
+                           source_contract, requested_schema_version,
+                           resolved_schema_version, byte_count AS expected_bytes,
                            batch_digest, sequence_start, sequence_end,
                            source_observed_started_at, source_observed_ended_at,
                            server_received_at
@@ -6182,7 +6308,8 @@ class PostgresInventoryRepository:
                 ).fetchone()
                 expected = (
                     source_contract,
-                    schema_version,
+                    requested_schema_version,
+                    resolved_schema_version,
                     expected_bytes,
                     sequence_start,
                     sequence_end,
@@ -6194,7 +6321,8 @@ class PostgresInventoryRepository:
                         receipt[name]
                         for name in (
                             "source_contract",
-                            "schema_version",
+                            "requested_schema_version",
+                            "resolved_schema_version",
                             "expected_bytes",
                             "sequence_start",
                             "sequence_end",
@@ -6207,7 +6335,8 @@ class PostgresInventoryRepository:
                     return dict(receipt), False
                 existing = connection.execute(
                     """
-                    SELECT id, state, source_contract, schema_version, content_type,
+                    SELECT id, state, source_contract, requested_schema_version,
+                           resolved_schema_version, content_type,
                            object_key, expected_bytes, batch_digest,
                            sequence_start, sequence_end,
                            source_observed_started_at, source_observed_ended_at,
@@ -6223,7 +6352,8 @@ class PostgresInventoryRepository:
                         existing[name]
                         for name in (
                             "source_contract",
-                            "schema_version",
+                            "requested_schema_version",
+                            "resolved_schema_version",
                             "content_type",
                             "object_key",
                             "expected_bytes",
@@ -6236,7 +6366,8 @@ class PostgresInventoryRepository:
                     )
                     expected_intent = (
                         source_contract,
-                        schema_version,
+                        requested_schema_version,
+                        resolved_schema_version,
                         content_type,
                         object_key,
                         expected_bytes,
@@ -6253,13 +6384,15 @@ class PostgresInventoryRepository:
                     """
                     INSERT INTO runtime_evidence_upload_intent
                       (id, tenant_id, sensor_id, key_id, sensor_epoch, source_contract,
-                       schema_version, content_type, object_key, expected_bytes,
+                       requested_schema_version, resolved_schema_version,
+                       content_type, object_key, expected_bytes,
                        batch_digest, sequence_start, sequence_end,
                        source_observed_started_at, source_observed_ended_at, expires_at)
                     VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id, tenant_id, sensor_id, key_id, sensor_epoch, state,
-                              source_contract, schema_version, content_type, object_key,
+                              source_contract, requested_schema_version,
+                              resolved_schema_version, content_type, object_key,
                               expected_bytes, batch_digest, sequence_start, sequence_end,
                               source_observed_started_at, source_observed_ended_at,
                               created_at, expires_at
@@ -6271,7 +6404,8 @@ class PostgresInventoryRepository:
                         key_id,
                         epoch,
                         source_contract,
-                        schema_version,
+                        requested_schema_version,
+                        resolved_schema_version,
                         content_type,
                         object_key,
                         expected_bytes,
@@ -6283,17 +6417,8 @@ class PostgresInventoryRepository:
                         expires_at,
                     ),
                 ).fetchone()
-                connection.execute(
-                    """
-                    INSERT INTO runtime_sensor_rate_window
-                      (tenant_id, sensor_id, window_started_at, initiation_count)
-                    VALUES (%s::uuid, %s::uuid, date_trunc('minute', now()), 1)
-                    ON CONFLICT (tenant_id, sensor_id, window_started_at)
-                    DO UPDATE SET initiation_count =
-                                      runtime_sensor_rate_window.initiation_count + 1,
-                                  updated_at = now()
-                    """,
-                    (tenant_id, sensor_id),
+                self._consume_runtime_sensor_initiation_rate(
+                    connection, tenant_id, sensor_id
                 )
         if row is None:
             raise RuntimeError("runtime evidence upload intent was not created")
@@ -6354,7 +6479,9 @@ class PostgresInventoryRepository:
                         SELECT 'accepted'::text AS state,
                                receipt.id AS receipt_id, receipt.sensor_id,
                                receipt.sensor_epoch, receipt.source_contract,
-                               receipt.schema_version, receipt.batch_digest,
+                               receipt.requested_schema_version,
+                               receipt.resolved_schema_version,
+                               receipt.batch_digest,
                                receipt.byte_count, receipt.sequence_start,
                                receipt.sequence_end, receipt.server_received_at,
                                job.id AS job_id, job.state AS job_state,
@@ -6427,7 +6554,8 @@ class PostgresInventoryRepository:
                 ).fetchone()
                 metadata_fields = (
                     "source_contract",
-                    "schema_version",
+                    "requested_schema_version",
+                    "resolved_schema_version",
                     "sequence_start",
                     "sequence_end",
                     "source_observed_started_at",
@@ -6532,12 +6660,6 @@ class PostgresInventoryRepository:
                         """,
                         (intent["tenant_id"], sensor_id, intent["sensor_epoch"]),
                     )
-                    self._record_runtime_sensor_rate_acceptance(
-                        connection,
-                        str(intent["tenant_id"]),
-                        sensor_id,
-                        byte_count=int(intent["expected_bytes"]),
-                    )
                     cleanup_job_id = self._queue_runtime_evidence_cleanup(
                         connection,
                         str(intent["tenant_id"]),
@@ -6560,7 +6682,8 @@ class PostgresInventoryRepository:
                         "sensor_id": sensor_id,
                         "sensor_epoch": intent["sensor_epoch"],
                         "source_contract": intent["source_contract"],
-                        "schema_version": intent["schema_version"],
+                        "requested_schema_version": intent["requested_schema_version"],
+                        "resolved_schema_version": intent["resolved_schema_version"],
                         "batch_digest": intent["batch_digest"],
                         "byte_count": intent["expected_bytes"],
                         "sequence_start": intent["sequence_start"],
@@ -6587,11 +6710,12 @@ class PostgresInventoryRepository:
                     """
                     INSERT INTO runtime_evidence_receipt
                       (id, tenant_id, sensor_id, key_id, upload_intent_id,
-                       sensor_epoch, receipt_kind, source_contract, schema_version,
+                       sensor_epoch, receipt_kind, source_contract,
+                       requested_schema_version, resolved_schema_version,
                        batch_digest, byte_count, sequence_start, sequence_end,
                        source_observed_started_at, source_observed_ended_at)
                     VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid,
-                            %s, 'evidence', %s, %s, %s, %s, %s, %s, %s, %s)
+                            %s, 'evidence', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING *
                     """,
                     (
@@ -6602,7 +6726,8 @@ class PostgresInventoryRepository:
                         intent_id,
                         intent["sensor_epoch"],
                         intent["source_contract"],
-                        intent["schema_version"],
+                        intent["requested_schema_version"],
+                        intent["resolved_schema_version"],
                         intent["batch_digest"],
                         intent["expected_bytes"],
                         intent["sequence_start"],
@@ -6618,8 +6743,8 @@ class PostgresInventoryRepository:
                     SELECT id, sequence_start, sequence_end
                     FROM runtime_evidence_receipt
                     WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
-                      AND sensor_epoch = %s AND receipt_kind = 'evidence'
-                      AND id <> %s::uuid AND batch_digest <> %s
+                      AND sensor_epoch = %s AND id <> %s::uuid
+                      AND (receipt_kind = 'loss' OR batch_digest <> %s)
                       AND sequence_start <= %s AND sequence_end >= %s
                     ORDER BY server_received_at, id
                     """,
@@ -6664,6 +6789,15 @@ class PostgresInventoryRepository:
                         interval_end=int(intent["sequence_start"]) - 1,
                         receipt_id=receipt_id,
                     )
+                self._record_runtime_evidence_gap_resolutions(
+                    connection,
+                    tenant_id=str(intent["tenant_id"]),
+                    sensor_id=sensor_id,
+                    sensor_epoch=int(intent["sensor_epoch"]),
+                    interval_start=int(intent["sequence_start"]),
+                    interval_end=int(intent["sequence_end"]),
+                    receipt_id=receipt_id,
+                )
                 if int(intent["sequence_end"]) <= old_accepted:
                     connection.execute(
                         """
@@ -6709,41 +6843,6 @@ class PostgresInventoryRepository:
                     ),
                 ).fetchone()
                 new_contiguous = int(contiguous["highest"])
-                if new_contiguous > old_contiguous and old_contiguous < old_accepted:
-                    prior_gap = connection.execute(
-                        """
-                        SELECT 1 FROM runtime_evidence_order_event
-                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
-                          AND sensor_epoch = %s AND event_type = 'gap_detected'
-                          AND sequence_start <= %s AND sequence_end >= %s
-                        LIMIT 1
-                        """,
-                        (
-                            intent["tenant_id"],
-                            sensor_id,
-                            intent["sensor_epoch"],
-                            old_contiguous + 1,
-                            old_contiguous + 1,
-                        ),
-                    ).fetchone()
-                    if prior_gap is not None:
-                        connection.execute(
-                            """
-                            INSERT INTO runtime_evidence_order_event
-                              (tenant_id, sensor_id, sensor_epoch, event_type,
-                               sequence_start, sequence_end, receipt_id)
-                            VALUES (%s::uuid, %s::uuid, %s, 'gap_resolved', %s, %s,
-                                    %s::uuid)
-                            """,
-                            (
-                                intent["tenant_id"],
-                                sensor_id,
-                                intent["sensor_epoch"],
-                                old_contiguous + 1,
-                                new_contiguous,
-                                receipt_id,
-                            ),
-                        )
                 connection.execute(
                     """
                     UPDATE runtime_sensor_checkpoint
@@ -6760,7 +6859,7 @@ class PostgresInventoryRepository:
                     (
                         new_contiguous,
                         intent["sequence_end"],
-                        1 if conflicts else 0,
+                        len(conflicts),
                         intent["tenant_id"],
                         sensor_id,
                         intent["sensor_epoch"],
@@ -6804,6 +6903,9 @@ class PostgresInventoryRepository:
                     "job_id": job["id"],
                     "job_state": job["state"],
                     "server_received_at": receipt["server_received_at"],
+                    "source_contract": receipt["source_contract"],
+                    "requested_schema_version": receipt["requested_schema_version"],
+                    "resolved_schema_version": receipt["resolved_schema_version"],
                     "duplicate": False,
                     "contradiction": bool(conflicts),
                     "highest_contiguous_sequence": new_contiguous,
@@ -6889,6 +6991,70 @@ class PostgresInventoryRepository:
         )
 
     @staticmethod
+    def _record_runtime_evidence_gap_resolutions(
+        connection: psycopg.Connection[Any],
+        *,
+        tenant_id: str,
+        sensor_id: str,
+        sensor_epoch: int,
+        interval_start: int,
+        interval_end: int,
+        receipt_id: str,
+    ) -> None:
+        """Record only the exact open-gap spans supplied by one new evidence receipt."""
+
+        connection.execute(
+            """
+            WITH detected AS (
+              SELECT COALESCE(
+                       range_agg(int8range(sequence_start, sequence_end + 1, '[)')),
+                       '{}'::int8multirange
+                     ) AS spans
+              FROM runtime_evidence_order_event
+              WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                AND sensor_epoch = %s AND event_type = 'gap_detected'
+            ), resolved AS (
+              SELECT COALESCE(
+                       range_agg(int8range(sequence_start, sequence_end + 1, '[)')),
+                       '{}'::int8multirange
+                     ) AS spans
+              FROM runtime_evidence_order_event
+              WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                AND sensor_epoch = %s AND event_type = 'gap_resolved'
+            ), newly_resolved AS (
+              SELECT unnest(
+                       (detected.spans - resolved.spans)
+                       * int8multirange(int8range(%s, %s + 1, '[)'))
+                     ) AS span
+              FROM detected CROSS JOIN resolved
+            )
+            INSERT INTO runtime_evidence_order_event
+              (tenant_id, sensor_id, sensor_epoch, event_type,
+               sequence_start, sequence_end, receipt_id)
+            SELECT %s::uuid, %s::uuid, %s, 'gap_resolved',
+                   lower(span), upper(span) - 1, %s::uuid
+            FROM newly_resolved
+            ON CONFLICT (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
+              WHERE event_type = 'gap_resolved'
+            DO NOTHING
+            """,
+            (
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                interval_start,
+                interval_end,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                receipt_id,
+            ),
+        )
+
+    @staticmethod
     def _queue_runtime_evidence_cleanup(
         connection: psycopg.Connection[Any],
         tenant_id: str,
@@ -6919,6 +7085,33 @@ class PostgresInventoryRepository:
         return str(row["id"])
 
     @staticmethod
+    def _consume_runtime_sensor_initiation_rate(
+        connection: psycopg.Connection[Any], tenant_id: str, sensor_id: str
+    ) -> None:
+        row = connection.execute(
+            """
+            INSERT INTO runtime_sensor_rate_window
+              (tenant_id, sensor_id, window_started_at, initiation_count)
+            VALUES (
+              %s::uuid, %s::uuid,
+              date_bin(
+                '1 minute', now(), timestamptz '2000-01-01 00:00:00+00'
+              ),
+              1
+            )
+            ON CONFLICT (tenant_id, sensor_id, window_started_at)
+            DO UPDATE SET initiation_count =
+                              runtime_sensor_rate_window.initiation_count + 1,
+                          updated_at = now()
+            WHERE runtime_sensor_rate_window.initiation_count < %s
+            RETURNING initiation_count
+            """,
+            (tenant_id, sensor_id, _MAX_RUNTIME_EVIDENCE_INITIATIONS_PER_MINUTE),
+        ).fetchone()
+        if row is None:
+            raise ValueError("runtime evidence initiation rate is exceeded")
+
+    @staticmethod
     def _record_runtime_sensor_rate_acceptance(
         connection: psycopg.Connection[Any],
         tenant_id: str,
@@ -6926,21 +7119,39 @@ class PostgresInventoryRepository:
         *,
         byte_count: int,
     ) -> None:
-        connection.execute(
+        row = connection.execute(
             """
             INSERT INTO runtime_sensor_rate_window
               (tenant_id, sensor_id, window_started_at,
                accepted_batch_count, accepted_bytes)
-            VALUES (%s::uuid, %s::uuid, date_trunc('minute', now()), 1, %s)
+            VALUES (
+              %s::uuid, %s::uuid,
+              date_bin(
+                '1 minute', now(), timestamptz '2000-01-01 00:00:00+00'
+              ),
+              1, %s
+            )
             ON CONFLICT (tenant_id, sensor_id, window_started_at)
             DO UPDATE SET accepted_batch_count =
                               runtime_sensor_rate_window.accepted_batch_count + 1,
                           accepted_bytes =
                               runtime_sensor_rate_window.accepted_bytes + EXCLUDED.accepted_bytes,
                           updated_at = now()
+            WHERE runtime_sensor_rate_window.accepted_batch_count < %s
+              AND runtime_sensor_rate_window.accepted_bytes
+                    <= %s - EXCLUDED.accepted_bytes
+            RETURNING accepted_batch_count, accepted_bytes
             """,
-            (tenant_id, sensor_id, byte_count),
-        )
+            (
+                tenant_id,
+                sensor_id,
+                byte_count,
+                _MAX_RUNTIME_EVIDENCE_ACCEPTED_BATCHES_PER_MINUTE,
+                _MAX_RUNTIME_EVIDENCE_ACCEPTED_BYTES_PER_MINUTE,
+            ),
+        ).fetchone()
+        if row is None:
+            raise ValueError("runtime evidence acceptance rate is exceeded")
 
     def record_runtime_evidence_loss(
         self,
@@ -6948,13 +7159,20 @@ class PostgresInventoryRepository:
         sensor_id: str,
         key_id: str,
         receipt_id: str,
-        schema_version: str,
+        requested_schema_version: str,
         sequence_start: int,
         sequence_end: int,
         loss_reason: str,
     ) -> tuple[dict[str, Any], bool]:
         """Record an explicit missing interval without manufacturing evidence or a job."""
 
+        source_contract, resolved_schema_version = (
+            self._resolve_runtime_evidence_schema_for_sensor(
+                sensor_id=sensor_id,
+                key_id=key_id,
+                requested_schema_version=requested_schema_version,
+            )
+        )
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 context = connection.execute(
@@ -6971,9 +7189,12 @@ class PostgresInventoryRepository:
                 ).fetchone()
                 if context is None:
                     raise ValueError("runtime sensor identity is unavailable")
+                if context["source_contract"] != source_contract:
+                    raise ValueError("runtime sensor identity or contract is unavailable")
                 existing = connection.execute(
                     """
-                    SELECT id, server_received_at
+                    SELECT id, source_contract, requested_schema_version,
+                           resolved_schema_version, server_received_at
                     FROM runtime_evidence_receipt
                     WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
                       AND sensor_epoch = %s AND receipt_kind = 'loss'
@@ -6989,6 +7210,16 @@ class PostgresInventoryRepository:
                     ),
                 ).fetchone()
                 if existing is not None:
+                    if (
+                        existing["source_contract"] != source_contract
+                        or existing["requested_schema_version"]
+                        != requested_schema_version
+                        or existing["resolved_schema_version"]
+                        != resolved_schema_version
+                    ):
+                        raise ValueError(
+                            "runtime evidence loss conflicts with accepted metadata"
+                        )
                     return dict(existing), False
                 checkpoint = connection.execute(
                     """
@@ -7005,11 +7236,13 @@ class PostgresInventoryRepository:
                     """
                     INSERT INTO runtime_evidence_receipt
                       (id, tenant_id, sensor_id, key_id, sensor_epoch, receipt_kind,
-                       source_contract, schema_version, byte_count,
+                       source_contract, requested_schema_version,
+                       resolved_schema_version, byte_count,
                        sequence_start, sequence_end, loss_reason)
                     VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, 'loss',
-                            %s, %s, 0, %s, %s, %s)
-                    RETURNING id, server_received_at
+                            %s, %s, %s, 0, %s, %s, %s)
+                    RETURNING id, source_contract, requested_schema_version,
+                              resolved_schema_version, server_received_at
                     """,
                     (
                         receipt_id,
@@ -7018,7 +7251,8 @@ class PostgresInventoryRepository:
                         key_id,
                         context["epoch"],
                         context["source_contract"],
-                        schema_version,
+                        requested_schema_version,
+                        resolved_schema_version,
                         sequence_start,
                         sequence_end,
                         loss_reason,
@@ -7176,7 +7410,9 @@ class PostgresInventoryRepository:
                     )
                     SELECT claimed.*, receipt.sensor_id, receipt.key_id,
                            receipt.upload_intent_id, receipt.sensor_epoch,
-                           receipt.source_contract, receipt.schema_version,
+                           receipt.source_contract,
+                           receipt.requested_schema_version,
+                           receipt.resolved_schema_version,
                            receipt.batch_digest, receipt.byte_count,
                            receipt.sequence_start, receipt.sequence_end,
                            receipt.source_observed_started_at,
@@ -7622,6 +7858,9 @@ class PostgresInventoryRepository:
                        job.result, job.error_code, job.error_summary,
                        job.created_at, job.started_at, job.completed_at,
                        receipt.sensor_id, receipt.sensor_epoch,
+                       receipt.source_contract,
+                       receipt.requested_schema_version,
+                       receipt.resolved_schema_version,
                        receipt.sequence_start, receipt.sequence_end
                 FROM runtime_evidence_normalization_job job
                 JOIN runtime_evidence_receipt receipt
@@ -7641,7 +7880,8 @@ class PostgresInventoryRepository:
             rows = connection.execute(
                 """
                 SELECT id, sensor_id, key_id, sensor_epoch, receipt_kind,
-                       source_contract, schema_version, batch_digest, byte_count,
+                       source_contract, requested_schema_version,
+                       resolved_schema_version, batch_digest, byte_count,
                        sequence_start, sequence_end, source_observed_started_at,
                        source_observed_ended_at, server_received_at, loss_reason
                 FROM runtime_evidence_receipt

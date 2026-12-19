@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -80,7 +81,7 @@ def _reserve_and_accept(
         key_id=identity["key_id"],
         intent_id=intent_id,
         source_contract="runtime_sensor",
-        schema_version="runtime-sensor.ocsf.v1",
+        requested_schema_version="1",
         content_type="application/zip",
         expected_bytes=2048,
         batch_digest=batch_digest,
@@ -92,6 +93,8 @@ def _reserve_and_accept(
     )
     assert created is True
     assert str(intent["id"]) == intent_id
+    assert intent["requested_schema_version"] == "1"
+    assert intent["resolved_schema_version"] == "1"
     assert intent["object_key"].endswith(f"/{identity['sensor_id']}/1/{intent_id}.zip")
     assert intent["object_key"].startswith("runtime-evidence/v1/")
     accepted, accepted_created = repository.accept_runtime_evidence_upload(
@@ -106,6 +109,8 @@ def _reserve_and_accept(
     assert accepted_created is True
     assert str(accepted["receipt_id"]) == receipt_id
     assert str(accepted["job_id"]) == job_id
+    assert accepted["requested_schema_version"] == "1"
+    assert accepted["resolved_schema_version"] == "1"
     return accepted, intent_id, receipt_id, job_id
 
 
@@ -279,6 +284,150 @@ def test_enrollment_is_single_use_server_resolved_and_replay_safe() -> None:
         )
 
 
+def test_schema_versions_are_exact_server_resolved_and_rejections_are_bounded() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeSchema{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    openshell_identity = _enroll_sensor(
+        repository, tenant_id, source_contract="openshell"
+    )
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+
+    runtime_intent, runtime_created = repository.create_runtime_evidence_upload_intent(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        intent_id=str(uuid.uuid4()),
+        source_contract="runtime_sensor",
+        requested_schema_version="1",
+        content_type="application/zip",
+        expected_bytes=1024,
+        batch_digest=_digest("schema-runtime-v1"),
+        sequence_start=1,
+        sequence_end=1,
+        source_observed_started_at=observed_at,
+        source_observed_ended_at=observed_at,
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    assert runtime_created is True
+    assert runtime_intent["requested_schema_version"] == "1"
+    assert runtime_intent["resolved_schema_version"] == "1"
+
+    openshell_intent, openshell_created = (
+        repository.create_runtime_evidence_upload_intent(
+            sensor_id=openshell_identity["sensor_id"],
+            key_id=openshell_identity["key_id"],
+            intent_id=str(uuid.uuid4()),
+            source_contract="openshell",
+            requested_schema_version="1",
+            content_type="application/zip",
+            expected_bytes=1024,
+            batch_digest=_digest("schema-openshell-v1"),
+            sequence_start=1,
+            sequence_end=1,
+            source_observed_started_at=observed_at,
+            source_observed_ended_at=observed_at,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+    )
+    assert openshell_created is True
+    assert openshell_intent["requested_schema_version"] == "1"
+    assert openshell_intent["resolved_schema_version"] == "1"
+
+    with pytest.raises(ValueError, match="identity or contract"):
+        repository.create_runtime_evidence_upload_intent(
+            sensor_id=identity["sensor_id"],
+            key_id=identity["key_id"],
+            intent_id=str(uuid.uuid4()),
+            source_contract="openshell",
+            requested_schema_version="1",
+            content_type="application/zip",
+            expected_bytes=1024,
+            batch_digest=_digest("schema-wrong-contract"),
+            sequence_start=2,
+            sequence_end=2,
+            source_observed_started_at=observed_at,
+            source_observed_ended_at=observed_at,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+
+    rejected_versions = ("2", " 1", "01", "v1", "1.0", "runtime-sensor.ocsf.v1")
+    for offset, requested in enumerate(rejected_versions, start=2):
+        with pytest.raises(ValueError, match="schema version is unsupported"):
+            repository.create_runtime_evidence_upload_intent(
+                sensor_id=identity["sensor_id"],
+                key_id=identity["key_id"],
+                intent_id=str(uuid.uuid4()),
+                source_contract="runtime_sensor",
+                requested_schema_version=requested,
+                content_type="application/zip",
+                expected_bytes=1024,
+                batch_digest=_digest(f"schema-rejected-{requested}"),
+                sequence_start=offset,
+                sequence_end=offset,
+                source_observed_started_at=observed_at,
+                source_observed_ended_at=observed_at,
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+
+    with psycopg.connect(DSN) as connection:
+        intent_count = connection.execute(
+            """
+            SELECT count(*) FROM runtime_evidence_upload_intent
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()[0]
+        initiation_count = connection.execute(
+            """
+            SELECT sum(initiation_count) FROM runtime_sensor_rate_window
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()[0]
+        schema_health = connection.execute(
+            """
+            SELECT schema_rejection_count, last_unsupported_schema_version,
+                   last_schema_rejection_at
+            FROM runtime_sensor
+            WHERE tenant_id = %s::uuid AND id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()
+    assert intent_count == 1
+    assert initiation_count == 1
+    assert schema_health[0] == len(rejected_versions)
+    assert schema_health[1] == "runtime-sensor.ocsf.v1"
+    assert schema_health[2] is not None
+
+    with pytest.raises(ValueError, match="schema version is unsupported"):
+        repository.record_runtime_evidence_loss(
+            sensor_id=identity["sensor_id"],
+            key_id=identity["key_id"],
+            receipt_id=str(uuid.uuid4()),
+            requested_schema_version="2",
+            sequence_start=20,
+            sequence_end=21,
+            loss_reason="unsupported_sender",
+        )
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            """
+            SELECT count(*) FROM runtime_evidence_receipt
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            """
+            SELECT count(*) FROM runtime_evidence_order_event
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()[0] == 0
+
+
 def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
     assert DSN
     migrate(DSN)
@@ -297,6 +446,15 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
         observed_at=observed_at,
     )
     assert third["highest_contiguous_sequence"] == 0
+    initial_events = repository.list_runtime_evidence_order_events(
+        tenant_id, identity["sensor_id"]
+    )
+    assert {
+        (int(event["sequence_start"]), int(event["sequence_end"]))
+        for event in initial_events
+        if event["event_type"] == "gap_detected"
+    } == {(1, 2)}
+    assert not any(event["event_type"] == "gap_resolved" for event in initial_events)
     repeated_acceptance, repeated_acceptance_created = (
         repository.accept_runtime_evidence_upload(
             sensor_id=identity["sensor_id"],
@@ -311,7 +469,7 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
     assert repeated_acceptance_created is False
     assert str(repeated_acceptance["receipt_id"]) == third_receipt
     assert str(repeated_acceptance["job_id"]) == third_job
-    first, _, _, first_job = _reserve_and_accept(
+    first, _, first_receipt, first_job = _reserve_and_accept(
         repository,
         identity,
         label="sequence-one-two",
@@ -320,6 +478,18 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
         observed_at=observed_at - timedelta(seconds=20),
     )
     assert first["highest_contiguous_sequence"] == 3
+    resolved_events = [
+        event
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, identity["sensor_id"]
+        )
+        if event["event_type"] == "gap_resolved"
+    ]
+    assert [
+        (int(event["sequence_start"]), int(event["sequence_end"]))
+        for event in resolved_events
+    ] == [(1, 2)]
+    assert str(resolved_events[0]["receipt_id"]) == first_receipt
     divergent, _, divergent_receipt, divergent_job = _reserve_and_accept(
         repository,
         identity,
@@ -334,7 +504,7 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         receipt_id=str(uuid.uuid4()),
-        schema_version="runtime-sensor.ocsf.v1",
+        requested_schema_version="1",
         sequence_start=4,
         sequence_end=5,
         loss_reason="buffer_overflow",
@@ -344,7 +514,7 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         receipt_id=str(uuid.uuid4()),
-        schema_version="runtime-sensor.ocsf.v1",
+        requested_schema_version="1",
         sequence_start=4,
         sequence_end=5,
         loss_reason="buffer_overflow",
@@ -371,6 +541,8 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
     } <= event_types
     receipts = repository.list_runtime_evidence_receipts(tenant_id, identity["sensor_id"])
     assert len(receipts) == 4
+    assert {receipt["requested_schema_version"] for receipt in receipts} == {"1"}
+    assert {receipt["resolved_schema_version"] for receipt in receipts} == {"1"}
     assert repository.list_runtime_evidence_receipts(
         other_tenant, identity["sensor_id"]
     ) == []
@@ -381,7 +553,7 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
         key_id=identity["key_id"],
         intent_id=str(uuid.uuid4()),
         source_contract="runtime_sensor",
-        schema_version="runtime-sensor.ocsf.v1",
+        requested_schema_version="1",
         content_type="application/zip",
         expected_bytes=2048,
         batch_digest=_digest("batch:sequence-three"),
@@ -400,7 +572,7 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
             key_id=identity["key_id"],
             intent_id=str(uuid.uuid4()),
             source_contract="runtime_sensor",
-            schema_version="runtime-sensor.ocsf.v1",
+            requested_schema_version="1",
             content_type="application/zip",
             expected_bytes=2048,
             batch_digest=_digest("batch:cross-epoch"),
@@ -450,6 +622,16 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
                 (cross_epoch_intent["id"],),
             )
         connection.rollback()
+        with pytest.raises(psycopg.errors.CheckViolation):
+            connection.execute(
+                """
+                UPDATE runtime_evidence_upload_intent
+                SET resolved_schema_version = '2'
+                WHERE id = %s::uuid
+                """,
+                (cross_epoch_intent["id"],),
+            )
+        connection.rollback()
         with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
             connection.execute(
                 "UPDATE runtime_evidence_receipt SET sequence_end = 9 WHERE id = %s::uuid",
@@ -472,11 +654,12 @@ def test_receipts_preserve_gap_late_loss_and_contradiction_truth() -> None:
                 """
                 INSERT INTO runtime_evidence_receipt
                   (id, tenant_id, sensor_id, key_id, upload_intent_id,
-                   sensor_epoch, receipt_kind, source_contract, schema_version,
+                   sensor_epoch, receipt_kind, source_contract,
+                   requested_schema_version, resolved_schema_version,
                    batch_digest, byte_count, sequence_start, sequence_end,
                    source_observed_started_at, source_observed_ended_at)
                 VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid,
-                        2, 'evidence', 'runtime_sensor', 'runtime-sensor.ocsf.v1',
+                        2, 'evidence', 'runtime_sensor', '1', '1',
                         %s, 2048, 8, 8, now(), now())
                 """,
                 (
@@ -516,7 +699,7 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
         key_id=identity["key_id"],
         intent_id=intent_id,
         source_contract="runtime_sensor",
-        schema_version="runtime-sensor.ocsf.v1",
+        requested_schema_version="1",
         content_type="application/zip",
         expected_bytes=2048,
         batch_digest=expected_digest,
@@ -573,7 +756,7 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
         key_id=identity["key_id"],
         intent_id=pending_intent,
         source_contract="runtime_sensor",
-        schema_version="runtime-sensor.ocsf.v1",
+        requested_schema_version="1",
         content_type="application/zip",
         expected_bytes=1024,
         batch_digest=_digest("teardown-pending"),
@@ -650,7 +833,7 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
             key_id=identity["key_id"],
             intent_id=str(uuid.uuid4()),
             source_contract="runtime_sensor",
-            schema_version="runtime-sensor.ocsf.v1",
+            requested_schema_version="1",
             content_type="application/zip",
             expected_bytes=1,
             batch_digest=_digest("revoked"),
@@ -707,7 +890,7 @@ def test_gaps_are_canonical_and_loss_overlap_is_a_contradiction() -> None:
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         receipt_id=partial_loss_id,
-        schema_version="runtime-sensor.ocsf.v1",
+        requested_schema_version="1",
         sequence_start=25,
         sequence_end=35,
         loss_reason="partial_buffer_report",
@@ -738,7 +921,7 @@ def test_gaps_are_canonical_and_loss_overlap_is_a_contradiction() -> None:
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         receipt_id=loss_id,
-        schema_version="runtime-sensor.ocsf.v1",
+        requested_schema_version="1",
         sequence_start=2,
         sequence_end=3,
         loss_reason="late_buffer_report",
@@ -754,6 +937,227 @@ def test_gaps_are_canonical_and_loss_overlap_is_a_contradiction() -> None:
     sensor = repository.list_runtime_sensors(tenant_id)[0]
     assert sensor["highest_contiguous_sequence"] == 10
     assert sensor["contradiction_count"] == 2
+
+
+def test_gap_resolutions_are_exact_for_partial_fills_and_loss_overlap() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeGapResolution{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=2)
+
+    _reserve_and_accept(
+        repository,
+        identity,
+        label="resolution-sequence-5",
+        sequence_start=5,
+        sequence_end=5,
+        observed_at=observed_at,
+    )
+    partial, _, partial_receipt, _ = _reserve_and_accept(
+        repository,
+        identity,
+        label="resolution-sequence-2-3",
+        sequence_start=2,
+        sequence_end=3,
+        observed_at=observed_at + timedelta(seconds=10),
+    )
+    assert partial["highest_contiguous_sequence"] == 0
+    partial_resolutions = {
+        (int(event["sequence_start"]), int(event["sequence_end"]))
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, identity["sensor_id"]
+        )
+        if event["event_type"] == "gap_resolved"
+        and str(event["receipt_id"]) == partial_receipt
+    }
+    assert partial_resolutions == {(2, 3)}
+
+    first, _, _, _ = _reserve_and_accept(
+        repository,
+        identity,
+        label="resolution-sequence-1",
+        sequence_start=1,
+        sequence_end=1,
+        observed_at=observed_at + timedelta(seconds=20),
+    )
+    assert first["highest_contiguous_sequence"] == 3
+    fourth, _, _, _ = _reserve_and_accept(
+        repository,
+        identity,
+        label="resolution-sequence-4",
+        sequence_start=4,
+        sequence_end=4,
+        observed_at=observed_at + timedelta(seconds=30),
+    )
+    assert fourth["highest_contiguous_sequence"] == 5
+    all_resolutions = {
+        (int(event["sequence_start"]), int(event["sequence_end"]))
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, identity["sensor_id"]
+        )
+        if event["event_type"] == "gap_resolved"
+    }
+    assert all_resolutions == {(1, 1), (2, 3), (4, 4)}
+    assert not any(start <= 5 <= end for start, end in all_resolutions)
+
+    island_identity = _enroll_sensor(repository, tenant_id)
+    _reserve_and_accept(
+        repository,
+        island_identity,
+        label="island-1",
+        sequence_start=1,
+        sequence_end=1,
+        observed_at=observed_at,
+    )
+    _reserve_and_accept(
+        repository,
+        island_identity,
+        label="island-3",
+        sequence_start=3,
+        sequence_end=3,
+        observed_at=observed_at + timedelta(seconds=10),
+    )
+    _reserve_and_accept(
+        repository,
+        island_identity,
+        label="island-5",
+        sequence_start=5,
+        sequence_end=5,
+        observed_at=observed_at + timedelta(seconds=20),
+    )
+    bridge, _, bridge_receipt, _ = _reserve_and_accept(
+        repository,
+        island_identity,
+        label="island-bridge-2-4",
+        sequence_start=2,
+        sequence_end=4,
+        observed_at=observed_at + timedelta(seconds=30),
+    )
+    assert bridge["highest_contiguous_sequence"] == 5
+    assert bridge["contradiction"] is True
+    bridge_resolutions = {
+        (int(event["sequence_start"]), int(event["sequence_end"]))
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, island_identity["sensor_id"]
+        )
+        if event["event_type"] == "gap_resolved"
+        and str(event["receipt_id"]) == bridge_receipt
+    }
+    assert bridge_resolutions == {(2, 2), (4, 4)}
+
+    loss, loss_created = repository.record_runtime_evidence_loss(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        receipt_id=str(uuid.uuid4()),
+        requested_schema_version="1",
+        sequence_start=6,
+        sequence_end=7,
+        loss_reason="buffer_overflow",
+    )
+    assert loss_created is True
+    evidence_after_loss, _, evidence_after_loss_receipt, _ = _reserve_and_accept(
+        repository,
+        identity,
+        label="evidence-after-loss-6-7",
+        sequence_start=6,
+        sequence_end=7,
+        observed_at=observed_at + timedelta(seconds=40),
+    )
+    assert evidence_after_loss["contradiction"] is True
+    assert evidence_after_loss["highest_contiguous_sequence"] == 7
+    overlap_events = [
+        event
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, identity["sensor_id"]
+        )
+        if str(event["receipt_id"]) == evidence_after_loss_receipt
+    ]
+    assert {event["event_type"] for event in overlap_events} == {
+        "contradiction",
+        "gap_resolved",
+        "late_delivery",
+    }
+    assert any(
+        str(event["receipt_id"]) == str(loss["id"])
+        and event["event_type"] == "loss"
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, identity["sensor_id"]
+        )
+    )
+
+
+def test_concurrent_gap_fillers_are_serialized_without_duplicate_resolution() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeGapConcurrent{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=2)
+    _reserve_and_accept(
+        repository,
+        identity,
+        label="concurrent-anchor-4",
+        sequence_start=4,
+        sequence_end=4,
+        observed_at=observed_at,
+    )
+
+    pending: list[tuple[str, str, str, str, int]] = []
+    for sequence in (2, 3):
+        intent_id = str(uuid.uuid4())
+        receipt_id = str(uuid.uuid4())
+        job_id = str(uuid.uuid4())
+        digest = _digest(f"concurrent-gap-{sequence}")
+        repository.create_runtime_evidence_upload_intent(
+            sensor_id=identity["sensor_id"],
+            key_id=identity["key_id"],
+            intent_id=intent_id,
+            source_contract="runtime_sensor",
+            requested_schema_version="1",
+            content_type="application/zip",
+            expected_bytes=2048,
+            batch_digest=digest,
+            sequence_start=sequence,
+            sequence_end=sequence,
+            source_observed_started_at=observed_at + timedelta(seconds=sequence),
+            source_observed_ended_at=observed_at + timedelta(seconds=sequence),
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        pending.append((intent_id, receipt_id, job_id, digest, sequence))
+
+    def accept_pending(item: tuple[str, str, str, str, int]) -> dict[str, object]:
+        intent_id, receipt_id, job_id, digest, _ = item
+        accepted, created = repository.accept_runtime_evidence_upload(
+            sensor_id=identity["sensor_id"],
+            key_id=identity["key_id"],
+            intent_id=intent_id,
+            receipt_id=receipt_id,
+            job_id=job_id,
+            storage_observed_bytes=2048,
+            storage_observed_digest=digest,
+        )
+        assert created is True
+        return accepted
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        accepted = list(executor.map(accept_pending, pending))
+    assert {int(item["highest_contiguous_sequence"]) for item in accepted} == {0}
+    resolution_events = [
+        event
+        for event in repository.list_runtime_evidence_order_events(
+            tenant_id, identity["sensor_id"]
+        )
+        if event["event_type"] == "gap_resolved"
+    ]
+    assert {
+        (int(event["sequence_start"]), int(event["sequence_end"]))
+        for event in resolution_events
+    } == {(2, 2), (3, 3)}
+    assert len(resolution_events) == 2
+    sensor = repository.list_runtime_sensors(tenant_id)[0]
+    assert sensor["highest_contiguous_sequence"] == 0
 
 
 def test_exhausted_leases_and_cleanup_requeue_preserve_locator() -> None:
@@ -875,6 +1279,248 @@ def test_exhausted_leases_and_cleanup_requeue_preserve_locator() -> None:
             "SELECT object_key FROM runtime_evidence_upload_intent WHERE id = %s::uuid",
             (intent_id,),
         ).fetchone()[0] is None
+
+
+def test_rate_limits_retention_and_abandoned_upload_expiry_are_bounded() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeRate{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+    intent_id = str(uuid.uuid4())
+    batch_digest = _digest("rate-accepted")
+    repository.create_runtime_evidence_upload_intent(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        intent_id=intent_id,
+        source_contract="runtime_sensor",
+        requested_schema_version="1",
+        content_type="application/zip",
+        expected_bytes=2048,
+        batch_digest=batch_digest,
+        sequence_start=1,
+        sequence_end=1,
+        source_observed_started_at=observed_at,
+        source_observed_ended_at=observed_at,
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            """
+            UPDATE runtime_sensor_rate_window
+            SET initiation_count = 100000
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        )
+    rejected_digest = _digest("rate-rejected-initiation")
+    with pytest.raises(ValueError, match="initiation rate is exceeded"):
+        repository.create_runtime_evidence_upload_intent(
+            sensor_id=identity["sensor_id"],
+            key_id=identity["key_id"],
+            intent_id=str(uuid.uuid4()),
+            source_contract="runtime_sensor",
+            requested_schema_version="1",
+            content_type="application/zip",
+            expected_bytes=1024,
+            batch_digest=rejected_digest,
+            sequence_start=2,
+            sequence_end=2,
+            source_observed_started_at=observed_at,
+            source_observed_ended_at=observed_at,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM runtime_evidence_upload_intent WHERE batch_digest = %s",
+            (rejected_digest,),
+        ).fetchone()[0] == 0
+        connection.execute(
+            """
+            UPDATE runtime_sensor_rate_window
+            SET initiation_count = 1, accepted_batch_count = 100000,
+                accepted_bytes = 0
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        )
+
+    with pytest.raises(ValueError, match="acceptance rate is exceeded"):
+        repository.accept_runtime_evidence_upload(
+            sensor_id=identity["sensor_id"],
+            key_id=identity["key_id"],
+            intent_id=intent_id,
+            receipt_id=str(uuid.uuid4()),
+            job_id=str(uuid.uuid4()),
+            storage_observed_bytes=2048,
+            storage_observed_digest=batch_digest,
+        )
+    with psycopg.connect(DSN) as connection:
+        state = connection.execute(
+            "SELECT state FROM runtime_evidence_upload_intent WHERE id = %s::uuid",
+            (intent_id,),
+        ).fetchone()[0]
+        receipt_count = connection.execute(
+            "SELECT count(*) FROM runtime_evidence_receipt WHERE upload_intent_id = %s::uuid",
+            (intent_id,),
+        ).fetchone()[0]
+        checkpoint = connection.execute(
+            """
+            SELECT accepted_count FROM runtime_sensor_checkpoint
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid AND sensor_epoch = 1
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()[0]
+        assert state == "staging"
+        assert receipt_count == 0
+        assert checkpoint == 0
+        connection.execute(
+            """
+            UPDATE runtime_sensor_rate_window
+            SET accepted_batch_count = 0, accepted_bytes = 0
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        )
+
+    receipt_id = str(uuid.uuid4())
+    job_id = str(uuid.uuid4())
+    accepted, accepted_created = repository.accept_runtime_evidence_upload(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        intent_id=intent_id,
+        receipt_id=receipt_id,
+        job_id=job_id,
+        storage_observed_bytes=2048,
+        storage_observed_digest=batch_digest,
+    )
+    assert accepted_created is True
+    assert str(accepted["receipt_id"]) == receipt_id
+    with psycopg.connect(DSN) as connection:
+        accepted_count = connection.execute(
+            """
+            SELECT accepted_batch_count FROM runtime_sensor_rate_window
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()[0]
+    replayed, replayed_created = repository.accept_runtime_evidence_upload(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        intent_id=intent_id,
+        receipt_id=str(uuid.uuid4()),
+        job_id=str(uuid.uuid4()),
+        storage_observed_bytes=2048,
+        storage_observed_digest=batch_digest,
+    )
+    assert replayed_created is False
+    assert str(replayed["receipt_id"]) == receipt_id
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            """
+            SELECT accepted_batch_count FROM runtime_sensor_rate_window
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()[0] == accepted_count
+
+    abandoned_id = str(uuid.uuid4())
+    repository.create_runtime_evidence_upload_intent(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        intent_id=abandoned_id,
+        source_contract="runtime_sensor",
+        requested_schema_version="1",
+        content_type="application/zip",
+        expected_bytes=1024,
+        batch_digest=_digest("rate-abandoned"),
+        sequence_start=2,
+        sequence_end=2,
+        source_observed_started_at=observed_at,
+        source_observed_ended_at=observed_at,
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            """
+            UPDATE runtime_evidence_upload_intent
+            SET created_at = now() - interval '2 hours',
+                expires_at = now() - interval '1 hour'
+            WHERE id = %s::uuid
+            """,
+            (abandoned_id,),
+        )
+    cleanup_jobs = repository.expire_runtime_evidence_uploads(limit=10)
+    assert len(cleanup_jobs) == 1
+    assert repository.expire_runtime_evidence_uploads(limit=10) == []
+    with psycopg.connect(DSN) as connection:
+        abandoned = connection.execute(
+            """
+            SELECT intent.state, count(cleanup.id)
+            FROM runtime_evidence_upload_intent intent
+            LEFT JOIN runtime_evidence_object_cleanup_job cleanup
+              ON cleanup.tenant_id = intent.tenant_id
+             AND cleanup.upload_intent_id = intent.id
+            WHERE intent.id = %s::uuid
+            GROUP BY intent.state
+            """,
+            (abandoned_id,),
+        ).fetchone()
+        assert abandoned == ("expired", 1)
+        connection.execute(
+            """
+            INSERT INTO runtime_sensor_rate_window
+              (tenant_id, sensor_id, window_started_at)
+            VALUES
+              (%s::uuid, %s::uuid,
+               date_bin('1 minute', now(), timestamptz '2000-01-01 00:00:00+00')
+                 - interval '49 hours'),
+              (%s::uuid, %s::uuid,
+               date_bin('1 minute', now(), timestamptz '2000-01-01 00:00:00+00')
+                 - interval '48 hours')
+            """,
+            (
+                tenant_id,
+                identity["sensor_id"],
+                tenant_id,
+                identity["sensor_id"],
+            ),
+        )
+
+    assert repository.purge_runtime_sensor_rate_windows(
+        retention_hours=24, limit=1
+    ) == 1
+    with psycopg.connect(DSN) as connection:
+        old_count, live_count = connection.execute(
+            """
+            SELECT
+              count(*) FILTER (WHERE window_started_at < now() - interval '24 hours'),
+              count(*) FILTER (WHERE window_started_at >= now() - interval '1 hour')
+            FROM runtime_sensor_rate_window
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        ).fetchone()
+        assert old_count == 1
+        assert live_count == 1
+        expiry_index = connection.execute(
+            """
+            SELECT indexdef FROM pg_indexes
+            WHERE schemaname = current_schema()
+              AND indexname = 'runtime_evidence_upload_expiry_idx'
+            """
+        ).fetchone()[0]
+    assert "expires_at" in expiry_index
+    assert "WHERE" in expiry_index and "staging" in expiry_index
+    assert repository.purge_runtime_sensor_rate_windows(
+        retention_hours=24, limit=10
+    ) == 1
+    with pytest.raises(ValueError, match="retention"):
+        repository.purge_runtime_sensor_rate_windows(retention_hours=0)
+    with pytest.raises(ValueError, match="limit"):
+        repository.purge_runtime_sensor_rate_windows(limit=0)
 
 
 def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:

@@ -58,6 +58,16 @@ CREATE TABLE runtime_sensor (
     updated_at timestamptz NOT NULL DEFAULT now(),
     disabled_at timestamptz,
     deleted_at timestamptz,
+    schema_rejection_count bigint NOT NULL DEFAULT 0 CHECK (schema_rejection_count >= 0),
+    last_schema_rejection_at timestamptz,
+    last_unsupported_schema_version text CHECK (
+        last_unsupported_schema_version IS NULL
+        OR (
+            char_length(last_unsupported_schema_version) BETWEEN 1 AND 64
+            AND last_unsupported_schema_version ~ '^[a-z0-9][a-z0-9._-]*$'
+        )
+    ),
+    CHECK ((schema_rejection_count = 0) = (last_schema_rejection_at IS NULL)),
     CHECK (
         (lifecycle_state = 'active' AND disabled_at IS NULL AND deleted_at IS NULL)
         OR (lifecycle_state = 'disabled' AND disabled_at IS NOT NULL AND deleted_at IS NULL)
@@ -142,6 +152,9 @@ CREATE TABLE runtime_sensor_rate_window (
     PRIMARY KEY (tenant_id, sensor_id, window_started_at)
 );
 
+CREATE INDEX runtime_sensor_rate_window_expiry_idx
+    ON runtime_sensor_rate_window (window_started_at, tenant_id, sensor_id);
+
 CREATE TABLE runtime_evidence_upload_intent (
     id uuid PRIMARY KEY,
     tenant_id uuid NOT NULL,
@@ -154,7 +167,21 @@ CREATE TABLE runtime_evidence_upload_intent (
     source_contract text NOT NULL CHECK (
         source_contract IN ('openshell', 'runtime_sensor')
     ),
-    schema_version text NOT NULL CHECK (char_length(schema_version) BETWEEN 1 AND 64),
+    requested_schema_version text NOT NULL CHECK (
+        char_length(requested_schema_version) BETWEEN 1 AND 64
+        AND requested_schema_version ~ '^[a-z0-9][a-z0-9._-]*$'
+    ),
+    resolved_schema_version text NOT NULL CHECK (
+        char_length(resolved_schema_version) BETWEEN 1 AND 64
+        AND resolved_schema_version ~ '^[a-z0-9][a-z0-9._-]*$'
+    ),
+    CHECK (
+        (source_contract = 'openshell'
+          AND requested_schema_version = '1' AND resolved_schema_version = '1')
+        OR
+        (source_contract = 'runtime_sensor'
+          AND requested_schema_version = '1' AND resolved_schema_version = '1')
+    ),
     content_type text NOT NULL CHECK (content_type IN ('application/gzip', 'application/zip')),
     object_key text CHECK (
         object_key IS NULL
@@ -227,6 +254,11 @@ CREATE INDEX runtime_evidence_upload_sensor_state_idx
     ON runtime_evidence_upload_intent
        (tenant_id, sensor_id, state, created_at DESC, id);
 
+CREATE INDEX runtime_evidence_upload_expiry_idx
+    ON runtime_evidence_upload_intent (expires_at, id)
+    INCLUDE (tenant_id)
+    WHERE state = 'staging';
+
 CREATE UNIQUE INDEX runtime_evidence_upload_object_key_idx
     ON runtime_evidence_upload_intent (object_key)
     WHERE object_key IS NOT NULL;
@@ -247,7 +279,21 @@ CREATE TABLE runtime_evidence_receipt (
     source_contract text NOT NULL CHECK (
         source_contract IN ('openshell', 'runtime_sensor')
     ),
-    schema_version text NOT NULL CHECK (char_length(schema_version) BETWEEN 1 AND 64),
+    requested_schema_version text NOT NULL CHECK (
+        char_length(requested_schema_version) BETWEEN 1 AND 64
+        AND requested_schema_version ~ '^[a-z0-9][a-z0-9._-]*$'
+    ),
+    resolved_schema_version text NOT NULL CHECK (
+        char_length(resolved_schema_version) BETWEEN 1 AND 64
+        AND resolved_schema_version ~ '^[a-z0-9][a-z0-9._-]*$'
+    ),
+    CHECK (
+        (source_contract = 'openshell'
+          AND requested_schema_version = '1' AND resolved_schema_version = '1')
+        OR
+        (source_contract = 'runtime_sensor'
+          AND requested_schema_version = '1' AND resolved_schema_version = '1')
+    ),
     batch_digest text CHECK (batch_digest IS NULL OR batch_digest ~ '^[0-9a-f]{64}$'),
     byte_count bigint NOT NULL CHECK (byte_count BETWEEN 0 AND 262144000),
     sequence_start bigint NOT NULL CHECK (
@@ -330,7 +376,8 @@ BEGIN
           AND receipt.id = NEW.accepted_receipt_id
           AND receipt.receipt_kind = 'evidence'
           AND receipt.source_contract = NEW.source_contract
-          AND receipt.schema_version = NEW.schema_version
+          AND receipt.requested_schema_version = NEW.requested_schema_version
+          AND receipt.resolved_schema_version = NEW.resolved_schema_version
           AND receipt.batch_digest = NEW.batch_digest
           AND receipt.byte_count = NEW.expected_bytes
           AND receipt.sequence_start = NEW.sequence_start
@@ -409,6 +456,11 @@ CREATE UNIQUE INDEX runtime_evidence_gap_detected_interval_idx
     ON runtime_evidence_order_event
        (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
     WHERE event_type = 'gap_detected';
+
+CREATE UNIQUE INDEX runtime_evidence_gap_resolved_interval_idx
+    ON runtime_evidence_order_event
+       (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
+    WHERE event_type = 'gap_resolved';
 
 CREATE TABLE runtime_evidence_normalization_job (
     id uuid PRIMARY KEY,

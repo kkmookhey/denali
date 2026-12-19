@@ -34,6 +34,13 @@ sensor's bounded health metadata without retaining the payload. OTLP, Agent Beac
 Falco use this same transport only after separate mapping and privacy reviews. This receiver is
 not an arbitrary JSON, log, trace, or packet ingestion endpoint.
 
+Version 1 uses the exact outer-bundle schema value `1` for both `openshell` and `runtime_sensor`,
+matching the two connector manifest contracts. Requested and resolved values are stored
+separately even though they are equal in this first exact-match registry. Values such as `v1`,
+`1.0`, `01`, `runtime-sensor.ocsf.v1`, and `latest` are not aliases. Per-record OCSF versions and
+the OpenShell policy/prover versions remain independently validated inner evidence and are not
+transport schema identifiers.
+
 ### Enrollment and sensor identity
 
 An authenticated organization administrator creates an enrollment through a Clerk-protected
@@ -114,6 +121,13 @@ Server receipt time is authoritative for service freshness. Sensor-observed time
 future, reversed, or excessive-skew intervals are retained as clock-health findings and cannot
 rewrite receipt ordering.
 
+A `gap_resolved` event names only the exact intersection between a newly accepted evidence
+interval and the previously open union of `gap_detected` intervals. It is recorded even when an
+out-of-order partial fill does not advance the contiguous checkpoint, and it never includes an
+already received bridge sequence. Evidence/loss overlap is a contradiction regardless of which
+receipt arrived first; a later evidence receipt may close current missingness without erasing the
+immutable historical loss.
+
 ### Durable normalization and evaluation
 
 PostgreSQL stores the receipt and normalization job before the API responds. A Modal worker is
@@ -155,6 +169,12 @@ intents, nonce lifetime, clock skew, lease, retry, and retention limits. Rate an
 state is durable or enforced by shared infrastructure; it is not a process-local counter or lock.
 Decompression and archive parsing defend against path escape, links, duplicate names/keys, and
 compression bombs before normalization.
+
+The initial persistence boundary atomically limits each sensor to 120 newly created upload intents,
+120 newly accepted receipts, and 524,288,000 accepted bytes per UTC minute. Exact replays do not
+consume another bucket entry. Rate windows have a globally indexed, bounded purge primitive whose
+default 24-hour retention cannot remove the current or near-current bucket. Staging upload expiry
+uses a partial `(expires_at, id)` index and queues object deletion exactly once.
 
 The allowlist excludes prompts, responses, chain of thought, tool arguments/results, command
 arguments, environment variables, headers, URLs, packet bodies, credentials, tokens, and private
