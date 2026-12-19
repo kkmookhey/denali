@@ -6050,6 +6050,10 @@ class PostgresInventoryRepository:
                     if (
                         existing_rotation["new_public_key_fingerprint"] != fingerprint
                         or (
+                            tenant_id is not None
+                            and existing_rotation["authority_kind"] != "admin"
+                        )
+                        or (
                             current_key_id is not None
                             and existing_rotation["authority_kind"] != "sensor"
                         )

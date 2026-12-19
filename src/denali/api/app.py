@@ -70,6 +70,12 @@ from denali.api.github_oidc import (
     GitHubOidcAuthenticationError,
     GitHubOidcVerifier,
 )
+from denali.api.runtime_evidence import (
+    RuntimeEvidenceObjectStore,
+    install_runtime_evidence_exception_handler,
+    register_runtime_evidence_routes,
+    runtime_evidence_store_from_environment,
+)
 from denali.api.shared_azure_repos import register_shared_azure_repos_routes
 from denali.api.validation import run_durable_validation_job
 from denali.behavioral_runtime import (
@@ -1421,6 +1427,7 @@ def create_app(
     behavioral_runtime_dispatcher: Callable[[str], str | None] | None = None,
     behavior_reasoner_configured: bool | None = None,
     evidence_report_store: EvidenceReportStore | None = None,
+    runtime_evidence_store: RuntimeEvidenceObjectStore | None = None,
     github_actions_token_verifier: GitHubActionsTokenVerifier | None = None,
     shared_connections_client: SharedConnectionsClient | None = None,
     resource_write_service: RemediationService | None = None,
@@ -1480,6 +1487,9 @@ def create_app(
     configured_github_app = github_app_client or _github_app_from_environment()
     configured_azure_repos_client = azure_repos_client or _azure_repos_client_from_environment()
     configured_evidence_store = evidence_report_store or _evidence_store_from_environment()
+    configured_runtime_evidence_store = (
+        runtime_evidence_store or runtime_evidence_store_from_environment()
+    )
     configured_shared_connections_client = (
         shared_connections_client or SharedConnectionsClient.from_environment()
     )
@@ -1561,6 +1571,7 @@ def create_app(
             else os.environ.get("DENALI_BEHAVIOR_REASONER_REVISION", DEFAULT_MODEL_REVISION)
         )
         app.state.evidence_report_store = configured_evidence_store
+        app.state.runtime_evidence_store = configured_runtime_evidence_store
         app.state.shared_connections_client = configured_shared_connections_client
         app.state.github_actions_token_verifier = configured_github_actions_verifier
         app.state.connection_validator = connection_validator or AwsConnectionValidator()
@@ -1708,8 +1719,14 @@ def create_app(
         allow_origins=_cors_origins(),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-Denali-Content-SHA256",
+        ],
     )
+    install_runtime_evidence_exception_handler(app)
 
     from denali.integrations.native_connection_settings import NativeConnectionSettingsUnavailable
 
@@ -1754,6 +1771,14 @@ def create_app(
             "/v1/resource-writes/"
         ):
             return JSONResponse(status_code=422, content={"detail": "invalid resource action"})
+        if request.url.path == "/v1/runtime-evidence" or request.url.path.startswith(
+            "/v1/runtime-evidence/"
+        ):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "invalid runtime evidence request"},
+                headers={"Cache-Control": "no-store"},
+            )
         return await request_validation_exception_handler(request, error)
 
     from psycopg.errors import ReadOnlySqlTransaction
@@ -1972,7 +1997,12 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
             return response
         if request.app.state.auth_mode == "local" or _is_public_request(request):
-            return await call_next(request)
+            response = await call_next(request)
+            if original_path == "/v1/runtime-evidence" or original_path.startswith(
+                "/v1/runtime-evidence/"
+            ):
+                response.headers["Cache-Control"] = "no-store"
+            return response
         authenticator = request.app.state.authenticator
         if authenticator is None:
             return JSONResponse(status_code=503, content={"detail": "authentication unavailable"})
@@ -2014,6 +2044,10 @@ def create_app(
                 content={"detail": "organization admin role is required"},
             )
         response = await call_next(request)
+        if original_path == "/v1/runtime-evidence" or original_path.startswith(
+            "/v1/runtime-evidence/"
+        ):
+            response.headers["Cache-Control"] = "no-store"
         logger.info(
             "authenticated API request",
             extra={
@@ -7523,6 +7557,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="runtime detection not found")
         return row
 
+    register_runtime_evidence_routes(app)
     register_remediation_routes(app)
     return app
 
@@ -7859,6 +7894,22 @@ def _is_public_request(request: Request) -> bool:
         r"/v1/ci/github/[0-9a-fA-F-]{36}/vulnerability-imports"
         r"(?:/[0-9a-fA-F-]{36}(?:/complete)?)?",
         request.url.path,
+    ):
+        return True
+    if request.method == "POST" and (
+        request.url.path == "/v1/runtime-evidence/sensors/enroll"
+        or request.url.path == "/v1/runtime-evidence/uploads"
+        or request.url.path == "/v1/runtime-evidence/losses"
+        or re.fullmatch(
+            r"/v1/runtime-evidence/uploads/[0-9a-fA-F-]{36}/complete",
+            request.url.path,
+        )
+        is not None
+        or re.fullmatch(
+            r"/v1/runtime-evidence/sensors/[0-9a-fA-F-]{36}/key-rotations",
+            request.url.path,
+        )
+        is not None
     ):
         return True
     return False

@@ -364,3 +364,41 @@ def test_sensor_auth_health_and_bounded_enrollment_expiry_are_durable() -> None:
             (expired_ids,),
         ).fetchall()
     assert {row[0] for row in states} == {"expired"}
+
+
+def test_admin_key_rotation_is_idempotent_and_tenant_scoped() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeAdminRotation{uuid.uuid4().hex}")
+    other_tenant = repository.resolve_tenant(
+        f"org_RuntimeAdminRotationOther{uuid.uuid4().hex}"
+    )
+    identity = _enroll_sensor(repository, tenant_id)
+    rotation_id = str(uuid.uuid4())
+    new_key_id = str(uuid.uuid4())
+    public_key = hashlib.sha256(b"admin-rotated-key").digest()
+    rotated = repository.rotate_runtime_sensor_key(
+        sensor_id=identity["sensor_id"],
+        tenant_id=tenant_id,
+        rotation_id=rotation_id,
+        new_key_id=new_key_id,
+        public_key=public_key,
+    )
+    assert rotated is not None and rotated["authority_kind"] == "admin"
+    replayed = repository.rotate_runtime_sensor_key(
+        sensor_id=identity["sensor_id"],
+        tenant_id=tenant_id,
+        rotation_id=rotation_id,
+        new_key_id=str(uuid.uuid4()),
+        public_key=public_key,
+    )
+    assert replayed is not None and replayed["replayed"] is True
+    assert str(replayed["id"]) == new_key_id
+    assert repository.rotate_runtime_sensor_key(
+        sensor_id=identity["sensor_id"],
+        tenant_id=other_tenant,
+        rotation_id=rotation_id,
+        new_key_id=str(uuid.uuid4()),
+        public_key=public_key,
+    ) is None

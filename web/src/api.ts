@@ -122,6 +122,50 @@ export type CreatedOrganizationUser = {
   role: OrganizationRole;
 };
 
+export type RuntimeEvidenceSensor = {
+  id: string;
+  display_name: string;
+  environment: string;
+  source_contract: "openshell" | "runtime_sensor";
+  workload_asset_id: string | null;
+  expected_cadence_seconds: number;
+  epoch: number;
+  lifecycle_state: "active" | "disabled" | "deleted";
+  active_key_id: string | null;
+  key_version: number | null;
+  public_key_fingerprint: string | null;
+  auth_failure_count: number;
+  schema_rejection_count: number;
+  accepted_count: number;
+  duplicate_count: number;
+  contradiction_count: number;
+  loss_count: number;
+  last_accepted_at: string | null;
+  last_normalized_at: string | null;
+};
+
+export type RuntimeSensorEnrollment = {
+  id: string;
+  display_name: string;
+  environment: string;
+  source_contract: "openshell" | "runtime_sensor";
+  workload_asset_id: string | null;
+  expected_cadence_seconds: number;
+  state: "pending";
+  expires_at: string;
+  enrollment_token: string;
+};
+
+export type RuntimeSensorKey = {
+  rotation_id: string;
+  key_id: string;
+  key_version: number;
+  algorithm: "ed25519";
+  public_key_fingerprint: string;
+  state: "active";
+  replayed: boolean;
+};
+
 export type SharedAwsConnection = {
   id: string;
   connection_kind: "shared_aws" | "legacy_metadata";
@@ -593,6 +637,43 @@ export const api = {
     request<{ status: "started" | "already_running"; connection_id: string }>(
       `/v1/connections/${id}/github/collect`,
       { method: "POST", ...(retryOf ? { body: JSON.stringify({ retry_of: retryOf }) } : {}) },
+    ),
+  runtimeEvidenceSensors: () =>
+    request<{ items: RuntimeEvidenceSensor[]; count: number }>(
+      "/v1/runtime-evidence/sensors",
+    ),
+  createRuntimeSensorEnrollment: (input: {
+    display_name: string;
+    source_contract: "openshell" | "runtime_sensor";
+    expected_cadence_seconds: number;
+    workload_asset_id?: string | null;
+    expires_in_seconds?: number;
+  }) => request<RuntimeSensorEnrollment>("/v1/runtime-evidence/enrollments", {
+    method: "POST",
+    body: JSON.stringify(input),
+  }),
+  revokeRuntimeSensorEnrollment: (id: string) =>
+    request<void>(`/v1/runtime-evidence/enrollments/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  rotateRuntimeSensorKey: (sensorId: string, publicKey: string, idempotencyKey: string) =>
+    request<RuntimeSensorKey>(
+      `/v1/runtime-evidence/sensors/${encodeURIComponent(sensorId)}/keys`,
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": idempotencyKey },
+        body: JSON.stringify({ public_key: publicKey }),
+      },
+    ),
+  disableRuntimeSensor: (sensorId: string) =>
+    request<{ sensor_id: string; state: "disabled" }>(
+      `/v1/runtime-evidence/sensors/${encodeURIComponent(sensorId)}/disable`,
+      { method: "POST" },
+    ),
+  deleteRuntimeSensor: (sensorId: string) =>
+    request<{ sensor_id: string; state: "deleted" }>(
+      `/v1/runtime-evidence/sensors/${encodeURIComponent(sensorId)}`,
+      { method: "DELETE" },
     ),
   summary: () => request<Summary>("/v1/inventory/summary"),
   assets: (filters: {
