@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
@@ -86,6 +88,54 @@ _TENANT_EVIDENCE_LOCK_NAMESPACE = "denali-tenant-evidence"
 _MAX_DETECTION_ACTIVITIES = 50_000
 _MAX_DETECTION_ASSETS = 100_000
 _MAX_COLLECTION_CHECKPOINT_BYTES = 2_000_000
+_MAX_RUNTIME_EVIDENCE_RESULT_BYTES = 32_000
+_MAX_RUNTIME_EVIDENCE_INITIATIONS_PER_MINUTE = 120
+_MAX_RUNTIME_EVIDENCE_ACCEPTED_BATCHES_PER_MINUTE = 120
+_MAX_RUNTIME_EVIDENCE_ACCEPTED_BYTES_PER_MINUTE = 524_288_000
+_RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN = re.compile(
+    r"^[a-z0-9][a-z0-9._-]{0,63}$"
+)
+_RUNTIME_EVIDENCE_SCHEMA_VERSIONS = {
+    "openshell": {"1": "1"},
+    "runtime_sensor": {"1": "1"},
+}
+_RUNTIME_EVIDENCE_COUNT_FIELDS = {
+    "normalized_activities",
+    "normalized_assets",
+    "normalized_findings",
+    "normalized_issues",
+    "normalized_detections",
+}
+_RUNTIME_EVIDENCE_RESULT_FIELDS = _RUNTIME_EVIDENCE_COUNT_FIELDS | {
+    "evaluation_job_id",
+    "evaluation_state",
+    "coverage_state",
+}
+_RUNTIME_EVIDENCE_EVALUATION_STATES = {
+    "not_requested",
+    "queued",
+    "running",
+    "complete",
+    "partial",
+    "failed",
+}
+_RUNTIME_EVIDENCE_COVERAGE_STATES = {
+    "complete",
+    "partial",
+    "failed",
+    "unsupported",
+}
+_RUNTIME_EVIDENCE_ERROR_SUMMARIES = {
+    "archive_invalid": "The evidence archive did not satisfy the reviewed contract.",
+    "lease_exhausted": "The evidence job exhausted its bounded retry attempts.",
+    "normalization_failed": "The evidence bundle could not be normalized.",
+    "object_unavailable": "The private evidence object was unavailable.",
+    "privacy_boundary_violation": "The evidence bundle crossed the metadata privacy boundary.",
+    "schema_unsupported": "The evidence schema version is unsupported.",
+    "stale_worker": "A stale worker attempted to update a newer job attempt.",
+    "worker_timeout": "The evidence worker exceeded its bounded execution window.",
+    "worker_unavailable": "The evidence worker was unavailable.",
+}
 _RUNTIME_RESPONSE_TARGET_KINDS = {
     "disable_agent_runtime": "ai_agent",
     "revoke_tool_access": "ai_tool",
@@ -96,6 +146,109 @@ _RUNTIME_RESPONSE_TARGET_KINDS = {
 
 class GatewayConnectionJobCooldown(Exception):
     """A fresh gateway job is too soon after the previous completed action."""
+
+
+def _sha256_hex(value: str, *, field: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ValueError(f"{field} must be a lowercase sha256 digest")
+    return value
+
+
+def _aware_datetime(value: datetime, *, field: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise ValueError(f"{field} must include a timezone")
+    return value
+
+
+def _runtime_evidence_object_key(
+    tenant_id: str,
+    sensor_id: str,
+    sensor_epoch: int,
+    intent_id: str,
+    content_type: str,
+) -> str:
+    extension = {
+        "application/gzip": ".gz",
+        "application/zip": ".zip",
+    }.get(content_type)
+    if extension is None:
+        raise ValueError("runtime evidence content type is unsupported")
+    try:
+        tenant_uuid = UUID(tenant_id)
+        sensor_uuid = UUID(sensor_id)
+        intent_uuid = UUID(intent_id)
+    except (TypeError, ValueError, AttributeError) as error:
+        raise ValueError("runtime evidence object identity is invalid") from error
+    return (
+        f"runtime-evidence/v1/{tenant_uuid}/{sensor_uuid}/"
+        f"{sensor_epoch}/{intent_uuid}{extension}"
+    )
+
+
+def _runtime_evidence_schema_version(
+    source_contract: str, requested_schema_version: str
+) -> str | None:
+    """Resolve one allowlisted wire version without reflecting unbounded client input."""
+
+    if not isinstance(requested_schema_version, str) or not (
+        _RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN.fullmatch(requested_schema_version)
+    ):
+        return None
+    return _RUNTIME_EVIDENCE_SCHEMA_VERSIONS.get(source_contract, {}).get(
+        requested_schema_version
+    )
+
+
+def _runtime_evidence_result_json(value: dict[str, Any]) -> str:
+    if not isinstance(value, dict):
+        raise ValueError("runtime evidence result must be an object")
+    unknown = set(value) - _RUNTIME_EVIDENCE_RESULT_FIELDS
+    if unknown:
+        raise ValueError("runtime evidence result contains unsupported metadata")
+    for field in _RUNTIME_EVIDENCE_COUNT_FIELDS:
+        count = value.get(field)
+        if count is not None and (
+            type(count) is not int or not 0 <= count <= 1_000_000
+        ):
+            raise ValueError(f"runtime evidence {field} is invalid")
+    evaluation_job_id = value.get("evaluation_job_id")
+    if evaluation_job_id is not None:
+        try:
+            valid_evaluation_job_id = (
+                isinstance(evaluation_job_id, str)
+                and str(UUID(evaluation_job_id)) == evaluation_job_id
+            )
+        except (ValueError, AttributeError):
+            valid_evaluation_job_id = False
+        if not valid_evaluation_job_id:
+            raise ValueError("runtime evidence evaluation job identifier is invalid")
+    evaluation_state = value.get("evaluation_state")
+    if (
+        evaluation_state is not None
+        and evaluation_state not in _RUNTIME_EVIDENCE_EVALUATION_STATES
+    ):
+        raise ValueError("runtime evidence evaluation state is invalid")
+    coverage_state = value.get("coverage_state")
+    if coverage_state is not None and coverage_state not in _RUNTIME_EVIDENCE_COVERAGE_STATES:
+        raise ValueError("runtime evidence coverage state is invalid")
+    try:
+        encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raise ValueError("runtime evidence result must contain JSON metadata") from None
+    if len(encoded.encode()) > _MAX_RUNTIME_EVIDENCE_RESULT_BYTES:
+        raise ValueError("runtime evidence result exceeds its safety limit")
+    return encoded
+
+
+def _runtime_evidence_error_summary(error_code: str) -> str:
+    try:
+        return _RUNTIME_EVIDENCE_ERROR_SUMMARIES[error_code]
+    except KeyError:
+        raise ValueError("runtime evidence error code is unsupported") from None
 
 
 def _github_incomplete_retry_seed(
@@ -5550,6 +5703,2215 @@ class PostgresInventoryRepository:
                 (tenant_id, job_id),
             ).fetchone()
         return None if row is None else dict(row)
+
+    def create_runtime_sensor_enrollment(
+        self,
+        tenant_id: str,
+        *,
+        enrollment_id: str,
+        token_digest: str,
+        display_name: str,
+        environment: str,
+        source_contract: str,
+        expected_cadence_seconds: int,
+        created_by: str,
+        expires_at: datetime,
+        workload_asset_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create one tenant-bound, single-use sensor enrollment without storing its token."""
+
+        _sha256_hex(token_digest, field="enrollment token digest")
+        _aware_datetime(expires_at, field="enrollment expiry")
+        if expires_at <= datetime.now(UTC):
+            raise ValueError("enrollment expiry must be in the future")
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                INSERT INTO runtime_sensor_enrollment
+                  (id, tenant_id, token_digest, display_name, environment,
+                   source_contract, workload_asset_id, expected_cadence_seconds,
+                   created_by, expires_at)
+                SELECT %s::uuid, tenant.id, %s, %s, %s, %s, %s::uuid, %s, %s, %s
+                FROM denali_tenant tenant
+                WHERE tenant.id = %s::uuid
+                  AND (
+                    %s::uuid IS NULL
+                    OR EXISTS (
+                      SELECT 1 FROM asset
+                      WHERE asset.tenant_id = tenant.id AND asset.id = %s::uuid
+                        AND asset.kind = 'ai_workload'
+                        AND asset.lifecycle_state = 'active'
+                    )
+                  )
+                RETURNING id, display_name, environment, source_contract,
+                          workload_asset_id, expected_cadence_seconds, state,
+                          created_at, expires_at
+                """,
+                (
+                    enrollment_id,
+                    token_digest,
+                    display_name,
+                    environment,
+                    source_contract,
+                    workload_asset_id,
+                    expected_cadence_seconds,
+                    created_by,
+                    expires_at,
+                    tenant_id,
+                    workload_asset_id,
+                    workload_asset_id,
+                ),
+            ).fetchone()
+        if row is None:
+            raise ValueError("tenant or exact active workload is unavailable")
+        return dict(row)
+
+    def consume_runtime_sensor_enrollment(
+        self,
+        *,
+        token_digest: str,
+        sensor_id: str,
+        key_id: str,
+        public_key: bytes,
+    ) -> dict[str, Any] | None:
+        """Atomically consume a token and resolve tenant identity from server-owned state."""
+
+        _sha256_hex(token_digest, field="enrollment token digest")
+        if not isinstance(public_key, bytes) or len(public_key) != 32:
+            raise ValueError("runtime sensor Ed25519 public key must be 32 bytes")
+        fingerprint = hashlib.sha256(public_key).hexdigest()
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                connection.execute(
+                    """
+                    UPDATE runtime_sensor_enrollment
+                    SET state = 'expired'
+                    WHERE token_digest = %s AND state = 'pending' AND expires_at <= now()
+                    """,
+                    (token_digest,),
+                )
+                enrollment = connection.execute(
+                    """
+                    SELECT *
+                    FROM runtime_sensor_enrollment
+                    WHERE token_digest = %s AND state = 'pending' AND expires_at > now()
+                    FOR UPDATE
+                    """,
+                    (token_digest,),
+                ).fetchone()
+                if enrollment is None:
+                    return None
+                connection.execute(
+                    """
+                    INSERT INTO runtime_sensor
+                      (id, tenant_id, enrollment_id, display_name, environment,
+                       source_contract, workload_asset_id, expected_cadence_seconds)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s::uuid, %s)
+                    """,
+                    (
+                        sensor_id,
+                        enrollment["tenant_id"],
+                        enrollment["id"],
+                        enrollment["display_name"],
+                        enrollment["environment"],
+                        enrollment["source_contract"],
+                        enrollment["workload_asset_id"],
+                        enrollment["expected_cadence_seconds"],
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_sensor_key
+                      (id, tenant_id, sensor_id, key_version, public_key,
+                       public_key_fingerprint)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, 1, %s, %s)
+                    """,
+                    (key_id, enrollment["tenant_id"], sensor_id, public_key, fingerprint),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_sensor_checkpoint (tenant_id, sensor_id, sensor_epoch)
+                    VALUES (%s::uuid, %s::uuid, 1)
+                    """,
+                    (enrollment["tenant_id"], sensor_id),
+                )
+                connection.execute(
+                    """
+                    UPDATE runtime_sensor_enrollment
+                    SET state = 'consumed', consumed_at = now()
+                    WHERE id = %s::uuid AND state = 'pending'
+                    """,
+                    (enrollment["id"],),
+                )
+                row = connection.execute(
+                    """
+                    SELECT sensor.id, sensor.tenant_id, sensor.environment,
+                           sensor.source_contract, sensor.workload_asset_id,
+                           sensor.expected_cadence_seconds, sensor.epoch,
+                           key.id AS key_id, key.key_version,
+                           key.public_key_fingerprint, sensor.created_at
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+        return None if row is None else dict(row)
+
+    def runtime_sensor_auth_context(
+        self, sensor_id: str, key_id: str
+    ) -> dict[str, Any] | None:
+        """Resolve an active sensor and verification key without client-supplied tenancy."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                SELECT sensor.id, sensor.tenant_id, sensor.environment,
+                       sensor.source_contract, sensor.workload_asset_id,
+                       sensor.expected_cadence_seconds, sensor.epoch,
+                       key.id AS key_id, key.key_version, key.algorithm,
+                       key.public_key, key.public_key_fingerprint
+                FROM runtime_sensor sensor
+                JOIN runtime_sensor_key key
+                  ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                  AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+                """,
+                (sensor_id, key_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def consume_runtime_sensor_nonce(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        nonce_digest: str,
+        signed_at: datetime,
+        expires_at: datetime,
+        max_clock_skew_seconds: int = 300,
+        max_ttl_seconds: int = 600,
+    ) -> dict[str, Any] | None:
+        """Record one signed-request nonce and return its server-resolved auth context once."""
+
+        _sha256_hex(nonce_digest, field="runtime sensor nonce digest")
+        _aware_datetime(signed_at, field="signed timestamp")
+        _aware_datetime(expires_at, field="nonce expiry")
+        if expires_at < signed_at:
+            raise ValueError("runtime sensor nonce expiry precedes its signature")
+        if type(max_clock_skew_seconds) is not int or not 10 <= max_clock_skew_seconds <= 3600:
+            raise ValueError("runtime sensor clock skew bound is invalid")
+        if type(max_ttl_seconds) is not int or not 10 <= max_ttl_seconds <= 3600:
+            raise ValueError("runtime sensor nonce lifetime is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                WITH expired AS (
+                  SELECT tenant_id, sensor_id, key_id, nonce_digest
+                  FROM runtime_sensor_nonce
+                  WHERE expires_at < now() - make_interval(secs => %s)
+                  ORDER BY expires_at
+                  LIMIT 1000
+                ), purged AS (
+                  DELETE FROM runtime_sensor_nonce nonce
+                  USING expired
+                  WHERE nonce.tenant_id = expired.tenant_id
+                    AND nonce.sensor_id = expired.sensor_id
+                    AND nonce.key_id = expired.key_id
+                    AND nonce.nonce_digest = expired.nonce_digest
+                  RETURNING 1
+                ), context AS (
+                  SELECT sensor.id AS sensor_id, sensor.tenant_id, sensor.environment,
+                         sensor.source_contract, sensor.workload_asset_id,
+                         sensor.expected_cadence_seconds, sensor.epoch,
+                         key.id AS key_id, key.key_version, key.algorithm,
+                         key.public_key, key.public_key_fingerprint
+                  FROM runtime_sensor sensor
+                  JOIN runtime_sensor_key key
+                    ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                  WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                    AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+                    AND %s >= now() - make_interval(secs => %s)
+                    AND %s <= now() + make_interval(secs => %s)
+                    AND %s > now()
+                    AND %s <= %s + make_interval(secs => %s)
+                ), inserted AS (
+                  INSERT INTO runtime_sensor_nonce
+                    (tenant_id, sensor_id, key_id, nonce_digest, signed_at, expires_at)
+                  SELECT tenant_id, sensor_id, key_id, %s, %s, %s FROM context
+                  ON CONFLICT DO NOTHING
+                  RETURNING tenant_id, sensor_id, key_id
+                )
+                SELECT context.*
+                FROM context
+                JOIN inserted USING (tenant_id, sensor_id, key_id)
+                """,
+                (
+                    max_ttl_seconds,
+                    sensor_id,
+                    key_id,
+                    signed_at,
+                    max_clock_skew_seconds,
+                    signed_at,
+                    max_clock_skew_seconds,
+                    expires_at,
+                    expires_at,
+                    signed_at,
+                    max_ttl_seconds,
+                    nonce_digest,
+                    signed_at,
+                    expires_at,
+                ),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_runtime_sensors(self, tenant_id: str) -> list[dict[str, Any]]:
+        """List bounded sensor identity and checkpoint metadata for one tenant."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            rows = connection.execute(
+                """
+                SELECT sensor.id, sensor.display_name, sensor.environment,
+                       sensor.source_contract, sensor.workload_asset_id,
+                       sensor.expected_cadence_seconds, sensor.epoch,
+                       sensor.lifecycle_state, sensor.created_at, sensor.updated_at,
+                       sensor.schema_rejection_count,
+                       sensor.last_schema_rejection_at,
+                       sensor.last_unsupported_schema_version,
+                       key.id AS active_key_id, key.key_version,
+                       key.public_key_fingerprint,
+                       checkpoint.highest_contiguous_sequence,
+                       checkpoint.highest_accepted_sequence,
+                       checkpoint.accepted_count, checkpoint.duplicate_count,
+                       checkpoint.contradiction_count, checkpoint.loss_count,
+                       checkpoint.last_accepted_at, checkpoint.last_normalized_at
+                FROM runtime_sensor sensor
+                LEFT JOIN runtime_sensor_key key
+                  ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                 AND key.state = 'active'
+                JOIN runtime_sensor_checkpoint checkpoint
+                  ON checkpoint.tenant_id = sensor.tenant_id
+                 AND checkpoint.sensor_id = sensor.id
+                 AND checkpoint.sensor_epoch = sensor.epoch
+                WHERE sensor.tenant_id = %s::uuid
+                ORDER BY sensor.created_at DESC, sensor.id
+                """,
+                (tenant_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def purge_runtime_sensor_nonces(self, *, limit: int = 1000) -> int:
+        """Delete a bounded set of expired replay nonces for inactive senders."""
+
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("runtime sensor nonce purge limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                WITH expired AS (
+                  SELECT tenant_id, sensor_id, key_id, nonce_digest
+                  FROM runtime_sensor_nonce
+                  WHERE expires_at <= now()
+                  ORDER BY expires_at, tenant_id, sensor_id, key_id, nonce_digest
+                  LIMIT %s
+                  FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM runtime_sensor_nonce nonce
+                USING expired
+                WHERE nonce.tenant_id = expired.tenant_id
+                  AND nonce.sensor_id = expired.sensor_id
+                  AND nonce.key_id = expired.key_id
+                  AND nonce.nonce_digest = expired.nonce_digest
+                RETURNING nonce.nonce_digest
+                """,
+                (limit,),
+            ).fetchall()
+        return len(rows)
+
+    def purge_runtime_sensor_rate_windows(
+        self, *, retention_hours: int = 24, limit: int = 1000
+    ) -> int:
+        """Delete only bounded, expired rate buckets while retaining the live window."""
+
+        if type(retention_hours) is not int or not 1 <= retention_hours <= 24 * 31:
+            raise ValueError("runtime sensor rate retention is invalid")
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("runtime sensor rate purge limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                WITH expired AS (
+                  SELECT tenant_id, sensor_id, window_started_at
+                  FROM runtime_sensor_rate_window
+                  WHERE window_started_at <
+                        date_bin(
+                          '1 minute', now(),
+                          timestamptz '2000-01-01 00:00:00+00'
+                        ) - make_interval(hours => %s)
+                  ORDER BY window_started_at, tenant_id, sensor_id
+                  LIMIT %s
+                  FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM runtime_sensor_rate_window rate
+                USING expired
+                WHERE rate.tenant_id = expired.tenant_id
+                  AND rate.sensor_id = expired.sensor_id
+                  AND rate.window_started_at = expired.window_started_at
+                RETURNING rate.window_started_at
+                """,
+                (retention_hours, limit),
+            ).fetchall()
+        return len(rows)
+
+    def _resolve_runtime_evidence_schema_for_sensor(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        requested_schema_version: str,
+        source_contract: str | None = None,
+    ) -> tuple[str, str]:
+        """Resolve the exact bundle contract and durably count bounded rejections."""
+
+        safe_requested = (
+            requested_schema_version
+            if isinstance(requested_schema_version, str)
+            and _RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN.fullmatch(
+                requested_schema_version
+            )
+            else None
+        )
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                context = connection.execute(
+                    """
+                    SELECT sensor.tenant_id, sensor.source_contract
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                      AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+                    FOR UPDATE OF sensor
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+                if context is None or (
+                    source_contract is not None
+                    and context["source_contract"] != source_contract
+                ):
+                    raise ValueError("runtime sensor identity or contract is unavailable")
+                resolved = _runtime_evidence_schema_version(
+                    str(context["source_contract"]), requested_schema_version
+                )
+                if resolved is None:
+                    connection.execute(
+                        """
+                        UPDATE runtime_sensor
+                        SET schema_rejection_count = schema_rejection_count + 1,
+                            last_schema_rejection_at = now(),
+                            last_unsupported_schema_version = %s,
+                            updated_at = now()
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (safe_requested, context["tenant_id"], sensor_id),
+                    )
+        if resolved is None:
+            raise ValueError("runtime evidence schema version is unsupported")
+        return str(context["source_contract"]), resolved
+
+    def revoke_runtime_sensor_enrollment(
+        self, tenant_id: str, enrollment_id: str
+    ) -> bool:
+        """Revoke an unused tenant-scoped enrollment without exposing its token digest."""
+
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_sensor_enrollment
+                SET state = 'revoked', revoked_at = now()
+                WHERE tenant_id = %s::uuid AND id = %s::uuid AND state = 'pending'
+                RETURNING id
+                """,
+                (tenant_id, enrollment_id),
+            ).fetchone()
+        return row is not None
+
+    def teardown_runtime_sensor(
+        self, tenant_id: str, sensor_id: str
+    ) -> dict[str, Any] | None:
+        """Revoke future ingestion while retaining immutable tenant evidence and audit history."""
+
+        cleanup_job_ids: list[str] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                sensor = connection.execute(
+                    """
+                    SELECT id, lifecycle_state
+                    FROM runtime_sensor
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchone()
+                if sensor is None:
+                    return None
+                if sensor["lifecycle_state"] != "deleted":
+                    connection.execute(
+                        """
+                        UPDATE runtime_sensor
+                        SET lifecycle_state = 'deleted',
+                            disabled_at = COALESCE(disabled_at, now()),
+                            deleted_at = now(), updated_at = now()
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (tenant_id, sensor_id),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE runtime_sensor_key
+                        SET state = 'revoked', revoked_at = now()
+                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                          AND state = 'active'
+                        """,
+                        (tenant_id, sensor_id),
+                    )
+                    connection.execute(
+                        """
+                        DELETE FROM runtime_sensor_nonce
+                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                        """,
+                        (tenant_id, sensor_id),
+                    )
+                intents = connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent
+                    SET state = 'expired'
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND state = 'staging'
+                    RETURNING id
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchall()
+                for intent in intents:
+                    cleanup_job_ids.append(
+                        self._queue_runtime_evidence_cleanup(
+                            connection,
+                            tenant_id,
+                            str(intent["id"]),
+                            reason="sensor_teardown",
+                        )
+                    )
+                retained = connection.execute(
+                    """
+                    SELECT count(*) AS receipt_count
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchone()
+        return {
+            "sensor_id": sensor["id"],
+            "state": "deleted",
+            "cleanup_job_ids": cleanup_job_ids,
+            "retained_receipt_count": int(retained["receipt_count"]),
+        }
+
+    def create_runtime_evidence_upload_intent(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        intent_id: str,
+        source_contract: str,
+        requested_schema_version: str,
+        content_type: str,
+        expected_bytes: int,
+        batch_digest: str,
+        sequence_start: int,
+        sequence_end: int,
+        source_observed_started_at: datetime,
+        source_observed_ended_at: datetime,
+        expires_at: datetime,
+    ) -> tuple[dict[str, Any], bool]:
+        """Reserve one private upload using only an active server-resolved sensor identity."""
+
+        _sha256_hex(batch_digest, field="runtime evidence batch digest")
+        _aware_datetime(source_observed_started_at, field="source observation start")
+        _aware_datetime(source_observed_ended_at, field="source observation end")
+        _aware_datetime(expires_at, field="upload expiry")
+        if source_observed_ended_at < source_observed_started_at:
+            raise ValueError("runtime evidence observation interval is reversed")
+        if expires_at <= datetime.now(UTC):
+            raise ValueError("runtime evidence upload expiry must be in the future")
+        _, resolved_schema_version = self._resolve_runtime_evidence_schema_for_sensor(
+            sensor_id=sensor_id,
+            key_id=key_id,
+            requested_schema_version=requested_schema_version,
+            source_contract=source_contract,
+        )
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                context = connection.execute(
+                    """
+                    SELECT sensor.tenant_id, sensor.epoch, sensor.source_contract
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                      AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+                    FOR UPDATE OF sensor
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+                if context is None or context["source_contract"] != source_contract:
+                    raise ValueError("runtime sensor identity or contract is unavailable")
+                tenant_id = str(context["tenant_id"])
+                epoch = int(context["epoch"])
+                object_key = _runtime_evidence_object_key(
+                    tenant_id,
+                    sensor_id,
+                    epoch,
+                    intent_id,
+                    content_type,
+                )
+                expired_intents = connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent
+                    SET state = 'expired'
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND state = 'staging' AND expires_at <= now()
+                    RETURNING id
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchall()
+                for expired_intent in expired_intents:
+                    self._queue_runtime_evidence_cleanup(
+                        connection,
+                        tenant_id,
+                        str(expired_intent["id"]),
+                        reason="expired",
+                    )
+                receipt = connection.execute(
+                    """
+                    SELECT id AS receipt_id, 'accepted'::text AS state,
+                           source_contract, requested_schema_version,
+                           resolved_schema_version, byte_count AS expected_bytes,
+                           batch_digest, sequence_start, sequence_end,
+                           source_observed_started_at, source_observed_ended_at,
+                           server_received_at
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s AND batch_digest = %s
+                    """,
+                    (tenant_id, sensor_id, epoch, batch_digest),
+                ).fetchone()
+                expected = (
+                    source_contract,
+                    requested_schema_version,
+                    resolved_schema_version,
+                    expected_bytes,
+                    sequence_start,
+                    sequence_end,
+                    source_observed_started_at,
+                    source_observed_ended_at,
+                )
+                if receipt is not None:
+                    actual = tuple(
+                        receipt[name]
+                        for name in (
+                            "source_contract",
+                            "requested_schema_version",
+                            "resolved_schema_version",
+                            "expected_bytes",
+                            "sequence_start",
+                            "sequence_end",
+                            "source_observed_started_at",
+                            "source_observed_ended_at",
+                        )
+                    )
+                    if actual != expected:
+                        raise ValueError("runtime evidence digest conflicts with accepted metadata")
+                    return dict(receipt), False
+                existing = connection.execute(
+                    """
+                    SELECT id, state, source_contract, requested_schema_version,
+                           resolved_schema_version, content_type,
+                           object_key, expected_bytes, batch_digest,
+                           sequence_start, sequence_end,
+                           source_observed_started_at, source_observed_ended_at,
+                           expires_at
+                    FROM runtime_evidence_upload_intent
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s AND batch_digest = %s AND state = 'staging'
+                    """,
+                    (tenant_id, sensor_id, epoch, batch_digest),
+                ).fetchone()
+                if existing is not None:
+                    actual = tuple(
+                        existing[name]
+                        for name in (
+                            "source_contract",
+                            "requested_schema_version",
+                            "resolved_schema_version",
+                            "content_type",
+                            "object_key",
+                            "expected_bytes",
+                            "sequence_start",
+                            "sequence_end",
+                            "source_observed_started_at",
+                            "source_observed_ended_at",
+                            "expires_at",
+                        )
+                    )
+                    expected_intent = (
+                        source_contract,
+                        requested_schema_version,
+                        resolved_schema_version,
+                        content_type,
+                        object_key,
+                        expected_bytes,
+                        sequence_start,
+                        sequence_end,
+                        source_observed_started_at,
+                        source_observed_ended_at,
+                        expires_at,
+                    )
+                    if actual != expected_intent:
+                        raise ValueError("runtime evidence digest has another active upload")
+                    return dict(existing), False
+                row = connection.execute(
+                    """
+                    INSERT INTO runtime_evidence_upload_intent
+                      (id, tenant_id, sensor_id, key_id, sensor_epoch, source_contract,
+                       requested_schema_version, resolved_schema_version,
+                       content_type, object_key, expected_bytes,
+                       batch_digest, sequence_start, sequence_end,
+                       source_observed_started_at, source_observed_ended_at, expires_at)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s,
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id, tenant_id, sensor_id, key_id, sensor_epoch, state,
+                              source_contract, requested_schema_version,
+                              resolved_schema_version, content_type, object_key,
+                              expected_bytes, batch_digest, sequence_start, sequence_end,
+                              source_observed_started_at, source_observed_ended_at,
+                              created_at, expires_at
+                    """,
+                    (
+                        intent_id,
+                        tenant_id,
+                        sensor_id,
+                        key_id,
+                        epoch,
+                        source_contract,
+                        requested_schema_version,
+                        resolved_schema_version,
+                        content_type,
+                        object_key,
+                        expected_bytes,
+                        batch_digest,
+                        sequence_start,
+                        sequence_end,
+                        source_observed_started_at,
+                        source_observed_ended_at,
+                        expires_at,
+                    ),
+                ).fetchone()
+                self._consume_runtime_sensor_initiation_rate(
+                    connection, tenant_id, sensor_id
+                )
+        if row is None:
+            raise RuntimeError("runtime evidence upload intent was not created")
+        return dict(row), True
+
+    def accept_runtime_evidence_upload(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        intent_id: str,
+        receipt_id: str,
+        job_id: str,
+        storage_observed_bytes: int,
+        storage_observed_digest: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Commit an immutable receipt and durable job after object checksum verification."""
+
+        _sha256_hex(storage_observed_digest, field="storage-observed batch digest")
+        if (
+            type(storage_observed_bytes) is not int
+            or not 0 <= storage_observed_bytes <= 262_144_000
+        ):
+            raise ValueError("storage-observed runtime evidence size is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                intent = connection.execute(
+                    """
+                    SELECT intent.*, sensor.lifecycle_state, sensor.epoch AS current_epoch,
+                           key.state AS key_state
+                    FROM runtime_evidence_upload_intent intent
+                    JOIN runtime_sensor sensor
+                      ON sensor.tenant_id = intent.tenant_id AND sensor.id = intent.sensor_id
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = intent.tenant_id
+                     AND key.sensor_id = intent.sensor_id AND key.id = intent.key_id
+                    WHERE intent.id = %s::uuid AND intent.sensor_id = %s::uuid
+                      AND intent.key_id = %s::uuid
+                    FOR UPDATE OF intent, sensor
+                    """,
+                    (intent_id, sensor_id, key_id),
+                ).fetchone()
+                if (
+                    intent is None
+                    or intent["lifecycle_state"] != "active"
+                    or intent["key_state"] != "active"
+                    or int(intent["sensor_epoch"]) != int(intent["current_epoch"])
+                ):
+                    raise ValueError("runtime evidence upload is unavailable")
+                if intent["state"] == "accepted":
+                    if (
+                        int(intent["storage_observed_bytes"]) != storage_observed_bytes
+                        or intent["storage_observed_digest"] != storage_observed_digest
+                    ):
+                        raise ValueError("accepted runtime evidence storage proof differs")
+                    existing = connection.execute(
+                        """
+                        SELECT 'accepted'::text AS state,
+                               receipt.id AS receipt_id, receipt.sensor_id,
+                               receipt.sensor_epoch, receipt.source_contract,
+                               receipt.requested_schema_version,
+                               receipt.resolved_schema_version,
+                               receipt.batch_digest,
+                               receipt.byte_count, receipt.sequence_start,
+                               receipt.sequence_end, receipt.server_received_at,
+                               job.id AS job_id, job.state AS job_state,
+                               cleanup.id AS cleanup_job_id,
+                               receipt.upload_intent_id <> %s::uuid AS duplicate
+                        FROM runtime_evidence_receipt receipt
+                        LEFT JOIN runtime_evidence_normalization_job job
+                          ON job.tenant_id = receipt.tenant_id
+                         AND job.receipt_id = receipt.id
+                        LEFT JOIN runtime_evidence_object_cleanup_job cleanup
+                          ON cleanup.tenant_id = receipt.tenant_id
+                         AND cleanup.upload_intent_id = %s::uuid
+                        WHERE receipt.tenant_id = %s::uuid
+                          AND receipt.id = %s::uuid
+                        """,
+                        (
+                            intent_id,
+                            intent_id,
+                            intent["tenant_id"],
+                            intent["accepted_receipt_id"],
+                        ),
+                    ).fetchone()
+                    if existing is None:
+                        raise RuntimeError("accepted runtime evidence receipt is missing")
+                    return dict(existing), False
+                if intent["state"] != "staging" or intent["expires_at"] <= datetime.now(UTC):
+                    raise ValueError("runtime evidence upload is no longer active")
+                if (
+                    int(intent["expected_bytes"]) != storage_observed_bytes
+                    or intent["batch_digest"] != storage_observed_digest
+                ):
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_upload_intent
+                        SET state = 'rejected', rejected_at = now(),
+                            rejection_code = 'storage_checksum_mismatch',
+                            storage_observed_bytes = %s,
+                            storage_observed_digest = %s,
+                            storage_checked_at = now()
+                        WHERE id = %s::uuid AND state = 'staging'
+                        """,
+                        (storage_observed_bytes, storage_observed_digest, intent_id),
+                    )
+                    cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(intent["tenant_id"]),
+                        intent_id,
+                        reason="rejected",
+                    )
+                    return {
+                        "state": "rejected",
+                        "rejection_code": "storage_checksum_mismatch",
+                        "cleanup_job_id": cleanup_job_id,
+                    }, False
+
+                duplicate = connection.execute(
+                    """
+                    SELECT *
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s AND batch_digest = %s
+                    FOR SHARE
+                    """,
+                    (
+                        intent["tenant_id"],
+                        sensor_id,
+                        intent["sensor_epoch"],
+                        intent["batch_digest"],
+                    ),
+                ).fetchone()
+                metadata_fields = (
+                    "source_contract",
+                    "requested_schema_version",
+                    "resolved_schema_version",
+                    "sequence_start",
+                    "sequence_end",
+                    "source_observed_started_at",
+                    "source_observed_ended_at",
+                )
+                if duplicate is not None:
+                    metadata_matches = all(
+                        duplicate[field] == intent[field] for field in metadata_fields
+                    ) and int(duplicate["byte_count"]) == int(intent["expected_bytes"])
+                    if not metadata_matches:
+                        connection.execute(
+                            """
+                            UPDATE runtime_evidence_upload_intent
+                            SET state = 'rejected', rejected_at = now(),
+                                rejection_code = 'digest_metadata_conflict',
+                                storage_observed_bytes = %s,
+                                storage_observed_digest = %s,
+                                storage_checked_at = now()
+                            WHERE id = %s::uuid AND state = 'staging'
+                            """,
+                            (storage_observed_bytes, storage_observed_digest, intent_id),
+                        )
+                        connection.execute(
+                            """
+                            INSERT INTO runtime_evidence_order_event
+                              (tenant_id, sensor_id, sensor_epoch, event_type,
+                               sequence_start, sequence_end, receipt_id)
+                            VALUES (%s::uuid, %s::uuid, %s, 'contradiction', %s, %s,
+                                    %s::uuid)
+                            """,
+                            (
+                                intent["tenant_id"],
+                                sensor_id,
+                                intent["sensor_epoch"],
+                                intent["sequence_start"],
+                                intent["sequence_end"],
+                                duplicate["id"],
+                            ),
+                        )
+                        connection.execute(
+                            """
+                            UPDATE runtime_sensor_checkpoint
+                            SET contradiction_count = contradiction_count + 1,
+                                updated_at = now()
+                            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                              AND sensor_epoch = %s
+                            """,
+                            (intent["tenant_id"], sensor_id, intent["sensor_epoch"]),
+                        )
+                        cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                            connection,
+                            str(intent["tenant_id"]),
+                            intent_id,
+                            reason="rejected",
+                        )
+                        return {
+                            "state": "rejected",
+                            "rejection_code": "digest_metadata_conflict",
+                            "receipt_id": duplicate["id"],
+                            "cleanup_job_id": cleanup_job_id,
+                        }, False
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_upload_intent
+                        SET state = 'accepted', accepted_at = now(),
+                            accepted_receipt_id = %s::uuid,
+                            storage_observed_bytes = %s,
+                            storage_observed_digest = %s,
+                            storage_checked_at = now()
+                        WHERE id = %s::uuid AND state = 'staging'
+                        """,
+                        (
+                            duplicate["id"],
+                            storage_observed_bytes,
+                            storage_observed_digest,
+                            intent_id,
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_evidence_order_event
+                          (tenant_id, sensor_id, sensor_epoch, event_type,
+                           sequence_start, sequence_end, receipt_id)
+                        VALUES (%s::uuid, %s::uuid, %s, 'duplicate', %s, %s, %s::uuid)
+                        """,
+                        (
+                            intent["tenant_id"],
+                            sensor_id,
+                            intent["sensor_epoch"],
+                            intent["sequence_start"],
+                            intent["sequence_end"],
+                            duplicate["id"],
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE runtime_sensor_checkpoint
+                        SET duplicate_count = duplicate_count + 1,
+                            last_accepted_at = now(), updated_at = now()
+                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                          AND sensor_epoch = %s
+                        """,
+                        (intent["tenant_id"], sensor_id, intent["sensor_epoch"]),
+                    )
+                    cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(intent["tenant_id"]),
+                        intent_id,
+                        reason="duplicate",
+                    )
+                    canonical_job = connection.execute(
+                        """
+                        SELECT id, state
+                        FROM runtime_evidence_normalization_job
+                        WHERE tenant_id = %s::uuid AND receipt_id = %s::uuid
+                        """,
+                        (intent["tenant_id"], duplicate["id"]),
+                    ).fetchone()
+                    if canonical_job is None:
+                        raise RuntimeError("duplicate runtime evidence job is missing")
+                    return {
+                        "state": "accepted",
+                        "receipt_id": duplicate["id"],
+                        "sensor_id": sensor_id,
+                        "sensor_epoch": intent["sensor_epoch"],
+                        "source_contract": intent["source_contract"],
+                        "requested_schema_version": intent["requested_schema_version"],
+                        "resolved_schema_version": intent["resolved_schema_version"],
+                        "batch_digest": intent["batch_digest"],
+                        "byte_count": intent["expected_bytes"],
+                        "sequence_start": intent["sequence_start"],
+                        "sequence_end": intent["sequence_end"],
+                        "job_id": canonical_job["id"],
+                        "job_state": canonical_job["state"],
+                        "duplicate": True,
+                        "cleanup_job_id": cleanup_job_id,
+                        "server_received_at": duplicate["server_received_at"],
+                    }, False
+
+                checkpoint = connection.execute(
+                    """
+                    SELECT * FROM runtime_sensor_checkpoint
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s
+                    FOR UPDATE
+                    """,
+                    (intent["tenant_id"], sensor_id, intent["sensor_epoch"]),
+                ).fetchone()
+                if checkpoint is None:
+                    raise RuntimeError("runtime sensor checkpoint is missing")
+                receipt = connection.execute(
+                    """
+                    INSERT INTO runtime_evidence_receipt
+                      (id, tenant_id, sensor_id, key_id, upload_intent_id,
+                       sensor_epoch, receipt_kind, source_contract,
+                       requested_schema_version, resolved_schema_version,
+                       batch_digest, byte_count, sequence_start, sequence_end,
+                       source_observed_started_at, source_observed_ended_at)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid,
+                            %s, 'evidence', %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        receipt_id,
+                        intent["tenant_id"],
+                        sensor_id,
+                        key_id,
+                        intent_id,
+                        intent["sensor_epoch"],
+                        intent["source_contract"],
+                        intent["requested_schema_version"],
+                        intent["resolved_schema_version"],
+                        intent["batch_digest"],
+                        intent["expected_bytes"],
+                        intent["sequence_start"],
+                        intent["sequence_end"],
+                        intent["source_observed_started_at"],
+                        intent["source_observed_ended_at"],
+                    ),
+                ).fetchone()
+                if receipt is None:
+                    raise RuntimeError("runtime evidence receipt was not created")
+                conflicts = connection.execute(
+                    """
+                    SELECT id, sequence_start, sequence_end
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s AND id <> %s::uuid
+                      AND (receipt_kind = 'loss' OR batch_digest <> %s)
+                      AND sequence_start <= %s AND sequence_end >= %s
+                    ORDER BY server_received_at, id
+                    """,
+                    (
+                        intent["tenant_id"],
+                        sensor_id,
+                        intent["sensor_epoch"],
+                        receipt_id,
+                        intent["batch_digest"],
+                        intent["sequence_end"],
+                        intent["sequence_start"],
+                    ),
+                ).fetchall()
+                for conflict in conflicts:
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_evidence_order_event
+                          (tenant_id, sensor_id, sensor_epoch, event_type,
+                           sequence_start, sequence_end, receipt_id, related_receipt_id)
+                        VALUES (%s::uuid, %s::uuid, %s, 'contradiction', %s, %s,
+                                %s::uuid, %s::uuid)
+                        """,
+                        (
+                            intent["tenant_id"],
+                            sensor_id,
+                            intent["sensor_epoch"],
+                            max(int(intent["sequence_start"]), int(conflict["sequence_start"])),
+                            min(int(intent["sequence_end"]), int(conflict["sequence_end"])),
+                            receipt_id,
+                            conflict["id"],
+                        ),
+                    )
+                old_contiguous = int(checkpoint["highest_contiguous_sequence"])
+                old_accepted = int(checkpoint["highest_accepted_sequence"])
+                if int(intent["sequence_start"]) > old_contiguous + 1:
+                    self._record_runtime_evidence_gaps(
+                        connection,
+                        tenant_id=str(intent["tenant_id"]),
+                        sensor_id=sensor_id,
+                        sensor_epoch=int(intent["sensor_epoch"]),
+                        interval_start=old_contiguous + 1,
+                        interval_end=int(intent["sequence_start"]) - 1,
+                        receipt_id=receipt_id,
+                    )
+                self._record_runtime_evidence_gap_resolutions(
+                    connection,
+                    tenant_id=str(intent["tenant_id"]),
+                    sensor_id=sensor_id,
+                    sensor_epoch=int(intent["sensor_epoch"]),
+                    interval_start=int(intent["sequence_start"]),
+                    interval_end=int(intent["sequence_end"]),
+                    receipt_id=receipt_id,
+                )
+                if int(intent["sequence_end"]) <= old_accepted:
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_evidence_order_event
+                          (tenant_id, sensor_id, sensor_epoch, event_type,
+                           sequence_start, sequence_end, receipt_id)
+                        VALUES (%s::uuid, %s::uuid, %s, 'late_delivery', %s, %s,
+                                %s::uuid)
+                        """,
+                        (
+                            intent["tenant_id"],
+                            sensor_id,
+                            intent["sensor_epoch"],
+                            intent["sequence_start"],
+                            intent["sequence_end"],
+                            receipt_id,
+                        ),
+                    )
+                contiguous = connection.execute(
+                    """
+                    WITH RECURSIVE reachable(highest) AS (
+                      SELECT %s::bigint
+                      UNION ALL
+                      SELECT candidate.sequence_end
+                      FROM reachable current
+                      CROSS JOIN LATERAL (
+                        SELECT max(sequence_end)::bigint AS sequence_end
+                        FROM runtime_evidence_receipt
+                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                          AND sensor_epoch = %s AND receipt_kind = 'evidence'
+                          AND sequence_start <= current.highest + 1
+                          AND sequence_end > current.highest
+                      ) candidate
+                      WHERE candidate.sequence_end IS NOT NULL
+                    )
+                    SELECT max(highest) AS highest FROM reachable
+                    """,
+                    (
+                        old_contiguous,
+                        intent["tenant_id"],
+                        sensor_id,
+                        intent["sensor_epoch"],
+                    ),
+                ).fetchone()
+                new_contiguous = int(contiguous["highest"])
+                connection.execute(
+                    """
+                    UPDATE runtime_sensor_checkpoint
+                    SET highest_contiguous_sequence = %s,
+                        highest_accepted_sequence = GREATEST(
+                          highest_accepted_sequence, %s
+                        ),
+                        accepted_count = accepted_count + 1,
+                        contradiction_count = contradiction_count + %s,
+                        last_accepted_at = now(), updated_at = now()
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s
+                    """,
+                    (
+                        new_contiguous,
+                        intent["sequence_end"],
+                        len(conflicts),
+                        intent["tenant_id"],
+                        sensor_id,
+                        intent["sensor_epoch"],
+                    ),
+                )
+                job = connection.execute(
+                    """
+                    INSERT INTO runtime_evidence_normalization_job
+                      (id, tenant_id, receipt_id)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid)
+                    RETURNING id, state, attempt_count, created_at
+                    """,
+                    (job_id, intent["tenant_id"], receipt_id),
+                ).fetchone()
+                connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent
+                    SET state = 'accepted', accepted_at = now(),
+                        accepted_receipt_id = %s::uuid,
+                        storage_observed_bytes = %s,
+                        storage_observed_digest = %s,
+                        storage_checked_at = now()
+                    WHERE id = %s::uuid AND state = 'staging'
+                    """,
+                    (
+                        receipt_id,
+                        storage_observed_bytes,
+                        storage_observed_digest,
+                        intent_id,
+                    ),
+                )
+                self._record_runtime_sensor_rate_acceptance(
+                    connection,
+                    str(intent["tenant_id"]),
+                    sensor_id,
+                    byte_count=int(intent["expected_bytes"]),
+                )
+                result = {
+                    "state": "accepted",
+                    "receipt_id": receipt["id"],
+                    "job_id": job["id"],
+                    "job_state": job["state"],
+                    "server_received_at": receipt["server_received_at"],
+                    "source_contract": receipt["source_contract"],
+                    "requested_schema_version": receipt["requested_schema_version"],
+                    "resolved_schema_version": receipt["resolved_schema_version"],
+                    "duplicate": False,
+                    "contradiction": bool(conflicts),
+                    "highest_contiguous_sequence": new_contiguous,
+                }
+        return result, True
+
+    @staticmethod
+    def _record_runtime_evidence_gaps(
+        connection: psycopg.Connection[Any],
+        *,
+        tenant_id: str,
+        sensor_id: str,
+        sensor_epoch: int,
+        interval_start: int,
+        interval_end: int,
+        receipt_id: str,
+    ) -> None:
+        if interval_start > interval_end:
+            return
+        connection.execute(
+            """
+            WITH known_ranges AS (
+              SELECT int8range(
+                       GREATEST(sequence_start, %s),
+                       LEAST(sequence_end, %s) + 1,
+                       '[)'
+                     ) AS span
+              FROM runtime_evidence_receipt
+              WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                AND sensor_epoch = %s AND receipt_kind = 'evidence'
+                AND sequence_start <= %s AND sequence_end >= %s
+              UNION ALL
+              SELECT int8range(
+                       GREATEST(sequence_start, %s),
+                       LEAST(sequence_end, %s) + 1,
+                       '[)'
+                     ) AS span
+              FROM runtime_evidence_order_event
+              WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                AND sensor_epoch = %s AND event_type = 'gap_detected'
+                AND sequence_start <= %s AND sequence_end >= %s
+            ), covered AS (
+              SELECT range_agg(span) AS spans FROM known_ranges
+            ), missing AS (
+              SELECT unnest(
+                       int8multirange(int8range(%s, %s + 1, '[)'))
+                       - COALESCE(spans, '{}'::int8multirange)
+                     ) AS span
+              FROM covered
+            )
+            INSERT INTO runtime_evidence_order_event
+              (tenant_id, sensor_id, sensor_epoch, event_type,
+               sequence_start, sequence_end, receipt_id)
+            SELECT %s::uuid, %s::uuid, %s, 'gap_detected',
+                   lower(span), upper(span) - 1, %s::uuid
+            FROM missing
+            ON CONFLICT (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
+              WHERE event_type = 'gap_detected'
+            DO NOTHING
+            """,
+            (
+                interval_start,
+                interval_end,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                interval_end,
+                interval_start,
+                interval_start,
+                interval_end,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                interval_end,
+                interval_start,
+                interval_start,
+                interval_end,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                receipt_id,
+            ),
+        )
+
+    @staticmethod
+    def _record_runtime_evidence_gap_resolutions(
+        connection: psycopg.Connection[Any],
+        *,
+        tenant_id: str,
+        sensor_id: str,
+        sensor_epoch: int,
+        interval_start: int,
+        interval_end: int,
+        receipt_id: str,
+    ) -> None:
+        """Record only the exact open-gap spans supplied by one new evidence receipt."""
+
+        connection.execute(
+            """
+            WITH detected AS (
+              SELECT COALESCE(
+                       range_agg(int8range(sequence_start, sequence_end + 1, '[)')),
+                       '{}'::int8multirange
+                     ) AS spans
+              FROM runtime_evidence_order_event
+              WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                AND sensor_epoch = %s AND event_type = 'gap_detected'
+            ), resolved AS (
+              SELECT COALESCE(
+                       range_agg(int8range(sequence_start, sequence_end + 1, '[)')),
+                       '{}'::int8multirange
+                     ) AS spans
+              FROM runtime_evidence_order_event
+              WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                AND sensor_epoch = %s AND event_type = 'gap_resolved'
+            ), newly_resolved AS (
+              SELECT unnest(
+                       (detected.spans - resolved.spans)
+                       * int8multirange(int8range(%s, %s + 1, '[)'))
+                     ) AS span
+              FROM detected CROSS JOIN resolved
+            )
+            INSERT INTO runtime_evidence_order_event
+              (tenant_id, sensor_id, sensor_epoch, event_type,
+               sequence_start, sequence_end, receipt_id)
+            SELECT %s::uuid, %s::uuid, %s, 'gap_resolved',
+                   lower(span), upper(span) - 1, %s::uuid
+            FROM newly_resolved
+            ON CONFLICT (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
+              WHERE event_type = 'gap_resolved'
+            DO NOTHING
+            """,
+            (
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                interval_start,
+                interval_end,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                receipt_id,
+            ),
+        )
+
+    @staticmethod
+    def _queue_runtime_evidence_cleanup(
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        intent_id: str,
+        *,
+        reason: str,
+    ) -> str:
+        row = connection.execute(
+            """
+            INSERT INTO runtime_evidence_object_cleanup_job
+              (tenant_id, upload_intent_id, cleanup_reason)
+            VALUES (%s::uuid, %s::uuid, %s)
+            ON CONFLICT (tenant_id, upload_intent_id) DO NOTHING
+            RETURNING id
+            """,
+            (tenant_id, intent_id, reason),
+        ).fetchone()
+        if row is None:
+            row = connection.execute(
+                """
+                SELECT id FROM runtime_evidence_object_cleanup_job
+                WHERE tenant_id = %s::uuid AND upload_intent_id = %s::uuid
+                """,
+                (tenant_id, intent_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("runtime evidence cleanup job was not created")
+        return str(row["id"])
+
+    @staticmethod
+    def _consume_runtime_sensor_initiation_rate(
+        connection: psycopg.Connection[Any], tenant_id: str, sensor_id: str
+    ) -> None:
+        row = connection.execute(
+            """
+            INSERT INTO runtime_sensor_rate_window
+              (tenant_id, sensor_id, window_started_at, initiation_count)
+            VALUES (
+              %s::uuid, %s::uuid,
+              date_bin(
+                '1 minute', now(), timestamptz '2000-01-01 00:00:00+00'
+              ),
+              1
+            )
+            ON CONFLICT (tenant_id, sensor_id, window_started_at)
+            DO UPDATE SET initiation_count =
+                              runtime_sensor_rate_window.initiation_count + 1,
+                          updated_at = now()
+            WHERE runtime_sensor_rate_window.initiation_count < %s
+            RETURNING initiation_count
+            """,
+            (tenant_id, sensor_id, _MAX_RUNTIME_EVIDENCE_INITIATIONS_PER_MINUTE),
+        ).fetchone()
+        if row is None:
+            raise ValueError("runtime evidence initiation rate is exceeded")
+
+    @staticmethod
+    def _record_runtime_sensor_rate_acceptance(
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        sensor_id: str,
+        *,
+        byte_count: int,
+    ) -> None:
+        row = connection.execute(
+            """
+            INSERT INTO runtime_sensor_rate_window
+              (tenant_id, sensor_id, window_started_at,
+               accepted_batch_count, accepted_bytes)
+            VALUES (
+              %s::uuid, %s::uuid,
+              date_bin(
+                '1 minute', now(), timestamptz '2000-01-01 00:00:00+00'
+              ),
+              1, %s
+            )
+            ON CONFLICT (tenant_id, sensor_id, window_started_at)
+            DO UPDATE SET accepted_batch_count =
+                              runtime_sensor_rate_window.accepted_batch_count + 1,
+                          accepted_bytes =
+                              runtime_sensor_rate_window.accepted_bytes + EXCLUDED.accepted_bytes,
+                          updated_at = now()
+            WHERE runtime_sensor_rate_window.accepted_batch_count < %s
+              AND runtime_sensor_rate_window.accepted_bytes
+                    <= %s - EXCLUDED.accepted_bytes
+            RETURNING accepted_batch_count, accepted_bytes
+            """,
+            (
+                tenant_id,
+                sensor_id,
+                byte_count,
+                _MAX_RUNTIME_EVIDENCE_ACCEPTED_BATCHES_PER_MINUTE,
+                _MAX_RUNTIME_EVIDENCE_ACCEPTED_BYTES_PER_MINUTE,
+            ),
+        ).fetchone()
+        if row is None:
+            raise ValueError("runtime evidence acceptance rate is exceeded")
+
+    def record_runtime_evidence_loss(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        receipt_id: str,
+        requested_schema_version: str,
+        sequence_start: int,
+        sequence_end: int,
+        loss_reason: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Record an explicit missing interval without manufacturing evidence or a job."""
+
+        source_contract, resolved_schema_version = (
+            self._resolve_runtime_evidence_schema_for_sensor(
+                sensor_id=sensor_id,
+                key_id=key_id,
+                requested_schema_version=requested_schema_version,
+            )
+        )
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                context = connection.execute(
+                    """
+                    SELECT sensor.tenant_id, sensor.epoch, sensor.source_contract
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                      AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+                    FOR UPDATE OF sensor
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+                if context is None:
+                    raise ValueError("runtime sensor identity is unavailable")
+                if context["source_contract"] != source_contract:
+                    raise ValueError("runtime sensor identity or contract is unavailable")
+                existing = connection.execute(
+                    """
+                    SELECT id, source_contract, requested_schema_version,
+                           resolved_schema_version, server_received_at
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s AND receipt_kind = 'loss'
+                      AND sequence_start = %s AND sequence_end = %s AND loss_reason = %s
+                    """,
+                    (
+                        context["tenant_id"],
+                        sensor_id,
+                        context["epoch"],
+                        sequence_start,
+                        sequence_end,
+                        loss_reason,
+                    ),
+                ).fetchone()
+                if existing is not None:
+                    if (
+                        existing["source_contract"] != source_contract
+                        or existing["requested_schema_version"]
+                        != requested_schema_version
+                        or existing["resolved_schema_version"]
+                        != resolved_schema_version
+                    ):
+                        raise ValueError(
+                            "runtime evidence loss conflicts with accepted metadata"
+                        )
+                    return dict(existing), False
+                checkpoint = connection.execute(
+                    """
+                    SELECT * FROM runtime_sensor_checkpoint
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s
+                    FOR UPDATE
+                    """,
+                    (context["tenant_id"], sensor_id, context["epoch"]),
+                ).fetchone()
+                if checkpoint is None:
+                    raise RuntimeError("runtime sensor checkpoint is missing")
+                receipt = connection.execute(
+                    """
+                    INSERT INTO runtime_evidence_receipt
+                      (id, tenant_id, sensor_id, key_id, sensor_epoch, receipt_kind,
+                       source_contract, requested_schema_version,
+                       resolved_schema_version, byte_count,
+                       sequence_start, sequence_end, loss_reason)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, 'loss',
+                            %s, %s, %s, 0, %s, %s, %s)
+                    RETURNING id, source_contract, requested_schema_version,
+                              resolved_schema_version, server_received_at
+                    """,
+                    (
+                        receipt_id,
+                        context["tenant_id"],
+                        sensor_id,
+                        key_id,
+                        context["epoch"],
+                        context["source_contract"],
+                        requested_schema_version,
+                        resolved_schema_version,
+                        sequence_start,
+                        sequence_end,
+                        loss_reason,
+                    ),
+                ).fetchone()
+                connection.execute(
+                    """
+                    INSERT INTO runtime_evidence_order_event
+                      (tenant_id, sensor_id, sensor_epoch, event_type,
+                       sequence_start, sequence_end, receipt_id)
+                    VALUES (%s::uuid, %s::uuid, %s, 'loss', %s, %s, %s::uuid)
+                    """,
+                    (
+                        context["tenant_id"],
+                        sensor_id,
+                        context["epoch"],
+                        sequence_start,
+                        sequence_end,
+                        receipt_id,
+                    ),
+                )
+                conflicts = connection.execute(
+                    """
+                    SELECT id, sequence_start, sequence_end
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s AND id <> %s::uuid
+                      AND sequence_start <= %s AND sequence_end >= %s
+                    ORDER BY server_received_at, id
+                    """,
+                    (
+                        context["tenant_id"],
+                        sensor_id,
+                        context["epoch"],
+                        receipt_id,
+                        sequence_end,
+                        sequence_start,
+                    ),
+                ).fetchall()
+                for conflict in conflicts:
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_evidence_order_event
+                          (tenant_id, sensor_id, sensor_epoch, event_type,
+                           sequence_start, sequence_end, receipt_id, related_receipt_id)
+                        VALUES (%s::uuid, %s::uuid, %s, 'contradiction', %s, %s,
+                                %s::uuid, %s::uuid)
+                        """,
+                        (
+                            context["tenant_id"],
+                            sensor_id,
+                            context["epoch"],
+                            max(sequence_start, int(conflict["sequence_start"])),
+                            min(sequence_end, int(conflict["sequence_end"])),
+                            receipt_id,
+                            conflict["id"],
+                        ),
+                    )
+                gap_start = max(
+                    int(checkpoint["highest_contiguous_sequence"]) + 1,
+                    sequence_start,
+                )
+                if gap_start <= sequence_end:
+                    self._record_runtime_evidence_gaps(
+                        connection,
+                        tenant_id=str(context["tenant_id"]),
+                        sensor_id=sensor_id,
+                        sensor_epoch=int(context["epoch"]),
+                        interval_start=gap_start,
+                        interval_end=sequence_end,
+                        receipt_id=receipt_id,
+                    )
+                connection.execute(
+                    """
+                    UPDATE runtime_sensor_checkpoint
+                    SET highest_accepted_sequence = GREATEST(
+                          highest_accepted_sequence, %s
+                        ),
+                        loss_count = loss_count + 1,
+                        contradiction_count = contradiction_count + %s,
+                        last_accepted_at = now(), updated_at = now()
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s
+                    """,
+                    (
+                        sequence_end,
+                        len(conflicts),
+                        context["tenant_id"],
+                        sensor_id,
+                        context["epoch"],
+                    ),
+                )
+                self._record_runtime_sensor_rate_acceptance(
+                    connection, str(context["tenant_id"]), sensor_id, byte_count=0
+                )
+        if receipt is None:
+            raise RuntimeError("runtime evidence loss receipt was not created")
+        return dict(receipt), True
+
+    def claim_runtime_evidence_job(
+        self, job_id: str, *, lease_seconds: int
+    ) -> dict[str, Any] | None:
+        """Claim or reclaim one normalization job using its durable identifier only."""
+
+        if type(lease_seconds) is not int or not 10 <= lease_seconds <= 3600:
+            raise ValueError("runtime evidence lease must be between 10 and 3600 seconds")
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                exhausted = connection.execute(
+                    """
+                    UPDATE runtime_evidence_normalization_job
+                    SET state = 'failed', completed_at = now(), lease_expires_at = NULL,
+                        error_code = 'lease_exhausted',
+                        error_summary = %s
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND lease_expires_at <= now() AND attempt_count >= max_attempts
+                    RETURNING tenant_id, receipt_id
+                    """,
+                    (
+                        _runtime_evidence_error_summary("lease_exhausted"),
+                        job_id,
+                    ),
+                ).fetchone()
+                if exhausted is not None:
+                    upload = connection.execute(
+                        """
+                        SELECT upload_intent_id
+                        FROM runtime_evidence_receipt
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (exhausted["tenant_id"], exhausted["receipt_id"]),
+                    ).fetchone()
+                    self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(exhausted["tenant_id"]),
+                        str(upload["upload_intent_id"]),
+                        reason="normalization_failed",
+                    )
+                    return None
+                row = connection.execute(
+                    """
+                    WITH claimed AS (
+                      UPDATE runtime_evidence_normalization_job
+                      SET state = 'running', started_at = COALESCE(started_at, now()),
+                          attempt_count = attempt_count + 1,
+                          lease_expires_at = now() + make_interval(secs => %s),
+                          completed_at = NULL, modal_call_id = NULL,
+                          error_code = NULL, error_summary = NULL
+                      WHERE id = %s::uuid AND attempt_count < max_attempts
+                        AND (
+                          state = 'queued'
+                          OR (state = 'running' AND lease_expires_at < now())
+                        )
+                      RETURNING *
+                    )
+                    SELECT claimed.*, receipt.sensor_id, receipt.key_id,
+                           receipt.upload_intent_id, receipt.sensor_epoch,
+                           receipt.source_contract,
+                           receipt.requested_schema_version,
+                           receipt.resolved_schema_version,
+                           receipt.batch_digest, receipt.byte_count,
+                           receipt.sequence_start, receipt.sequence_end,
+                           receipt.source_observed_started_at,
+                           receipt.source_observed_ended_at,
+                           receipt.server_received_at, upload.object_key
+                    FROM claimed
+                    JOIN runtime_evidence_receipt receipt
+                      ON receipt.tenant_id = claimed.tenant_id
+                     AND receipt.id = claimed.receipt_id
+                    JOIN runtime_evidence_upload_intent upload
+                      ON upload.tenant_id = receipt.tenant_id
+                     AND upload.id = receipt.upload_intent_id
+                    """,
+                    (lease_seconds, job_id),
+                ).fetchone()
+        return None if row is None else dict(row)
+
+    def set_runtime_evidence_job_call_id(
+        self, job_id: str, call_id: str, *, attempt_count: int
+    ) -> bool:
+        if not 1 <= len(call_id) <= 256:
+            raise ValueError("runtime evidence call identifier is invalid")
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_evidence_normalization_job
+                SET modal_call_id = %s
+                WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                  AND lease_expires_at > now()
+                RETURNING id
+                """,
+                (call_id, job_id, attempt_count),
+            ).fetchone()
+        return row is not None
+
+    def complete_runtime_evidence_job(
+        self, job_id: str, result: dict[str, Any], *, attempt_count: int
+    ) -> dict[str, Any]:
+        """Fence completion to the active attempt and clear transient object identity."""
+
+        encoded = _runtime_evidence_result_json(result)
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                row = connection.execute(
+                    """
+                    UPDATE runtime_evidence_normalization_job
+                    SET state = 'succeeded', result = %s::jsonb,
+                        error_code = NULL, error_summary = NULL,
+                        completed_at = now(), lease_expires_at = NULL
+                    WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                      AND lease_expires_at > now()
+                    RETURNING tenant_id, receipt_id, state, completed_at
+                    """,
+                    (encoded, job_id, attempt_count),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("runtime evidence job is no longer claimable")
+                receipt = connection.execute(
+                    """
+                    SELECT sensor_id, sensor_epoch, upload_intent_id
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    """,
+                    (row["tenant_id"], row["receipt_id"]),
+                ).fetchone()
+                connection.execute(
+                    """
+                    UPDATE runtime_sensor_checkpoint
+                    SET last_normalized_at = now(), updated_at = now()
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s
+                    """,
+                    (row["tenant_id"], receipt["sensor_id"], receipt["sensor_epoch"]),
+                )
+                self._queue_runtime_evidence_cleanup(
+                    connection,
+                    str(row["tenant_id"]),
+                    str(receipt["upload_intent_id"]),
+                    reason="normalized",
+                )
+        return {"state": row["state"], "completed_at": row["completed_at"]}
+
+    def record_runtime_evidence_job_failure(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        error_code: str,
+    ) -> bool | None:
+        """Requeue a current attempt or terminally fail it; stale writers change nothing."""
+
+        error_summary = _runtime_evidence_error_summary(error_code)
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                row = connection.execute(
+                    """
+                    UPDATE runtime_evidence_normalization_job
+                    SET state = CASE
+                                  WHEN attempt_count < max_attempts THEN 'queued'
+                                  ELSE 'failed'
+                                END,
+                        completed_at = CASE
+                                         WHEN attempt_count < max_attempts THEN NULL
+                                         ELSE now()
+                                       END,
+                        lease_expires_at = NULL, error_code = %s, error_summary = %s,
+                        modal_call_id = CASE
+                                          WHEN attempt_count < max_attempts THEN NULL
+                                          ELSE modal_call_id
+                                        END
+                    WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                      AND lease_expires_at > now()
+                    RETURNING tenant_id, receipt_id, state
+                    """,
+                    (
+                        error_code,
+                        error_summary,
+                        job_id,
+                        attempt_count,
+                    ),
+                ).fetchone()
+                if row is None:
+                    return None
+                if row["state"] == "failed":
+                    upload = connection.execute(
+                        """
+                        SELECT upload_intent_id FROM runtime_evidence_receipt
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (row["tenant_id"], row["receipt_id"]),
+                    ).fetchone()
+                    self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(row["tenant_id"]),
+                        str(upload["upload_intent_id"]),
+                        reason="normalization_failed",
+                    )
+        return row["state"] == "queued"
+
+    def reconcile_runtime_evidence_jobs(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Requeue expired leases or terminally fail exhausted normalization jobs."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence reconciliation limit is invalid")
+        reconciled: list[dict[str, Any]] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                rows = connection.execute(
+                    """
+                    SELECT id, tenant_id, receipt_id, attempt_count, max_attempts
+                    FROM runtime_evidence_normalization_job
+                    WHERE state = 'running' AND lease_expires_at <= now()
+                    ORDER BY lease_expires_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for job in rows:
+                    exhausted = int(job["attempt_count"]) >= int(job["max_attempts"])
+                    state = "failed" if exhausted else "queued"
+                    error_code = "lease_exhausted" if exhausted else "worker_timeout"
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_normalization_job
+                        SET state = %s,
+                            completed_at = CASE WHEN %s THEN now() ELSE NULL END,
+                            lease_expires_at = NULL, modal_call_id = NULL,
+                            error_code = %s, error_summary = %s
+                        WHERE id = %s::uuid AND state = 'running'
+                        """,
+                        (
+                            state,
+                            exhausted,
+                            error_code,
+                            _runtime_evidence_error_summary(error_code),
+                            job["id"],
+                        ),
+                    )
+                    cleanup_job_id = None
+                    if exhausted:
+                        upload = connection.execute(
+                            """
+                            SELECT upload_intent_id FROM runtime_evidence_receipt
+                            WHERE tenant_id = %s::uuid AND id = %s::uuid
+                            """,
+                            (job["tenant_id"], job["receipt_id"]),
+                        ).fetchone()
+                        cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                            connection,
+                            str(job["tenant_id"]),
+                            str(upload["upload_intent_id"]),
+                            reason="normalization_failed",
+                        )
+                    reconciled.append(
+                        {
+                            "id": job["id"],
+                            "state": state,
+                            "cleanup_job_id": cleanup_job_id,
+                        }
+                    )
+        return reconciled
+
+    def expire_runtime_evidence_uploads(self, *, limit: int = 100) -> list[str]:
+        """Expire bounded abandoned uploads and durably schedule their object cleanup."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence expiry limit is invalid")
+        cleanup_job_ids: list[str] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                intents = connection.execute(
+                    """
+                    SELECT id, tenant_id
+                    FROM runtime_evidence_upload_intent
+                    WHERE state = 'staging' AND expires_at <= now()
+                    ORDER BY expires_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for intent in intents:
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_upload_intent SET state = 'expired'
+                        WHERE id = %s::uuid AND state = 'staging'
+                        """,
+                        (intent["id"],),
+                    )
+                    cleanup_job_ids.append(
+                        self._queue_runtime_evidence_cleanup(
+                            connection,
+                            str(intent["tenant_id"]),
+                            str(intent["id"]),
+                            reason="expired",
+                        )
+                    )
+        return cleanup_job_ids
+
+    def claim_runtime_evidence_cleanup_job(
+        self, job_id: str, *, lease_seconds: int
+    ) -> dict[str, Any] | None:
+        """Claim one idempotent private-object deletion using a fenced durable lease."""
+
+        if type(lease_seconds) is not int or not 10 <= lease_seconds <= 3600:
+            raise ValueError("runtime evidence cleanup lease is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                exhausted = connection.execute(
+                    """
+                    UPDATE runtime_evidence_object_cleanup_job
+                    SET state = 'failed', completed_at = now(), lease_expires_at = NULL,
+                        error_code = 'lease_exhausted'
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND lease_expires_at <= now() AND attempt_count >= max_attempts
+                    RETURNING id
+                    """,
+                    (job_id,),
+                ).fetchone()
+                if exhausted is not None:
+                    return None
+                row = connection.execute(
+                    """
+                    WITH claimed AS (
+                      UPDATE runtime_evidence_object_cleanup_job
+                      SET state = 'running', started_at = COALESCE(started_at, now()),
+                          attempt_count = attempt_count + 1,
+                          total_attempt_count = total_attempt_count + 1,
+                          lease_expires_at = now() + make_interval(secs => %s),
+                          completed_at = NULL, error_code = NULL
+                      WHERE id = %s::uuid AND attempt_count < max_attempts
+                        AND (
+                          state = 'queued'
+                          OR (state = 'running' AND lease_expires_at < now())
+                        )
+                      RETURNING *
+                    )
+                    SELECT claimed.*, upload.object_key
+                    FROM claimed
+                    JOIN runtime_evidence_upload_intent upload
+                      ON upload.tenant_id = claimed.tenant_id
+                     AND upload.id = claimed.upload_intent_id
+                    """,
+                    (lease_seconds, job_id),
+                ).fetchone()
+        return None if row is None else dict(row)
+
+    def complete_runtime_evidence_cleanup_job(
+        self, job_id: str, *, generation: int, attempt_count: int
+    ) -> bool:
+        """Record verified deletion and only then remove the durable object locator."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                row = connection.execute(
+                    """
+                    UPDATE runtime_evidence_object_cleanup_job
+                    SET state = 'succeeded', completed_at = now(), lease_expires_at = NULL,
+                        error_code = NULL
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND generation = %s AND attempt_count = %s
+                      AND lease_expires_at > now()
+                    RETURNING tenant_id, upload_intent_id
+                    """,
+                    (job_id, generation, attempt_count),
+                ).fetchone()
+                if row is None:
+                    return False
+                connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent SET object_key = NULL
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    """,
+                    (row["tenant_id"], row["upload_intent_id"]),
+                )
+        return True
+
+    def record_runtime_evidence_cleanup_failure(
+        self,
+        job_id: str,
+        *,
+        generation: int,
+        attempt_count: int,
+        error_code: str,
+    ) -> bool | None:
+        if error_code not in {"object_delete_failed", "worker_timeout", "worker_unavailable"}:
+            raise ValueError("runtime evidence cleanup error code is unsupported")
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_evidence_object_cleanup_job
+                SET state = CASE
+                              WHEN attempt_count < max_attempts THEN 'queued'
+                              ELSE 'failed'
+                            END,
+                    completed_at = CASE
+                                     WHEN attempt_count < max_attempts THEN NULL
+                                     ELSE now()
+                                   END,
+                    lease_expires_at = NULL, error_code = %s
+                WHERE id = %s::uuid AND state = 'running'
+                  AND generation = %s AND attempt_count = %s
+                  AND lease_expires_at > now()
+                RETURNING state
+                """,
+                (error_code, job_id, generation, attempt_count),
+            ).fetchone()
+        return None if row is None else row["state"] == "queued"
+
+    def reconcile_runtime_evidence_cleanup_jobs(
+        self, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Recover expired cleanup leases without dropping the only object locator."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence cleanup reconciliation limit is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            rows = connection.execute(
+                """
+                WITH candidates AS (
+                  SELECT id
+                  FROM runtime_evidence_object_cleanup_job
+                  WHERE state = 'running' AND lease_expires_at <= now()
+                  ORDER BY lease_expires_at, id
+                  FOR UPDATE SKIP LOCKED
+                  LIMIT %s
+                )
+                UPDATE runtime_evidence_object_cleanup_job job
+                SET state = CASE
+                              WHEN job.attempt_count < job.max_attempts THEN 'queued'
+                              ELSE 'failed'
+                            END,
+                    completed_at = CASE
+                                     WHEN job.attempt_count < job.max_attempts THEN NULL
+                                     ELSE now()
+                                   END,
+                    lease_expires_at = NULL, error_code = CASE
+                      WHEN job.attempt_count < job.max_attempts
+                        THEN 'worker_timeout'
+                      ELSE 'lease_exhausted'
+                    END
+                FROM candidates
+                WHERE job.id = candidates.id
+                RETURNING job.id, job.state
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def requeue_runtime_evidence_cleanup_job(
+        self, tenant_id: str, job_id: str
+    ) -> dict[str, Any] | None:
+        """Start a new bounded cleanup generation after an inspected terminal failure."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_evidence_object_cleanup_job job
+                SET state = 'queued', generation = generation + 1,
+                    attempt_count = 0, error_code = NULL,
+                    started_at = NULL, completed_at = NULL,
+                    lease_expires_at = NULL, last_requeued_at = now()
+                FROM runtime_evidence_upload_intent upload
+                WHERE job.tenant_id = %s::uuid AND job.id = %s::uuid
+                  AND job.state = 'failed' AND job.generation < 100
+                  AND upload.tenant_id = job.tenant_id
+                  AND upload.id = job.upload_intent_id
+                  AND upload.object_key IS NOT NULL
+                RETURNING job.id, job.state, job.generation,
+                          job.attempt_count, job.total_attempt_count,
+                          job.last_requeued_at
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def runtime_evidence_cleanup_job_status(
+        self, tenant_id: str, job_id: str
+    ) -> dict[str, Any] | None:
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                SELECT id, upload_intent_id, cleanup_reason, state, attempt_count,
+                       max_attempts, generation, total_attempt_count, error_code,
+                       created_at, started_at, completed_at, last_requeued_at
+                FROM runtime_evidence_object_cleanup_job
+                WHERE tenant_id = %s::uuid AND id = %s::uuid
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def runtime_evidence_job_status(
+        self, tenant_id: str, job_id: str
+    ) -> dict[str, Any] | None:
+        """Return bounded normalization state without storage or sensor-key material."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                SELECT job.id, job.receipt_id, job.state, job.attempt_count,
+                       job.result, job.error_code, job.error_summary,
+                       job.created_at, job.started_at, job.completed_at,
+                       receipt.sensor_id, receipt.sensor_epoch,
+                       receipt.source_contract,
+                       receipt.requested_schema_version,
+                       receipt.resolved_schema_version,
+                       receipt.sequence_start, receipt.sequence_end
+                FROM runtime_evidence_normalization_job job
+                JOIN runtime_evidence_receipt receipt
+                  ON receipt.tenant_id = job.tenant_id AND receipt.id = job.receipt_id
+                WHERE job.tenant_id = %s::uuid AND job.id = %s::uuid
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_runtime_evidence_receipts(
+        self, tenant_id: str, sensor_id: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence receipt limit is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            rows = connection.execute(
+                """
+                SELECT id, sensor_id, key_id, sensor_epoch, receipt_kind,
+                       source_contract, requested_schema_version,
+                       resolved_schema_version, batch_digest, byte_count,
+                       sequence_start, sequence_end, source_observed_started_at,
+                       source_observed_ended_at, server_received_at, loss_reason
+                FROM runtime_evidence_receipt
+                WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                ORDER BY server_received_at DESC, id DESC
+                LIMIT %s
+                """,
+                (tenant_id, sensor_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_runtime_evidence_order_events(
+        self, tenant_id: str, sensor_id: str, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence event limit is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            rows = connection.execute(
+                """
+                SELECT id, sensor_id, sensor_epoch, event_type,
+                       sequence_start, sequence_end, receipt_id,
+                       related_receipt_id, created_at
+                FROM runtime_evidence_order_event
+                WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s
+                """,
+                (tenant_id, sensor_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def create_connection(
         self,

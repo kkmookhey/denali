@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Add the tenant-scoped durable PostgreSQL state required by the reviewed runtime evidence gateway architecture: single-use sensor enrollment, signing-key epochs, replay nonces, staged upload intents, immutable receipts, ordering and coverage truth, fenced normalization jobs, and verified object cleanup. This phase adds no hosted receive route, browser contract, provider permission, shared capability, login scope, CLI command, or gateway adapter.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "The schema and repository primitives are internal prerequisites for later reviewed receive and worker phases; no CLI or MCP operation, parameter, scope, or response schema changes in this phase."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No Platform receiver, adapter, MCP schema, or public REST route is added. A later authenticated receive-API phase will make its own external integration decision."
+  }
+}
