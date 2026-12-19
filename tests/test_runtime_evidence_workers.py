@@ -1,0 +1,540 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import stat
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from denali.api import runtime_evidence_worker as worker_module
+from denali.api.runtime_evidence_worker import (
+    extract_runtime_evidence_archive,
+    reconcile_and_dispatch_runtime_evidence,
+    run_durable_runtime_evidence_cleanup_job,
+    run_durable_runtime_evidence_job,
+)
+from denali.store.repository import RuntimeEvidenceClaimLost
+
+TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+SENSOR_ID = "11111111-1111-4111-8111-111111111111"
+KEY_ID = "22222222-2222-4222-8222-222222222222"
+RECEIPT_ID = "33333333-3333-4333-8333-333333333333"
+
+
+def _runtime_sensor_archive(*, extra: dict[str, bytes] | None = None) -> bytes:
+    manifest = {
+        "schema_version": 1,
+        "sensor": {
+            "uid": "sensor-eiger-01",
+            "name": "Eiger runtime sensor",
+            "type": "hybrid",
+        },
+        "capture": {
+            "source": "tetragon",
+            "started_at": "2026-12-19T18:00:00Z",
+            "ended_at": "2026-12-19T18:00:05Z",
+            "complete": True,
+            "loss_signals": [],
+            "planes": ["network"],
+        },
+        "events": "events.jsonl",
+        "workload_bindings": [],
+    }
+    event = {
+        "class_uid": 4001,
+        "time_dt": "2026-12-19T18:00:01Z",
+        "metadata": {"uid": "network-1", "version": "1.5.0"},
+        "container": {"uid": "eiger-container"},
+        "actor": {"process": {"uid": "exec-1", "name": "/usr/bin/python3", "pid": 17}},
+        "dst_endpoint": {"domain": "api.openai.com", "port": 443},
+        "protocol_name": "tcp",
+        "action": "allowed",
+        "http_request": {
+            "headers": [{"name": "authorization", "value": "must-not-persist"}],
+            "url": {"query_string": "token=must-not-persist"},
+        },
+    }
+    files = {
+        "manifest.json": json.dumps(manifest).encode(),
+        "events.jsonl": (json.dumps(event) + "\n").encode(),
+        **(extra or {}),
+    }
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, body in files.items():
+            archive.writestr(name, body)
+    return output.getvalue()
+
+
+def _openshell_archive() -> bytes:
+    policy = b"""version: 1
+network_policies:
+  example:
+    endpoints:
+      - host: example.net
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/bin/curl
+"""
+    events = [
+        {
+            "category_uid": 4,
+            "category_name": "Network Activity",
+            "class_uid": 4001,
+            "class_name": "Network Activity",
+            "activity_id": 1,
+            "activity_name": "Open",
+            "action": "Denied",
+            "status": "Failure",
+            "severity_id": 1,
+            "severity": "Informational",
+            "time": 1_795_000_000_000,
+            "container": {"uid": "sandbox-eiger", "name": "eiger-agent"},
+            "dst_endpoint": {"domain": "example.net", "port": 443},
+            "actor": {"process": {"name": "/usr/bin/curl", "pid": 42}},
+            "metadata": {
+                "uid": "openshell-network-1",
+                "version": "1.8.0",
+                "product": {
+                    "name": "OpenShell",
+                    "vendor_name": "NVIDIA",
+                    "version": "1.0.0",
+                },
+            },
+        },
+        {
+            "category_uid": 2,
+            "category_name": "Findings",
+            "class_uid": 2004,
+            "class_name": "Detection Finding",
+            "severity_id": 4,
+            "severity": "High",
+            "status": "New",
+            "time": 1_795_000_000_001,
+            "finding_info": {
+                "uid": "openshell.policy.denied",
+                "title": "OpenShell denied a prohibited destination",
+            },
+            "metadata": {
+                "uid": "openshell-finding-1",
+                "event_code": "openshell.policy.denied",
+                "version": "1.8.0",
+                "product": {
+                    "name": "OpenShell",
+                    "vendor_name": "NVIDIA",
+                    "version": "1.0.0",
+                },
+            },
+        },
+    ]
+    prover = {
+        "schema_version": 1,
+        "prover_version": "1.0.0",
+        "check": "boundary",
+        "coverage": {
+            "domains": ["filesystem", "network_l4", "network_rest", "process", "landlock"]
+        },
+        "result": "within_boundary",
+        "exit_code": 0,
+        "inputs": {
+            "candidate": "effective-policy.yaml",
+            "boundary": "boundary-policy.yaml",
+        },
+        "counterexample": None,
+        "reason_code": None,
+    }
+    manifest = {
+        "schema_version": 1,
+        "gateway_uid": "gateway-eiger",
+        "sandbox_uid": "sandbox-eiger",
+        "sandbox_name": "eiger-agent",
+        "policy_revision": "eiger-v1",
+        "capture": {
+            "source": "sandbox_jsonl",
+            "started_at": "2026-12-19T18:00:00Z",
+            "ended_at": "2026-12-19T18:00:05Z",
+            "complete": True,
+            "loss_signals": [],
+        },
+        "required_prover_domains": [
+            "filesystem",
+            "network_l4",
+            "network_rest",
+            "process",
+            "landlock",
+        ],
+        "artifacts": {
+            "ocsf": "events.jsonl",
+            "declared_policy": "declared-policy.yaml",
+            "effective_policy": "effective-policy.yaml",
+            "boundary_policy": "boundary-policy.yaml",
+            "prover": "prover.json",
+        },
+    }
+    files = {
+        "manifest.json": json.dumps(manifest).encode(),
+        "events.jsonl": ("\n".join(json.dumps(event) for event in events) + "\n").encode(),
+        "declared-policy.yaml": policy,
+        "effective-policy.yaml": policy,
+        "boundary-policy.yaml": policy,
+        "prover.json": json.dumps(prover).encode(),
+    }
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, body in files.items():
+            archive.writestr(name, body)
+    return output.getvalue()
+
+
+class MemoryObjectStore:
+    def __init__(self, body: bytes, *, failures: int = 0):
+        self.body = body
+        self.failures = failures
+        self.deleted: list[str] = []
+
+    def download_object(
+        self,
+        *,
+        object_key: str,
+        destination: Path,
+        expected_bytes: int,
+        expected_sha256: str,
+    ) -> None:
+        assert object_key.endswith(".zip")
+        if self.failures:
+            self.failures -= 1
+            raise TimeoutError("private storage detail")
+        assert expected_bytes == len(self.body)
+        assert expected_sha256 == hashlib.sha256(self.body).hexdigest()
+        destination.write_bytes(self.body)
+
+    def delete_object(self, object_key: str) -> None:
+        self.deleted.append(object_key)
+
+
+class MemoryRepository:
+    def __init__(self, body: bytes, *, source_contract: str = "runtime_sensor"):
+        now = datetime(2026, 12, 19, 18, 0, 10, tzinfo=UTC)
+        self.job: dict[str, Any] = {
+            "id": "job-1",
+            "tenant_id": TENANT_ID,
+            "receipt_id": RECEIPT_ID,
+            "sensor_id": SENSOR_ID,
+            "key_id": KEY_ID,
+            "sensor_epoch": 1,
+            "key_version": 2,
+            "source_contract": source_contract,
+            "requested_schema_version": "1",
+            "resolved_schema_version": "1",
+            "batch_digest": hashlib.sha256(body).hexdigest(),
+            "byte_count": len(body),
+            "sequence_start": 1,
+            "sequence_end": 1,
+            "source_observed_started_at": datetime(2026, 12, 19, 18, 0, tzinfo=UTC),
+            "source_observed_ended_at": datetime(2026, 12, 19, 18, 0, 5, tzinfo=UTC),
+            "server_received_at": now,
+            "object_key": (
+                f"runtime-evidence/v1/{TENANT_ID}/{SENSOR_ID}/1/"
+                "44444444-4444-4444-8444-444444444444.zip"
+            ),
+            "state": "queued",
+            "attempt_count": 0,
+        }
+        self.cleanup = {
+            "id": "cleanup-1",
+            "tenant_id": TENANT_ID,
+            "state": "absent",
+            "generation": 1,
+            "attempt_count": 0,
+            "object_key": self.job["object_key"],
+        }
+        self.inventory: list[Any] = []
+        self.activities: list[Any] = []
+        self.findings: list[Any] = []
+        self.failures: list[tuple[str, bool]] = []
+        self.result: dict[str, Any] | None = None
+
+    def claim_runtime_evidence_job(self, job_id: str, *, lease_seconds: int):
+        assert job_id == "job-1"
+        assert lease_seconds > 0
+        if self.job["state"] != "queued":
+            return None
+        self.job["state"] = "running"
+        self.job["attempt_count"] += 1
+        return dict(self.job)
+
+    def for_runtime_evidence_claim(self, job_id: str, attempt_count: int):
+        assert job_id == "job-1"
+        assert attempt_count == self.job["attempt_count"]
+        return self
+
+    def ingest(self, tenant_id: str, batch: Any) -> dict[str, int]:
+        assert tenant_id == TENANT_ID
+        self.inventory.append(batch)
+        return {"assets": len(batch.assets)}
+
+    def ingest_activity(self, tenant_id: str, batch: Any) -> dict[str, int]:
+        assert tenant_id == TENANT_ID
+        self.activities.append(batch)
+        return {"activities": len(batch.activities)}
+
+    def ingest_findings(self, tenant_id: str, batch: Any) -> dict[str, int]:
+        assert tenant_id == TENANT_ID
+        self.findings.append(batch)
+        return {"findings": len(batch.findings)}
+
+    def complete_runtime_evidence_job(
+        self, job_id: str, result: dict[str, Any], *, attempt_count: int
+    ) -> dict[str, Any]:
+        assert job_id == "job-1"
+        assert attempt_count == self.job["attempt_count"]
+        self.job["state"] = "succeeded"
+        self.result = result
+        self.cleanup["state"] = "queued"
+        return {"state": "succeeded", "cleanup_job_id": "cleanup-1"}
+
+    def record_runtime_evidence_job_failure(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        error_code: str,
+        retryable: bool = True,
+    ) -> bool:
+        assert job_id == "job-1"
+        assert attempt_count == self.job["attempt_count"]
+        self.failures.append((error_code, retryable))
+        retry = retryable and attempt_count < 5
+        self.job["state"] = "queued" if retry else "failed"
+        if not retry:
+            self.cleanup["state"] = "queued"
+        return retry
+
+    def claim_runtime_evidence_cleanup_job(self, job_id: str, *, lease_seconds: int):
+        assert job_id == "cleanup-1"
+        assert lease_seconds > 0
+        if self.cleanup["state"] != "queued":
+            return None
+        self.cleanup["state"] = "running"
+        self.cleanup["attempt_count"] += 1
+        return dict(self.cleanup)
+
+    def complete_runtime_evidence_cleanup_job(
+        self, job_id: str, *, generation: int, attempt_count: int
+    ) -> bool:
+        assert job_id == "cleanup-1"
+        assert generation == self.cleanup["generation"]
+        assert attempt_count == self.cleanup["attempt_count"]
+        self.cleanup["state"] = "succeeded"
+        self.cleanup["object_key"] = None
+        return True
+
+    def record_runtime_evidence_cleanup_failure(
+        self,
+        job_id: str,
+        *,
+        generation: int,
+        attempt_count: int,
+        error_code: str,
+    ) -> bool:
+        assert job_id == "cleanup-1"
+        assert generation == 1
+        assert attempt_count == self.cleanup["attempt_count"]
+        assert error_code == "object_delete_failed"
+        retry = attempt_count < 5
+        self.cleanup["state"] = "queued" if retry else "failed"
+        return retry
+
+    def reconcile_runtime_evidence_jobs(self, *, limit: int):
+        assert limit > 0
+        return []
+
+    def reconcile_runtime_evidence_cleanup_jobs(self, *, limit: int):
+        assert limit > 0
+        return []
+
+    def expire_runtime_evidence_uploads(self, *, limit: int):
+        assert limit > 0
+        return []
+
+    def list_due_runtime_evidence_jobs(self, *, limit: int):
+        assert limit > 0
+        return ["job-1"] if self.job["state"] == "queued" else []
+
+    def list_due_runtime_evidence_cleanup_jobs(self, *, limit: int):
+        assert limit > 0
+        return ["cleanup-1"] if self.cleanup["state"] == "queued" else []
+
+
+def test_normalization_is_durable_deterministic_and_preserves_receipt_provenance() -> None:
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body)
+    store = MemoryObjectStore(body)
+
+    cleanup_id = run_durable_runtime_evidence_job(repository, store, "job-1")
+    duplicate = run_durable_runtime_evidence_job(repository, store, "job-1")
+
+    assert cleanup_id == "cleanup-1"
+    assert duplicate is None
+    assert len(repository.inventory) == len(repository.activities) == 1
+    assert repository.findings == []
+    assert repository.result == {
+        "normalized_activities": 1,
+        "normalized_assets": 1,
+        "normalized_findings": 0,
+        "normalized_issues": 0,
+        "normalized_detections": 0,
+        "evaluation_state": "not_requested",
+        "coverage_state": "partial",
+    }
+    [activity] = repository.activities[0].activities
+    assert activity.evidence.locator == (
+        f"runtime-evidence://receipts/{RECEIPT_ID}/events.jsonl#line=1"
+    )
+    provenance = activity.evidence.payload["runtime_receipt"]
+    assert provenance["batch_digest"] == hashlib.sha256(body).hexdigest()
+    assert provenance["key_version"] == 2
+    assert "must-not-persist" not in str(activity)
+    assert repository.activities[0].connection_id == (
+        f"runtime-evidence:{SENSOR_ID}:epoch:1"
+    )
+    assert store.deleted == []
+
+    run_durable_runtime_evidence_cleanup_job(repository, store, "cleanup-1")
+    assert store.deleted == [repository.job["object_key"]]
+    assert repository.cleanup["state"] == "succeeded"
+
+
+def test_transient_object_failure_retries_without_leaking_source_detail() -> None:
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body)
+    store = MemoryObjectStore(body, failures=1)
+
+    run_durable_runtime_evidence_job(repository, store, "job-1")
+
+    assert repository.job["attempt_count"] == 2
+    assert repository.job["state"] == "succeeded"
+    assert repository.failures == [("object_unavailable", True)]
+    assert "private storage detail" not in repr(repository.failures)
+
+
+def test_openshell_contract_normalizes_inventory_activity_findings_and_provenance() -> None:
+    body = _openshell_archive()
+    repository = MemoryRepository(body, source_contract="openshell")
+
+    cleanup_id = run_durable_runtime_evidence_job(
+        repository,
+        MemoryObjectStore(body),
+        "job-1",
+    )
+
+    assert cleanup_id == "cleanup-1"
+    assert repository.result is not None
+    assert repository.result["normalized_assets"] == 5
+    assert repository.result["normalized_activities"] == 1
+    assert repository.result["normalized_findings"] == 1
+    assert repository.result["coverage_state"] == "complete"
+    [finding] = repository.findings[0].findings
+    assert finding.evidence.locator == (
+        f"runtime-evidence://receipts/{RECEIPT_ID}/events.jsonl#line=2"
+    )
+    assert finding.evidence.payload["runtime_receipt"]["source_contract"] == "openshell"
+
+
+def test_reconciler_recovers_api_replacement_with_identifier_only_dispatch() -> None:
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body)
+    repository.cleanup["state"] = "queued"
+    normalization: list[str] = []
+    cleanup: list[str] = []
+
+    result = reconcile_and_dispatch_runtime_evidence(
+        repository,
+        lambda job_id: normalization.append(job_id) or "normalization-call",
+        lambda job_id: cleanup.append(job_id) or "cleanup-call",
+    )
+
+    assert normalization == ["job-1"]
+    assert cleanup == ["cleanup-1"]
+    assert result == {
+        "normalization_dispatched": 1,
+        "cleanup_dispatched": 1,
+        "normalization_reconciled": 0,
+        "cleanup_reconciled": 0,
+        "uploads_expired": 0,
+        "dispatch_failed": 0,
+    }
+
+
+def test_undeclared_file_is_terminal_privacy_failure_and_cleanup_is_durable() -> None:
+    body = _runtime_sensor_archive(extra={"prompt.txt": b"sensitive content"})
+    repository = MemoryRepository(body)
+    store = MemoryObjectStore(body)
+
+    assert run_durable_runtime_evidence_job(repository, store, "job-1") is None
+
+    assert repository.job["attempt_count"] == 1
+    assert repository.job["state"] == "failed"
+    assert repository.failures == [("privacy_boundary_violation", False)]
+    assert repository.inventory == repository.activities == []
+    run_durable_runtime_evidence_cleanup_job(repository, store, "cleanup-1")
+    assert store.deleted == [repository.job["object_key"]]
+
+
+def test_stale_worker_cannot_record_failure_or_complete_newer_attempt() -> None:
+    body = _runtime_sensor_archive()
+    repository = MemoryRepository(body)
+    store = MemoryObjectStore(body)
+
+    def stale_ingest(_tenant_id: str, _batch: Any) -> dict[str, int]:
+        raise RuntimeEvidenceClaimLost("newer attempt owns the job")
+
+    repository.ingest = stale_ingest  # type: ignore[method-assign]
+
+    assert run_durable_runtime_evidence_job(repository, store, "job-1") is None
+    assert repository.job["state"] == "running"
+    assert repository.failures == []
+    assert repository.result is None
+
+
+@pytest.mark.parametrize("name", ["../escape", "/absolute", "nested\\escape"])
+def test_archive_rejects_path_escape(tmp_path: Path, name: str) -> None:
+    archive_path = tmp_path / "malicious.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(name, b"bad")
+    with pytest.raises(ValueError, match="archive path"):
+        extract_runtime_evidence_archive(archive_path, tmp_path / "output")
+
+
+def test_archive_rejects_links_casefold_duplicates_and_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link_archive = tmp_path / "link.zip"
+    link = zipfile.ZipInfo("manifest.json")
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    with zipfile.ZipFile(link_archive, "w") as archive:
+        archive.writestr(link, b"target")
+    with pytest.raises(ValueError, match="links and special"):
+        extract_runtime_evidence_archive(link_archive, tmp_path / "link-output")
+
+    duplicate_archive = tmp_path / "duplicate.zip"
+    with zipfile.ZipFile(duplicate_archive, "w") as archive:
+        archive.writestr("Manifest.json", b"{}")
+        archive.writestr("manifest.json", b"{}")
+    with pytest.raises(ValueError, match="duplicate path"):
+        extract_runtime_evidence_archive(duplicate_archive, tmp_path / "duplicate-output")
+
+    expanded_archive = tmp_path / "expanded.zip"
+    with zipfile.ZipFile(expanded_archive, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", b"1234")
+    monkeypatch.setattr(worker_module, "MAX_EXPANDED_ARCHIVE_BYTES", 3)
+    with pytest.raises(ValueError, match="expanded limit"):
+        extract_runtime_evidence_archive(expanded_archive, tmp_path / "expanded-output")

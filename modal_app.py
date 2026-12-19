@@ -13,6 +13,8 @@ from denali.native_connection_settings_config import native_enrollment
 from denali.worker_limits import (
     BEHAVIOR_WORKER_TIMEOUT_SECONDS,
     COLLECTION_WORKER_TIMEOUT_SECONDS,
+    RUNTIME_EVIDENCE_CLEANUP_WORKER_TIMEOUT_SECONDS,
+    RUNTIME_EVIDENCE_WORKER_TIMEOUT_SECONDS,
     VALIDATION_WORKER_TIMEOUT_SECONDS,
     VULNERABILITY_IMPORT_WORKER_TIMEOUT_SECONDS,
 )
@@ -844,6 +846,114 @@ def _dispatch_behavioral_runtime(job_id: str) -> str | None:
     return behavioral_runtime_worker.spawn(job_id).object_id
 
 
+@app.function(
+    image=image,
+    secrets=runtime_secrets,
+    timeout=RUNTIME_EVIDENCE_CLEANUP_WORKER_TIMEOUT_SECONDS,
+    retries=0,
+    **_region_options(),
+)
+def runtime_evidence_cleanup_worker(job_id: str) -> None:
+    """Delete one transient archive from a fenced durable identifier."""
+
+    if not execution.allows_existing_jobs:
+        return
+    execution.verify_database(os.environ)
+    from denali.api.runtime_evidence import S3RuntimeEvidenceObjectStore
+    from denali.api.runtime_evidence_worker import (
+        run_durable_runtime_evidence_cleanup_job,
+    )
+    from denali.store.repository import PostgresInventoryRepository
+
+    _configure_aws_oidc()
+    run_durable_runtime_evidence_cleanup_job(
+        PostgresInventoryRepository(os.environ["DENALI_DSN"]),
+        S3RuntimeEvidenceObjectStore(os.environ["DENALI_RUNTIME_EVIDENCE_BUCKET"]),
+        job_id,
+    )
+
+
+def _dispatch_runtime_evidence_cleanup(job_id: str) -> str | None:
+    if not execution.allows_existing_jobs:
+        return None
+    return runtime_evidence_cleanup_worker.spawn(job_id).object_id
+
+
+@app.function(
+    image=image,
+    secrets=runtime_secrets,
+    timeout=RUNTIME_EVIDENCE_WORKER_TIMEOUT_SECONDS,
+    retries=0,
+    **_region_options(),
+)
+def runtime_evidence_worker(job_id: str) -> None:
+    """Normalize one accepted receipt; dispatch receives no tenant or object locator."""
+
+    if not execution.allows_existing_jobs:
+        return
+    execution.verify_database(os.environ)
+    from denali.api.runtime_evidence import S3RuntimeEvidenceObjectStore
+    from denali.api.runtime_evidence_worker import run_durable_runtime_evidence_job
+    from denali.store.repository import PostgresInventoryRepository
+
+    _configure_aws_oidc()
+    cleanup_job_id = run_durable_runtime_evidence_job(
+        PostgresInventoryRepository(os.environ["DENALI_DSN"]),
+        S3RuntimeEvidenceObjectStore(os.environ["DENALI_RUNTIME_EVIDENCE_BUCKET"]),
+        job_id,
+    )
+    if cleanup_job_id is not None:
+        try:
+            _dispatch_runtime_evidence_cleanup(cleanup_job_id)
+        except Exception:
+            # The durable cleanup job is authoritative. The reconciler recovers
+            # this low-latency handoff without exposing the object locator.
+            logger.error(
+                "runtime evidence cleanup dispatch deferred",
+                extra={"job_id": cleanup_job_id},
+                exc_info=False,
+            )
+
+
+def _dispatch_runtime_evidence(job_id: str) -> str | None:
+    if not execution.allows_existing_jobs:
+        return None
+    return runtime_evidence_worker.spawn(job_id).object_id
+
+
+@app.function(
+    image=image,
+    secrets=runtime_secrets,
+    schedule=modal.Period(minutes=1) if execution.is_active else None,
+    timeout=300,
+    retries=0,
+    **_region_options(),
+)
+def reconcile_runtime_evidence() -> dict[str, int]:
+    """Recover lost dispatch, stale leases, expired uploads, and cleanup work."""
+
+    if not execution.is_active:
+        return {
+            "normalization_dispatched": 0,
+            "cleanup_dispatched": 0,
+            "normalization_reconciled": 0,
+            "cleanup_reconciled": 0,
+            "uploads_expired": 0,
+            "dispatch_failed": 0,
+        }
+    execution.verify_database(os.environ)
+    from denali.api.runtime_evidence_worker import reconcile_and_dispatch_runtime_evidence
+    from denali.store.repository import PostgresInventoryRepository
+
+    repository = PostgresInventoryRepository(os.environ["DENALI_DSN"])
+    return reconcile_and_dispatch_runtime_evidence(
+        repository,
+        _dispatch_runtime_evidence,
+        _dispatch_runtime_evidence_cleanup,
+        limit=100,
+    )
+
+
 @app.function(image=image, secrets=runtime_secrets, timeout=900, retries=0, **_region_options())
 def resource_write_worker(request_id: str) -> None:
     """Execute one approved durable ID; default-off, no API-container state."""
@@ -893,6 +1003,8 @@ def api():
         vulnerability_import_dispatcher=_dispatch_vulnerability_import,
         behavioral_runtime_dispatcher=_dispatch_behavioral_runtime,
         behavior_reasoner_configured=execution.is_active,
+        runtime_evidence_dispatcher=_dispatch_runtime_evidence,
+        runtime_evidence_cleanup_dispatcher=_dispatch_runtime_evidence_cleanup,
         resource_write_dispatcher=_dispatch_resource_write,
         migrate_on_start=False,
     )

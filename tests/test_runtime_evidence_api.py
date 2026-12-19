@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -42,6 +44,7 @@ class RuntimeRepository:
         self.accepted: dict[str, dict[str, Any]] = {}
         self.enrollments: dict[str, dict[str, Any]] = {}
         self.seen_tenants: list[str] = []
+        self.call_ids: list[tuple[str, str, int]] = []
 
     def resolve_tenant(self, organization_id: str) -> str:
         assert organization_id == "org_alpha"
@@ -188,6 +191,12 @@ class RuntimeRepository:
         self, **kwargs: Any
     ) -> tuple[dict[str, Any], bool]:
         return {"id": kwargs["receipt_id"], "sensor_epoch": 1}, True
+
+    def set_runtime_evidence_job_call_id(
+        self, job_id: str, call_id: str, *, attempt_count: int
+    ) -> bool:
+        self.call_ids.append((job_id, call_id, attempt_count))
+        return True
 
     def rotate_runtime_sensor_key(self, **kwargs: Any) -> dict[str, Any]:
         return {
@@ -345,6 +354,8 @@ def _client(
     *,
     auth_mode: str = "local",
     authenticator: HeaderAuthenticator | None = None,
+    runtime_evidence_dispatcher: Any = None,
+    runtime_evidence_cleanup_dispatcher: Any = None,
 ) -> TestClient:
     return TestClient(
         create_app(
@@ -352,6 +363,8 @@ def _client(
             runtime_evidence_store=store,
             auth_mode=auth_mode,  # type: ignore[arg-type]
             authenticator=authenticator,
+            runtime_evidence_dispatcher=runtime_evidence_dispatcher,
+            runtime_evidence_cleanup_dispatcher=runtime_evidence_cleanup_dispatcher,
             tenant_id=TENANT_ID,
             migrate_on_start=False,
         )
@@ -453,6 +466,53 @@ def test_signed_upload_and_completion_are_private_idempotent_and_no_store() -> N
         assert replayed.json()["replayed"] is True
         assert replayed.json()["receipt_id"] == completed.json()["receipt_id"]
         assert len(store.inspected) == 1
+
+
+def test_durable_acceptance_dispatches_only_the_job_identifier() -> None:
+    repository = RuntimeRepository()
+    store = RuntimeStore()
+    dispatched: list[str] = []
+    body = _raw_upload_body()
+
+    def dispatch(job_id: str) -> str:
+        dispatched.append(job_id)
+        return "modal-call-1"
+
+    with _client(
+        repository,
+        store,
+        runtime_evidence_dispatcher=dispatch,
+    ) as client:
+        initiated = client.post(
+            "/v1/runtime-evidence/uploads",
+            content=body,
+            headers=_upload_headers(body, nonce_byte=30),
+        )
+        intent_id = initiated.json()["intent_id"]
+        path = f"/v1/runtime-evidence/uploads/{intent_id}/complete"
+        fields = json.loads(body)
+        completed = client.post(
+            path,
+            content=body,
+            headers=_signed_headers(
+                path,
+                body,
+                CanonicalBinding(
+                    source_contract="runtime_sensor",
+                    schema_version="1",
+                    sequence_start="1",
+                    sequence_end="2",
+                    object_sha256=fields["batch_digest"],
+                ),
+                nonce_byte=31,
+            ),
+        )
+
+    assert completed.status_code == 202
+    assert dispatched == [completed.json()["job_id"]]
+    assert repository.call_ids == [
+        (completed.json()["job_id"], "modal-call-1", 0)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -581,11 +641,15 @@ def test_sensor_route_bypasses_clerk_only_for_exact_machine_path() -> None:
         assert client.post("/v1/runtime-evidence/uploads/unreviewed").status_code == 401
 
 
-def test_s3_adapter_binds_checksum_length_type_encryption_and_cache() -> None:
+def test_s3_adapter_binds_checksum_length_type_encryption_cache_and_download(
+    tmp_path: Path,
+) -> None:
     from denali.api.runtime_evidence import S3RuntimeEvidenceObjectStore
 
     class S3:
         generated: dict[str, Any] | None = None
+        body = b"a" * 1024
+        digest = hashlib.sha256(body).hexdigest()
 
         def generate_presigned_url(self, operation: str, **kwargs: Any) -> str:
             assert operation == "put_object"
@@ -599,8 +663,12 @@ def test_s3_adapter_binds_checksum_length_type_encryption_and_cache() -> None:
                 "ContentType": "application/zip",
                 "CacheControl": "no-store",
                 "ServerSideEncryption": "AES256",
-                "ChecksumSHA256": base64.b64encode(bytes.fromhex("ab" * 32)).decode(),
+                "ChecksumSHA256": base64.b64encode(bytes.fromhex(self.digest)).decode(),
             }
+
+        def get_object(self, **kwargs: Any) -> dict[str, Any]:
+            assert kwargs["ChecksumMode"] == "ENABLED"
+            return {"Body": io.BytesIO(self.body)}
 
     client = S3()
     store = S3RuntimeEvidenceObjectStore("private-runtime-evidence", s3_client=client)
@@ -609,7 +677,7 @@ def test_s3_adapter_binds_checksum_length_type_encryption_and_cache() -> None:
         object_key=object_key,
         content_type="application/zip",
         size_bytes=1024,
-        sha256_hex="ab" * 32,
+        sha256_hex=client.digest,
         expires_in_seconds=300,
     )
     params = client.generated["Params"]  # type: ignore[index]
@@ -620,7 +688,15 @@ def test_s3_adapter_binds_checksum_length_type_encryption_and_cache() -> None:
     assert upload["headers"]["Content-Length"] == "1024"
     assert store.inspect_upload(
         object_key=object_key, content_type="application/zip"
-    ) == {"size_bytes": 1024, "sha256": "ab" * 32}
+    ) == {"size_bytes": 1024, "sha256": client.digest}
+    destination = tmp_path / "evidence.zip"
+    store.download_object(
+        object_key=object_key,
+        destination=destination,
+        expected_bytes=1024,
+        expected_sha256=client.digest,
+    )
+    assert destination.read_bytes() == client.body
 
 
 def test_protocol_rejects_noncanonical_uuid_and_base64url() -> None:

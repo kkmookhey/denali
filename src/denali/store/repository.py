@@ -155,6 +155,10 @@ class GatewayConnectionJobCooldown(Exception):
     """A fresh gateway job is too soon after the previous completed action."""
 
 
+class RuntimeEvidenceClaimLost(RuntimeError):
+    """A normalization writer no longer owns the active fenced job attempt."""
+
+
 def _sha256_hex(value: str, *, field: str) -> str:
     if (
         not isinstance(value, str)
@@ -501,6 +505,7 @@ class PostgresInventoryRepository:
         self._dsn = dsn
         self._read_only = read_only
         self._collection_claim: tuple[str, int] | None = None
+        self._runtime_evidence_claim: tuple[str, int] | None = None
 
     def as_read_only(self) -> PostgresInventoryRepository:
         """Independent connection policy for the canary API, never a worker repository."""
@@ -529,6 +534,17 @@ class PostgresInventoryRepository:
             raise ValueError("invalid collection claim generation")
         scoped = PostgresInventoryRepository(self._dsn, read_only=self._read_only)
         scoped._collection_claim = (job_id, attempt_count)
+        return scoped
+
+    def for_runtime_evidence_claim(
+        self, job_id: str, attempt_count: int
+    ) -> PostgresInventoryRepository:
+        """Fence normalized evidence writes to one live runtime-evidence attempt."""
+
+        if type(attempt_count) is not int or attempt_count < 1:
+            raise ValueError("invalid runtime evidence claim generation")
+        scoped = PostgresInventoryRepository(self._dsn, read_only=self._read_only)
+        scoped._runtime_evidence_claim = (job_id, attempt_count)
         return scoped
 
     def _assert_collection_claim(
@@ -565,6 +581,37 @@ class PostgresInventoryRepository:
         )
         if current is None:
             raise RuntimeError("collection worker claim is no longer current")
+
+    def _assert_runtime_evidence_claim(
+        self, connection: psycopg.Connection[Any], tenant_id: str, connection_id: str
+    ) -> None:
+        if self._runtime_evidence_claim is None:
+            return
+        job_id, attempt_count = self._runtime_evidence_claim
+        current = connection.execute(
+            """
+            SELECT receipt.sensor_id, receipt.sensor_epoch
+            FROM runtime_evidence_normalization_job job
+            JOIN runtime_evidence_receipt receipt
+              ON receipt.tenant_id = job.tenant_id AND receipt.id = job.receipt_id
+            WHERE job.id = %s::uuid AND job.tenant_id = %s::uuid
+              AND job.state = 'running' AND job.attempt_count = %s
+              AND job.lease_expires_at > now()
+            FOR UPDATE OF job
+            """,
+            (job_id, tenant_id, attempt_count),
+        ).fetchone()
+        if current is None:
+            raise RuntimeEvidenceClaimLost(
+                "runtime evidence worker claim is no longer current"
+            )
+        expected_connection = (
+            f"runtime-evidence:{current['sensor_id']}:epoch:{int(current['sensor_epoch'])}"
+        )
+        if connection_id != expected_connection:
+            raise RuntimeEvidenceClaimLost(
+                "runtime evidence batch does not belong to the active claim"
+            )
 
     def claim_gateway_connection_action(
         self,
@@ -673,6 +720,7 @@ class PostgresInventoryRepository:
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 self._assert_collection_claim(connection, tenant_id, batch.connection_id)
+                self._assert_runtime_evidence_claim(connection, tenant_id, batch.connection_id)
                 _lock_tenant_evidence_mutation(connection, tenant_id)
                 self._insert_run(connection, tenant_id, batch)
                 asset_ids: dict[AssetRef, str] = {}
@@ -745,6 +793,7 @@ class PostgresInventoryRepository:
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 self._assert_collection_claim(connection, tenant_id, batch.connection_id)
+                self._assert_runtime_evidence_claim(connection, tenant_id, batch.connection_id)
                 _lock_tenant_evidence_mutation(connection, tenant_id)
                 self._insert_run(connection, tenant_id, batch)
                 persisted_findings = 0
@@ -873,6 +922,7 @@ class PostgresInventoryRepository:
         unresolved_entities = 0
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
+                self._assert_runtime_evidence_claim(connection, tenant_id, batch.connection_id)
                 _lock_tenant_evidence_mutation(connection, tenant_id)
                 self._insert_run(connection, tenant_id, batch)
                 for activity in batch.activities:
@@ -6974,6 +7024,7 @@ class PostgresInventoryRepository:
                                receipt.byte_count, receipt.sequence_start,
                                receipt.sequence_end, receipt.server_received_at,
                                job.id AS job_id, job.state AS job_state,
+                               job.attempt_count AS job_attempt_count,
                                cleanup.id AS cleanup_job_id,
                                receipt.upload_intent_id <> %s::uuid AS duplicate
                         FROM runtime_evidence_receipt receipt
@@ -7157,7 +7208,7 @@ class PostgresInventoryRepository:
                     )
                     canonical_job = connection.execute(
                         """
-                        SELECT id, state
+                        SELECT id, state, attempt_count
                         FROM runtime_evidence_normalization_job
                         WHERE tenant_id = %s::uuid AND receipt_id = %s::uuid
                         """,
@@ -7179,6 +7230,7 @@ class PostgresInventoryRepository:
                         "sequence_end": intent["sequence_end"],
                         "job_id": canonical_job["id"],
                         "job_state": canonical_job["state"],
+                        "job_attempt_count": canonical_job["attempt_count"],
                         "duplicate": True,
                         "cleanup_job_id": cleanup_job_id,
                         "server_received_at": duplicate["server_received_at"],
@@ -7391,6 +7443,8 @@ class PostgresInventoryRepository:
                     "receipt_id": receipt["id"],
                     "job_id": job["id"],
                     "job_state": job["state"],
+                    "job_attempt_count": job["attempt_count"],
+                    "sensor_id": receipt["sensor_id"],
                     "server_received_at": receipt["server_received_at"],
                     "source_contract": receipt["source_contract"],
                     "requested_schema_version": receipt["requested_schema_version"],
@@ -7906,7 +7960,10 @@ class PostgresInventoryRepository:
                            receipt.sequence_start, receipt.sequence_end,
                            receipt.source_observed_started_at,
                            receipt.source_observed_ended_at,
-                           receipt.server_received_at, upload.object_key
+                           receipt.server_received_at, upload.object_key,
+                           sensor.workload_asset_id, sensor_key.key_version,
+                           workload.kind AS workload_asset_kind,
+                           workload.natural_key AS workload_asset_natural_key
                     FROM claimed
                     JOIN runtime_evidence_receipt receipt
                       ON receipt.tenant_id = claimed.tenant_id
@@ -7914,6 +7971,16 @@ class PostgresInventoryRepository:
                     JOIN runtime_evidence_upload_intent upload
                       ON upload.tenant_id = receipt.tenant_id
                      AND upload.id = receipt.upload_intent_id
+                    JOIN runtime_sensor sensor
+                      ON sensor.tenant_id = receipt.tenant_id
+                     AND sensor.id = receipt.sensor_id
+                    JOIN runtime_sensor_key sensor_key
+                      ON sensor_key.tenant_id = receipt.tenant_id
+                     AND sensor_key.sensor_id = receipt.sensor_id
+                     AND sensor_key.id = receipt.key_id
+                    LEFT JOIN asset workload
+                      ON workload.tenant_id = sensor.tenant_id
+                     AND workload.id = sensor.workload_asset_id
                     """,
                     (lease_seconds, job_id),
                 ).fetchone()
@@ -7929,8 +7996,11 @@ class PostgresInventoryRepository:
                 """
                 UPDATE runtime_evidence_normalization_job
                 SET modal_call_id = %s
-                WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
-                  AND lease_expires_at > now()
+                WHERE id = %s::uuid AND attempt_count = %s
+                  AND (
+                    state = 'queued'
+                    OR (state = 'running' AND lease_expires_at > now())
+                  )
                 RETURNING id
                 """,
                 (call_id, job_id, attempt_count),
@@ -7958,7 +8028,9 @@ class PostgresInventoryRepository:
                     (encoded, job_id, attempt_count),
                 ).fetchone()
                 if row is None:
-                    raise RuntimeError("runtime evidence job is no longer claimable")
+                    raise RuntimeEvidenceClaimLost(
+                        "runtime evidence job is no longer claimable"
+                    )
                 receipt = connection.execute(
                     """
                     SELECT sensor_id, sensor_epoch, upload_intent_id
@@ -7976,13 +8048,17 @@ class PostgresInventoryRepository:
                     """,
                     (row["tenant_id"], receipt["sensor_id"], receipt["sensor_epoch"]),
                 )
-                self._queue_runtime_evidence_cleanup(
+                cleanup_job_id = self._queue_runtime_evidence_cleanup(
                     connection,
                     str(row["tenant_id"]),
                     str(receipt["upload_intent_id"]),
                     reason="normalized",
                 )
-        return {"state": row["state"], "completed_at": row["completed_at"]}
+        return {
+            "state": row["state"],
+            "completed_at": row["completed_at"],
+            "cleanup_job_id": cleanup_job_id,
+        }
 
     def record_runtime_evidence_job_failure(
         self,
@@ -7990,6 +8066,7 @@ class PostgresInventoryRepository:
         *,
         attempt_count: int,
         error_code: str,
+        retryable: bool = True,
     ) -> bool | None:
         """Requeue a current attempt or terminally fail it; stale writers change nothing."""
 
@@ -8000,16 +8077,16 @@ class PostgresInventoryRepository:
                     """
                     UPDATE runtime_evidence_normalization_job
                     SET state = CASE
-                                  WHEN attempt_count < max_attempts THEN 'queued'
+                                  WHEN %s AND attempt_count < max_attempts THEN 'queued'
                                   ELSE 'failed'
                                 END,
                         completed_at = CASE
-                                         WHEN attempt_count < max_attempts THEN NULL
+                                         WHEN %s AND attempt_count < max_attempts THEN NULL
                                          ELSE now()
                                        END,
                         lease_expires_at = NULL, error_code = %s, error_summary = %s,
                         modal_call_id = CASE
-                                          WHEN attempt_count < max_attempts THEN NULL
+                                          WHEN %s AND attempt_count < max_attempts THEN NULL
                                           ELSE modal_call_id
                                         END
                     WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
@@ -8017,8 +8094,11 @@ class PostgresInventoryRepository:
                     RETURNING tenant_id, receipt_id, state
                     """,
                     (
+                        retryable,
+                        retryable,
                         error_code,
                         error_summary,
+                        retryable,
                         job_id,
                         attempt_count,
                     ),
@@ -8104,6 +8184,24 @@ class PostgresInventoryRepository:
                         }
                     )
         return reconciled
+
+    def list_due_runtime_evidence_jobs(self, *, limit: int = 100) -> list[str]:
+        """Return identifier-only queued normalization work for durable redispatch."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence dispatch limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id
+                FROM runtime_evidence_normalization_job
+                WHERE state = 'queued' AND attempt_count < max_attempts
+                ORDER BY created_at, id
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def expire_runtime_evidence_uploads(self, *, limit: int = 100) -> list[str]:
         """Expire bounded abandoned uploads and durably schedule their object cleanup."""
@@ -8291,6 +8389,24 @@ class PostgresInventoryRepository:
                 (limit,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_due_runtime_evidence_cleanup_jobs(self, *, limit: int = 100) -> list[str]:
+        """Return identifier-only queued object deletion work for durable redispatch."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence cleanup dispatch limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id
+                FROM runtime_evidence_object_cleanup_job
+                WHERE state = 'queued' AND attempt_count < max_attempts
+                ORDER BY created_at, id
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def requeue_runtime_evidence_cleanup_job(
         self, tenant_id: str, job_id: str

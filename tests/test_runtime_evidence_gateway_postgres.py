@@ -11,8 +11,9 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 
+from denali.domain import Coverage, CoverageState, InventoryBatch
 from denali.store.db import migrate
-from denali.store.repository import PostgresInventoryRepository
+from denali.store.repository import PostgresInventoryRepository, RuntimeEvidenceClaimLost
 
 DSN = os.environ.get("DENALI_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="DENALI_TEST_DSN is not set")
@@ -1549,10 +1550,37 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
             (job_id,),
         )
 
+    assert job_id in repository.list_due_runtime_evidence_jobs()
+    assert repository.set_runtime_evidence_job_call_id(
+        job_id, "fc-queued-runtime-evidence", attempt_count=0
+    )
+
     first = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
     assert first is not None and first["attempt_count"] == 1
     assert str(first["tenant_id"]) == tenant_id
     assert first["object_key"].endswith(f"/{intent_id}.zip")
+    assert first["key_version"] == 1
+    connection_id = f"runtime-evidence:{identity['sensor_id']}:epoch:1"
+    first_writer = repository.for_runtime_evidence_claim(
+        job_id, int(first["attempt_count"])
+    )
+    first_writer.ingest(
+        tenant_id,
+        InventoryBatch(
+            connector_id="test.runtime-evidence-fence",
+            connection_id=connection_id,
+            run_id="first-live-write",
+            scope_key="runtime-evidence-fence",
+            collected_at=datetime.now(UTC),
+            coverage=(
+                Coverage(
+                    "runtime_evidence_fence",
+                    CoverageState.UNKNOWN,
+                    "runtime-evidence-fence",
+                ),
+            ),
+        ),
+    )
     assert repository.claim_runtime_evidence_job(job_id, lease_seconds=60) is None
     with psycopg.connect(DSN) as connection:
         connection.execute(
@@ -1582,6 +1610,24 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
     )
     reclaimed = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
     assert reclaimed is not None and reclaimed["attempt_count"] == 2
+    with pytest.raises(RuntimeEvidenceClaimLost, match="no longer current"):
+        first_writer.ingest(
+            tenant_id,
+            InventoryBatch(
+                connector_id="test.runtime-evidence-fence",
+                connection_id=connection_id,
+                run_id="stale-write",
+                scope_key="runtime-evidence-fence",
+                collected_at=datetime.now(UTC),
+                coverage=(
+                    Coverage(
+                        "runtime_evidence_fence",
+                        CoverageState.UNKNOWN,
+                        "runtime-evidence-fence",
+                    ),
+                ),
+            ),
+        )
     with pytest.raises(RuntimeError, match="no longer claimable"):
         repository.complete_runtime_evidence_job(
             job_id,

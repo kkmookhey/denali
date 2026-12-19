@@ -137,6 +137,12 @@ runtime-sensor normalizer. Ingest remains tenant-scoped and preserves the source
 digest, sensor/key version, schema version, sequence interval, observed interval, and server
 receipt time.
 
+REG-004 implements this boundary with generation-fenced evidence transactions, receipt-stable run
+identities, hostile-ZIP and undeclared-file rejection, a separately leased idempotent object-cleanup
+worker, and a one-minute durable redispatch reconciler. The operational contract and failure states
+are documented in
+[runtime evidence normalization and cleanup](../development/runtime-evidence-normalization.md).
+
 Successful normalization durably schedules issue and deterministic detection evaluation exactly
 once. The reviewed behavioral reasoner is optional and may create a review candidate only. Its
 unavailability, abstention, unsupported domain, or inconclusive verdict remains explicit coverage
