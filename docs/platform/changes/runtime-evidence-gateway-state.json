@@ -1,18 +1,41 @@
 {
   "version": 1,
   "product": "denali",
-  "change": "no_external_change",
-  "reason": "Add the tenant-scoped durable PostgreSQL state required by the reviewed runtime evidence gateway architecture: single-use sensor enrollment, signing-key epochs, replay nonces, staged upload intents, immutable receipts, ordering and coverage truth, fenced normalization jobs, and verified object cleanup. This phase adds no hosted receive route, browser contract, provider permission, shared capability, login scope, CLI command, or gateway adapter.",
-  "capabilities": [],
-  "contract_files": [],
-  "documentation_files": [],
-  "test_files": [],
+  "change": "add",
+  "reason": "Add the REG-003 hosted runtime-evidence receive boundary: Clerk-scoped sensor roster and lifecycle controls plus a separate one-time-enrollment and Ed25519-authenticated machine protocol for checksum-bound private uploads, durable evidence/loss receipts, and recoverable key rotation. Sensors cannot select tenants and no prompt, tool result, credential, private key, token, raw archive, object key, or presigned URL is exposed through generic capabilities.",
+  "capabilities": [
+    {
+      "name": "runtime_evidence_sensor_roster",
+      "kind": "not_externally_exposed",
+      "scopes": []
+    },
+    {
+      "name": "runtime_evidence_sensor_control",
+      "kind": "not_externally_exposed",
+      "scopes": []
+    },
+    {
+      "name": "runtime_evidence_machine_ingestion",
+      "kind": "not_externally_exposed",
+      "scopes": []
+    }
+  ],
+  "contract_files": [
+    "docs/development/capability-surface.json"
+  ],
+  "documentation_files": [
+    "docs/architecture/runtime-evidence-sensor-protocol-v1.md"
+  ],
+  "test_files": [
+    "tests/test_runtime_evidence_api.py",
+    "tests/test_runtime_evidence_receiver_postgres.py"
+  ],
   "cli": {
     "impact": "none",
-    "reason": "The schema and repository primitives are internal prerequisites for later reviewed receive and worker phases; no CLI or MCP operation, parameter, scope, or response schema changes in this phase."
+    "reason": "The human control routes carry secret or lifecycle material and the machine routes use a non-human Ed25519 trust boundary. They are deliberately not generic CLI or MCP operations; no login scope or typed client release changes."
   },
   "gateway": {
     "impact": "none",
-    "reason": "No Platform receiver, adapter, MCP schema, or public REST route is added. A later authenticated receive-API phase will make its own external integration decision."
+    "reason": "No Platform receiver or MCP adapter is appropriate for sensor enrollment tokens, key rotation, presigned uploads, or machine signatures. Existing human gateway capabilities are unchanged; the browser uses the same-origin Denali API and sensors use the documented dedicated protocol."
   }
 }

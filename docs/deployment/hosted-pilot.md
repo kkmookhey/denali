@@ -171,6 +171,15 @@ defense in depth. Raw reports are transient objects and are deleted after the du
 reaches a terminal state; only normalized bounded evidence remains in PostgreSQL. See
 [ADR 0031](../architecture/0031-hosted-vulnerability-evidence-import.md).
 
+Continuous OpenShell and runtime-sensor archives use a separate
+`DENALI_RUNTIME_EVIDENCE_BUCKET`. Do not fall back to an onboarding or vulnerability-import
+bucket for this 250 MB protocol. The bucket remains private, blocks public access, requires
+encryption, exposes object checksums to `HeadObject`, and grants the Modal OIDC role only
+`s3:PutObject`, `s3:GetObject`, and `s3:DeleteObject` on `runtime-evidence/v1/*`. Configure a short
+lifecycle expiry as a backstop; PostgreSQL cleanup jobs remain the correctness mechanism. The
+presigned PUT binds content type, content length, cache control, AES256 encryption, and SHA-256.
+See [runtime evidence sensor protocol v1](../architecture/runtime-evidence-sensor-protocol-v1.md).
+
 The normal hosted path is automatic submission from a selected repository's default-branch
 deployment workflow. Give that job `id-token: write`, set the non-secret GitHub Actions repository
 variable `DENALI_CONNECTION_ID` to the existing GitHub connection UUID, and submit the exact

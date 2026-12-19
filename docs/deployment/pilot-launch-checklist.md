@@ -313,12 +313,17 @@ provider's hosted acceptance before starting the next provider.
 ```text
 DENALI_MODAL_AWS_ROLE_ARN
 DENALI_AWS_ONBOARDING_BUCKET
+DENALI_RUNTIME_EVIDENCE_BUCKET
 DENALI_AWS_PRINCIPAL_ARN
 ```
 
 - `DENALI_MODAL_AWS_ROLE_ARN` and the bucket/principal identifiers are non-secret configuration.
 - Configure AWS to trust Modal OIDC and scope the role to the exact Modal workspace, environment,
   app, and functions. Do not add long-lived AWS access keys.
+- Keep the runtime-evidence bucket private and separate from onboarding artifacts. Grant only
+  object PUT/GET/DELETE on `runtime-evidence/v1/*`, require encryption/checksums, block public
+  access, and set a short lifecycle backstop. Record a checksum-bound PUT -> HEAD -> durable
+  receipt -> cleanup acceptance before enabling continuous senders.
 
 #### Azure
 
