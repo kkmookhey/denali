@@ -103,6 +103,7 @@ _RUNTIME_SENSOR_AUTH_FAILURE_CODES = {
     "invalid_signature",
     "body_digest_mismatch",
     "request_binding_mismatch",
+    "timestamp_window",
     "nonce_replay_or_window",
 }
 _RUNTIME_EVIDENCE_COUNT_FIELDS = {
@@ -5865,6 +5866,33 @@ class PostgresInventoryRepository:
                 ).fetchone()
         return None if row is None else dict(row)
 
+    def expire_runtime_sensor_enrollments(self, *, limit: int = 1000) -> int:
+        """Bound one cleanup pass for abandoned one-time enrollment records."""
+
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("runtime sensor enrollment expiry limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                WITH expired AS (
+                  SELECT id
+                  FROM runtime_sensor_enrollment
+                  WHERE state = 'pending' AND expires_at <= now()
+                  ORDER BY expires_at, id
+                  LIMIT %s
+                  FOR UPDATE SKIP LOCKED
+                )
+                UPDATE runtime_sensor_enrollment enrollment
+                SET state = 'expired'
+                FROM expired
+                WHERE enrollment.id = expired.id
+                  AND enrollment.state = 'pending'
+                RETURNING enrollment.id
+                """,
+                (limit,),
+            ).fetchall()
+        return len(rows)
+
     def runtime_sensor_auth_context(
         self, sensor_id: str, key_id: str
     ) -> dict[str, Any] | None:
@@ -5885,6 +5913,56 @@ class PostgresInventoryRepository:
                   AND sensor.lifecycle_state = 'active' AND key.state = 'active'
                 """,
                 (sensor_id, key_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def runtime_sensor_rotation_auth_context(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        rotation_id: str,
+        new_public_key_fingerprint: str,
+    ) -> dict[str, Any] | None:
+        """Resolve either the active key or one exact completed rotation retry."""
+
+        _sha256_hex(
+            new_public_key_fingerprint,
+            field="runtime sensor rotation public key fingerprint",
+        )
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                SELECT sensor.id AS sensor_id, sensor.tenant_id, sensor.environment,
+                       sensor.source_contract, sensor.workload_asset_id,
+                       sensor.expected_cadence_seconds, sensor.epoch,
+                       key.id AS key_id, key.key_version, key.algorithm,
+                       key.public_key, key.public_key_fingerprint,
+                       (rotation.id IS NOT NULL) AS rotation_replay,
+                       rotation.new_key_id AS rotated_key_id
+                FROM runtime_sensor sensor
+                JOIN runtime_sensor_key key
+                  ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                LEFT JOIN runtime_sensor_key_rotation rotation
+                  ON rotation.tenant_id = sensor.tenant_id
+                 AND rotation.sensor_id = sensor.id
+                 AND rotation.old_key_id = key.id
+                 AND rotation.id = %s::uuid
+                 AND rotation.new_public_key_fingerprint = %s
+                 AND rotation.authority_kind = 'sensor'
+                WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                  AND sensor.lifecycle_state = 'active'
+                  AND (
+                    key.state = 'active'
+                    OR (key.state = 'superseded' AND rotation.id IS NOT NULL)
+                  )
+                """,
+                (
+                    rotation_id,
+                    new_public_key_fingerprint,
+                    sensor_id,
+                    key_id,
+                ),
             ).fetchone()
         return None if row is None else dict(row)
 
@@ -5920,6 +5998,7 @@ class PostgresInventoryRepository:
         self,
         *,
         sensor_id: str,
+        rotation_id: str,
         new_key_id: str,
         public_key: bytes,
         tenant_id: str | None = None,
@@ -5932,6 +6011,7 @@ class PostgresInventoryRepository:
         if not isinstance(public_key, bytes) or len(public_key) != 32:
             raise ValueError("runtime sensor Ed25519 public key must be 32 bytes")
         fingerprint = hashlib.sha256(public_key).hexdigest()
+        authority_kind = "admin" if tenant_id is not None else "sensor"
         cleanup_job_ids: list[str] = []
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
@@ -5948,6 +6028,43 @@ class PostgresInventoryRepository:
                 ).fetchone()
                 if sensor is None:
                     return None
+                existing_rotation = connection.execute(
+                    """
+                    SELECT rotation.id AS rotation_id, rotation.old_key_id,
+                           rotation.new_key_id, rotation.new_public_key_fingerprint,
+                           rotation.authority_kind, rotation.created_at,
+                           key.key_version, key.algorithm,
+                           key.public_key_fingerprint, key.state
+                    FROM runtime_sensor_key_rotation rotation
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = rotation.tenant_id
+                     AND key.sensor_id = rotation.sensor_id
+                     AND key.id = rotation.new_key_id
+                    WHERE rotation.tenant_id = %s::uuid
+                      AND rotation.sensor_id = %s::uuid
+                      AND rotation.id = %s::uuid
+                    """,
+                    (sensor["tenant_id"], sensor_id, rotation_id),
+                ).fetchone()
+                if existing_rotation is not None:
+                    if (
+                        existing_rotation["new_public_key_fingerprint"] != fingerprint
+                        or (
+                            current_key_id is not None
+                            and existing_rotation["authority_kind"] != "sensor"
+                        )
+                        or (
+                            current_key_id is not None
+                            and str(existing_rotation["old_key_id"]) != current_key_id
+                        )
+                    ):
+                        raise ValueError("runtime sensor key rotation conflicts with prior request")
+                    result = dict(existing_rotation)
+                    result["id"] = result.pop("new_key_id")
+                    result["sensor_id"] = sensor_id
+                    result["replayed"] = True
+                    result["cleanup_job_ids"] = []
+                    return result
                 active = connection.execute(
                     """
                     SELECT id, key_version
@@ -6002,11 +6119,20 @@ class PostgresInventoryRepository:
                 ).fetchone()
                 connection.execute(
                     """
-                    DELETE FROM runtime_sensor_nonce
-                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
-                      AND key_id = %s::uuid
+                    INSERT INTO runtime_sensor_key_rotation
+                      (id, tenant_id, sensor_id, old_key_id, new_key_id,
+                       new_public_key_fingerprint, authority_kind)
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s)
                     """,
-                    (sensor["tenant_id"], sensor_id, active["id"]),
+                    (
+                        rotation_id,
+                        sensor["tenant_id"],
+                        sensor_id,
+                        active["id"],
+                        new_key_id,
+                        fingerprint,
+                        authority_kind,
+                    ),
                 )
                 intents = connection.execute(
                     """
@@ -6037,8 +6163,102 @@ class PostgresInventoryRepository:
         if row is None:
             return None
         result = dict(row)
+        result["rotation_id"] = rotation_id
+        result["old_key_id"] = active["id"]
+        result["authority_kind"] = authority_kind
+        result["replayed"] = False
         result["cleanup_job_ids"] = cleanup_job_ids
         return result
+
+    def consume_runtime_sensor_rotation_nonce(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        rotation_id: str,
+        new_public_key_fingerprint: str,
+        nonce_digest: str,
+        signed_at: datetime,
+        expires_at: datetime,
+        max_clock_skew_seconds: int = 300,
+        max_ttl_seconds: int = 600,
+    ) -> dict[str, Any] | None:
+        """Consume one nonce for an active rotation or its exact completed retry."""
+
+        _sha256_hex(nonce_digest, field="runtime sensor nonce digest")
+        _sha256_hex(
+            new_public_key_fingerprint,
+            field="runtime sensor rotation public key fingerprint",
+        )
+        _aware_datetime(signed_at, field="signed timestamp")
+        _aware_datetime(expires_at, field="nonce expiry")
+        if expires_at < signed_at:
+            raise ValueError("runtime sensor nonce expiry precedes its signature")
+        if type(max_clock_skew_seconds) is not int or not 10 <= max_clock_skew_seconds <= 3600:
+            raise ValueError("runtime sensor clock skew bound is invalid")
+        if type(max_ttl_seconds) is not int or not 10 <= max_ttl_seconds <= 3600:
+            raise ValueError("runtime sensor nonce lifetime is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                WITH context AS (
+                  SELECT sensor.id AS sensor_id, sensor.tenant_id, sensor.environment,
+                         sensor.source_contract, sensor.workload_asset_id,
+                         sensor.expected_cadence_seconds, sensor.epoch,
+                         key.id AS key_id, key.key_version, key.algorithm,
+                         key.public_key, key.public_key_fingerprint,
+                         (rotation.id IS NOT NULL) AS rotation_replay,
+                         rotation.new_key_id AS rotated_key_id
+                  FROM runtime_sensor sensor
+                  JOIN runtime_sensor_key key
+                    ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
+                  LEFT JOIN runtime_sensor_key_rotation rotation
+                    ON rotation.tenant_id = sensor.tenant_id
+                   AND rotation.sensor_id = sensor.id
+                   AND rotation.old_key_id = key.id
+                   AND rotation.id = %s::uuid
+                   AND rotation.new_public_key_fingerprint = %s
+                   AND rotation.authority_kind = 'sensor'
+                  WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                    AND sensor.lifecycle_state = 'active'
+                    AND (
+                      key.state = 'active'
+                      OR (key.state = 'superseded' AND rotation.id IS NOT NULL)
+                    )
+                    AND %s >= now() - make_interval(secs => %s)
+                    AND %s <= now() + make_interval(secs => %s)
+                    AND %s > now()
+                    AND %s <= %s + make_interval(secs => %s)
+                ), inserted AS (
+                  INSERT INTO runtime_sensor_nonce
+                    (tenant_id, sensor_id, key_id, nonce_digest, signed_at, expires_at)
+                  SELECT tenant_id, sensor_id, key_id, %s, %s, %s FROM context
+                  ON CONFLICT DO NOTHING
+                  RETURNING tenant_id, sensor_id, key_id
+                )
+                SELECT context.*
+                FROM context
+                JOIN inserted USING (tenant_id, sensor_id, key_id)
+                """,
+                (
+                    rotation_id,
+                    new_public_key_fingerprint,
+                    sensor_id,
+                    key_id,
+                    signed_at,
+                    max_clock_skew_seconds,
+                    signed_at,
+                    max_clock_skew_seconds,
+                    expires_at,
+                    expires_at,
+                    signed_at,
+                    max_ttl_seconds,
+                    nonce_digest,
+                    signed_at,
+                    expires_at,
+                ),
+            ).fetchone()
+        return None if row is None else dict(row)
 
     def consume_runtime_sensor_nonce(
         self,
@@ -6588,13 +6808,11 @@ class PostgresInventoryRepository:
                             "requested_schema_version",
                             "resolved_schema_version",
                             "content_type",
-                            "object_key",
                             "expected_bytes",
                             "sequence_start",
                             "sequence_end",
                             "source_observed_started_at",
                             "source_observed_ended_at",
-                            "expires_at",
                         )
                     )
                     expected_intent = (
@@ -6602,13 +6820,11 @@ class PostgresInventoryRepository:
                         requested_schema_version,
                         resolved_schema_version,
                         content_type,
-                        object_key,
                         expected_bytes,
                         sequence_start,
                         sequence_end,
                         source_observed_started_at,
                         source_observed_ended_at,
-                        expires_at,
                     )
                     if actual != expected_intent:
                         raise ValueError("runtime evidence digest has another active upload")
