@@ -1,6 +1,6 @@
 CREATE TABLE runtime_sensor_enrollment (
     id uuid PRIMARY KEY,
-    tenant_id uuid NOT NULL REFERENCES denali_tenant(id) ON DELETE CASCADE,
+    tenant_id uuid NOT NULL REFERENCES denali_tenant(id) ON DELETE RESTRICT,
     token_digest text NOT NULL UNIQUE CHECK (token_digest ~ '^[0-9a-f]{64}$'),
     display_name text NOT NULL CHECK (char_length(display_name) BETWEEN 1 AND 120),
     environment text NOT NULL CHECK (
@@ -36,7 +36,7 @@ CREATE INDEX runtime_sensor_enrollment_tenant_state_idx
 
 CREATE TABLE runtime_sensor (
     id uuid PRIMARY KEY,
-    tenant_id uuid NOT NULL REFERENCES denali_tenant(id) ON DELETE CASCADE,
+    tenant_id uuid NOT NULL REFERENCES denali_tenant(id) ON DELETE RESTRICT,
     enrollment_id uuid NOT NULL,
     display_name text NOT NULL CHECK (char_length(display_name) BETWEEN 1 AND 120),
     environment text NOT NULL CHECK (
@@ -156,11 +156,26 @@ CREATE TABLE runtime_evidence_upload_intent (
     ),
     schema_version text NOT NULL CHECK (char_length(schema_version) BETWEEN 1 AND 64),
     content_type text NOT NULL CHECK (content_type IN ('application/gzip', 'application/zip')),
-    object_key text NOT NULL CHECK (char_length(object_key) <= 1024),
+    object_key text CHECK (
+        object_key IS NULL OR char_length(object_key) BETWEEN 1 AND 1024
+    ),
     expected_bytes bigint NOT NULL CHECK (expected_bytes BETWEEN 1 AND 262144000),
     batch_digest text NOT NULL CHECK (batch_digest ~ '^[0-9a-f]{64}$'),
-    sequence_start bigint NOT NULL CHECK (sequence_start >= 1),
-    sequence_end bigint NOT NULL CHECK (sequence_end >= sequence_start),
+    storage_observed_bytes bigint CHECK (
+        storage_observed_bytes IS NULL
+        OR storage_observed_bytes BETWEEN 0 AND 262144000
+    ),
+    storage_observed_digest text CHECK (
+        storage_observed_digest IS NULL
+        OR storage_observed_digest ~ '^[0-9a-f]{64}$'
+    ),
+    storage_checked_at timestamptz,
+    sequence_start bigint NOT NULL CHECK (
+        sequence_start BETWEEN 1 AND 9223372036854775806
+    ),
+    sequence_end bigint NOT NULL CHECK (
+        sequence_end BETWEEN sequence_start AND 9223372036854775806
+    ),
     source_observed_started_at timestamptz NOT NULL,
     source_observed_ended_at timestamptz NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -174,6 +189,19 @@ CREATE TABLE runtime_evidence_upload_intent (
     CHECK (expires_at > created_at),
     CHECK ((state = 'accepted') = (accepted_at IS NOT NULL)),
     CHECK ((state = 'rejected') = (rejected_at IS NOT NULL)),
+    CHECK ((state = 'rejected') = (rejection_code IS NOT NULL)),
+    CHECK (
+        (storage_observed_bytes IS NULL)
+        = (storage_observed_digest IS NULL)
+        AND (storage_observed_bytes IS NULL) = (storage_checked_at IS NULL)
+    ),
+    CHECK (
+        state <> 'accepted'
+        OR (
+            storage_observed_bytes = expected_bytes
+            AND storage_observed_digest = batch_digest
+        )
+    ),
     CONSTRAINT runtime_evidence_upload_sensor_fk
         FOREIGN KEY (tenant_id, sensor_id)
         REFERENCES runtime_sensor (tenant_id, id) ON DELETE RESTRICT,
@@ -181,7 +209,8 @@ CREATE TABLE runtime_evidence_upload_intent (
         FOREIGN KEY (tenant_id, sensor_id, key_id)
         REFERENCES runtime_sensor_key (tenant_id, sensor_id, id) ON DELETE RESTRICT,
     UNIQUE (tenant_id, id),
-    UNIQUE (tenant_id, sensor_id, id)
+    UNIQUE (tenant_id, sensor_id, id),
+    UNIQUE (tenant_id, sensor_id, key_id, sensor_epoch, id)
 );
 
 CREATE INDEX runtime_evidence_upload_sensor_state_idx
@@ -207,8 +236,12 @@ CREATE TABLE runtime_evidence_receipt (
     schema_version text NOT NULL CHECK (char_length(schema_version) BETWEEN 1 AND 64),
     batch_digest text CHECK (batch_digest IS NULL OR batch_digest ~ '^[0-9a-f]{64}$'),
     byte_count bigint NOT NULL CHECK (byte_count BETWEEN 0 AND 262144000),
-    sequence_start bigint NOT NULL CHECK (sequence_start >= 1),
-    sequence_end bigint NOT NULL CHECK (sequence_end >= sequence_start),
+    sequence_start bigint NOT NULL CHECK (
+        sequence_start BETWEEN 1 AND 9223372036854775806
+    ),
+    sequence_end bigint NOT NULL CHECK (
+        sequence_end BETWEEN sequence_start AND 9223372036854775806
+    ),
     source_observed_started_at timestamptz,
     source_observed_ended_at timestamptz,
     server_received_at timestamptz NOT NULL DEFAULT now(),
@@ -222,7 +255,11 @@ CREATE TABLE runtime_evidence_receipt (
           AND batch_digest IS NULL AND byte_count = 0 AND loss_reason IS NOT NULL)
     ),
     CHECK (
-        source_observed_started_at IS NULL OR source_observed_ended_at >= source_observed_started_at
+        (source_observed_started_at IS NULL) = (source_observed_ended_at IS NULL)
+    ),
+    CHECK (
+        source_observed_started_at IS NULL
+        OR source_observed_ended_at >= source_observed_started_at
     ),
     CONSTRAINT runtime_evidence_receipt_sensor_fk
         FOREIGN KEY (tenant_id, sensor_id)
@@ -231,10 +268,12 @@ CREATE TABLE runtime_evidence_receipt (
         FOREIGN KEY (tenant_id, sensor_id, key_id)
         REFERENCES runtime_sensor_key (tenant_id, sensor_id, id) ON DELETE RESTRICT,
     CONSTRAINT runtime_evidence_receipt_upload_fk
-        FOREIGN KEY (tenant_id, sensor_id, upload_intent_id)
-        REFERENCES runtime_evidence_upload_intent (tenant_id, sensor_id, id) ON DELETE RESTRICT,
+        FOREIGN KEY (tenant_id, sensor_id, key_id, sensor_epoch, upload_intent_id)
+        REFERENCES runtime_evidence_upload_intent
+                   (tenant_id, sensor_id, key_id, sensor_epoch, id) ON DELETE RESTRICT,
     UNIQUE (tenant_id, id),
-    UNIQUE (tenant_id, sensor_id, id)
+    UNIQUE (tenant_id, sensor_id, id),
+    UNIQUE (tenant_id, sensor_id, sensor_epoch, id)
 );
 
 CREATE UNIQUE INDEX runtime_evidence_receipt_upload_idx
@@ -257,8 +296,9 @@ CREATE INDEX runtime_evidence_receipt_sequence_idx
 ALTER TABLE runtime_evidence_upload_intent
     ADD COLUMN accepted_receipt_id uuid,
     ADD CONSTRAINT runtime_evidence_upload_accepted_receipt_fk
-        FOREIGN KEY (tenant_id, sensor_id, accepted_receipt_id)
-        REFERENCES runtime_evidence_receipt (tenant_id, sensor_id, id) ON DELETE RESTRICT,
+        FOREIGN KEY (tenant_id, sensor_id, sensor_epoch, accepted_receipt_id)
+        REFERENCES runtime_evidence_receipt
+                   (tenant_id, sensor_id, sensor_epoch, id) ON DELETE RESTRICT,
     ADD CONSTRAINT runtime_evidence_upload_accepted_receipt_state CHECK (
         (state = 'accepted') = (accepted_receipt_id IS NOT NULL)
     );
@@ -294,8 +334,12 @@ CREATE TABLE runtime_evidence_order_event (
         'duplicate', 'gap_detected', 'gap_resolved', 'loss', 'contradiction',
         'clock_skew', 'late_delivery'
     )),
-    sequence_start bigint NOT NULL CHECK (sequence_start >= 1),
-    sequence_end bigint NOT NULL CHECK (sequence_end >= sequence_start),
+    sequence_start bigint NOT NULL CHECK (
+        sequence_start BETWEEN 1 AND 9223372036854775806
+    ),
+    sequence_end bigint NOT NULL CHECK (
+        sequence_end BETWEEN sequence_start AND 9223372036854775806
+    ),
     receipt_id uuid,
     related_receipt_id uuid,
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -303,16 +347,23 @@ CREATE TABLE runtime_evidence_order_event (
         FOREIGN KEY (tenant_id, sensor_id)
         REFERENCES runtime_sensor (tenant_id, id) ON DELETE RESTRICT,
     CONSTRAINT runtime_evidence_order_event_receipt_fk
-        FOREIGN KEY (tenant_id, sensor_id, receipt_id)
-        REFERENCES runtime_evidence_receipt (tenant_id, sensor_id, id) ON DELETE RESTRICT,
+        FOREIGN KEY (tenant_id, sensor_id, sensor_epoch, receipt_id)
+        REFERENCES runtime_evidence_receipt
+                   (tenant_id, sensor_id, sensor_epoch, id) ON DELETE RESTRICT,
     CONSTRAINT runtime_evidence_order_event_related_receipt_fk
-        FOREIGN KEY (tenant_id, sensor_id, related_receipt_id)
-        REFERENCES runtime_evidence_receipt (tenant_id, sensor_id, id) ON DELETE RESTRICT
+        FOREIGN KEY (tenant_id, sensor_id, sensor_epoch, related_receipt_id)
+        REFERENCES runtime_evidence_receipt
+                   (tenant_id, sensor_id, sensor_epoch, id) ON DELETE RESTRICT
 );
 
 CREATE INDEX runtime_evidence_order_event_sensor_idx
     ON runtime_evidence_order_event
        (tenant_id, sensor_id, sensor_epoch, created_at DESC, id);
+
+CREATE UNIQUE INDEX runtime_evidence_gap_detected_interval_idx
+    ON runtime_evidence_order_event
+       (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
+    WHERE event_type = 'gap_detected';
 
 CREATE TABLE runtime_evidence_normalization_job (
     id uuid PRIMARY KEY,
@@ -322,6 +373,7 @@ CREATE TABLE runtime_evidence_normalization_job (
         state IN ('queued', 'running', 'succeeded', 'failed')
     ),
     attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count BETWEEN 0 AND 5),
+    max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 5),
     modal_call_id text CHECK (modal_call_id IS NULL OR char_length(modal_call_id) <= 256),
     result jsonb CHECK (result IS NULL OR jsonb_typeof(result) = 'object'),
     error_code text CHECK (error_code IS NULL OR char_length(error_code) BETWEEN 1 AND 64),
@@ -330,6 +382,17 @@ CREATE TABLE runtime_evidence_normalization_job (
     started_at timestamptz,
     completed_at timestamptz,
     lease_expires_at timestamptz,
+    CHECK (
+        (state = 'queued' AND completed_at IS NULL AND lease_expires_at IS NULL)
+        OR
+        (state = 'running' AND started_at IS NOT NULL
+          AND completed_at IS NULL AND lease_expires_at IS NOT NULL)
+        OR
+        (state IN ('succeeded', 'failed')
+          AND completed_at IS NOT NULL AND lease_expires_at IS NULL)
+    ),
+    CHECK (attempt_count <= max_attempts),
+    CHECK ((state = 'succeeded') = (result IS NOT NULL)),
     CONSTRAINT runtime_evidence_job_receipt_fk
         FOREIGN KEY (tenant_id, receipt_id)
         REFERENCES runtime_evidence_receipt (tenant_id, id) ON DELETE RESTRICT,
@@ -343,6 +406,45 @@ CREATE INDEX runtime_evidence_job_claim_idx
 
 CREATE INDEX runtime_evidence_job_tenant_created_idx
     ON runtime_evidence_normalization_job (tenant_id, created_at DESC, id);
+
+CREATE TABLE runtime_evidence_object_cleanup_job (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id uuid NOT NULL,
+    upload_intent_id uuid NOT NULL,
+    cleanup_reason text NOT NULL CHECK (cleanup_reason IN (
+        'duplicate', 'rejected', 'expired', 'normalized',
+        'normalization_failed', 'sensor_teardown'
+    )),
+    state text NOT NULL DEFAULT 'queued' CHECK (
+        state IN ('queued', 'running', 'succeeded', 'failed')
+    ),
+    attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count BETWEEN 0 AND 5),
+    max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 5),
+    error_code text CHECK (error_code IS NULL OR char_length(error_code) BETWEEN 1 AND 64),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    started_at timestamptz,
+    completed_at timestamptz,
+    lease_expires_at timestamptz,
+    CHECK (attempt_count <= max_attempts),
+    CHECK (
+        (state = 'queued' AND completed_at IS NULL AND lease_expires_at IS NULL)
+        OR
+        (state = 'running' AND started_at IS NOT NULL
+          AND completed_at IS NULL AND lease_expires_at IS NOT NULL)
+        OR
+        (state IN ('succeeded', 'failed')
+          AND completed_at IS NOT NULL AND lease_expires_at IS NULL)
+    ),
+    CONSTRAINT runtime_evidence_cleanup_upload_fk
+        FOREIGN KEY (tenant_id, upload_intent_id)
+        REFERENCES runtime_evidence_upload_intent (tenant_id, id) ON DELETE RESTRICT,
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, upload_intent_id)
+);
+
+CREATE INDEX runtime_evidence_cleanup_claim_idx
+    ON runtime_evidence_object_cleanup_job (state, lease_expires_at, created_at, id)
+    WHERE state IN ('queued', 'running');
 
 CREATE FUNCTION guard_runtime_sensor_key_identity() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

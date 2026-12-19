@@ -87,6 +87,43 @@ _MAX_DETECTION_ACTIVITIES = 50_000
 _MAX_DETECTION_ASSETS = 100_000
 _MAX_COLLECTION_CHECKPOINT_BYTES = 2_000_000
 _MAX_RUNTIME_EVIDENCE_RESULT_BYTES = 32_000
+_RUNTIME_EVIDENCE_COUNT_FIELDS = {
+    "normalized_activities",
+    "normalized_assets",
+    "normalized_findings",
+    "normalized_issues",
+    "normalized_detections",
+}
+_RUNTIME_EVIDENCE_RESULT_FIELDS = _RUNTIME_EVIDENCE_COUNT_FIELDS | {
+    "evaluation_job_id",
+    "evaluation_state",
+    "coverage_state",
+}
+_RUNTIME_EVIDENCE_EVALUATION_STATES = {
+    "not_requested",
+    "queued",
+    "running",
+    "complete",
+    "partial",
+    "failed",
+}
+_RUNTIME_EVIDENCE_COVERAGE_STATES = {
+    "complete",
+    "partial",
+    "failed",
+    "unsupported",
+}
+_RUNTIME_EVIDENCE_ERROR_SUMMARIES = {
+    "archive_invalid": "The evidence archive did not satisfy the reviewed contract.",
+    "lease_exhausted": "The evidence job exhausted its bounded retry attempts.",
+    "normalization_failed": "The evidence bundle could not be normalized.",
+    "object_unavailable": "The private evidence object was unavailable.",
+    "privacy_boundary_violation": "The evidence bundle crossed the metadata privacy boundary.",
+    "schema_unsupported": "The evidence schema version is unsupported.",
+    "stale_worker": "A stale worker attempted to update a newer job attempt.",
+    "worker_timeout": "The evidence worker exceeded its bounded execution window.",
+    "worker_unavailable": "The evidence worker was unavailable.",
+}
 _RUNTIME_RESPONSE_TARGET_KINDS = {
     "disable_agent_runtime": "ai_agent",
     "revoke_tool_access": "ai_tool",
@@ -118,6 +155,29 @@ def _aware_datetime(value: datetime, *, field: str) -> datetime:
 def _runtime_evidence_result_json(value: dict[str, Any]) -> str:
     if not isinstance(value, dict):
         raise ValueError("runtime evidence result must be an object")
+    unknown = set(value) - _RUNTIME_EVIDENCE_RESULT_FIELDS
+    if unknown:
+        raise ValueError("runtime evidence result contains unsupported metadata")
+    for field in _RUNTIME_EVIDENCE_COUNT_FIELDS:
+        count = value.get(field)
+        if count is not None and (
+            type(count) is not int or not 0 <= count <= 1_000_000
+        ):
+            raise ValueError(f"runtime evidence {field} is invalid")
+    evaluation_job_id = value.get("evaluation_job_id")
+    if evaluation_job_id is not None and (
+        not isinstance(evaluation_job_id, str) or len(evaluation_job_id) != 36
+    ):
+        raise ValueError("runtime evidence evaluation job identifier is invalid")
+    evaluation_state = value.get("evaluation_state")
+    if (
+        evaluation_state is not None
+        and evaluation_state not in _RUNTIME_EVIDENCE_EVALUATION_STATES
+    ):
+        raise ValueError("runtime evidence evaluation state is invalid")
+    coverage_state = value.get("coverage_state")
+    if coverage_state is not None and coverage_state not in _RUNTIME_EVIDENCE_COVERAGE_STATES:
+        raise ValueError("runtime evidence coverage state is invalid")
     try:
         encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
     except (TypeError, ValueError):
@@ -125,6 +185,13 @@ def _runtime_evidence_result_json(value: dict[str, Any]) -> str:
     if len(encoded.encode()) > _MAX_RUNTIME_EVIDENCE_RESULT_BYTES:
         raise ValueError("runtime evidence result exceeds its safety limit")
     return encoded
+
+
+def _runtime_evidence_error_summary(error_code: str) -> str:
+    try:
+        return _RUNTIME_EVIDENCE_ERROR_SUMMARIES[error_code]
+    except KeyError:
+        raise ValueError("runtime evidence error code is unsupported") from None
 
 
 def _github_incomplete_retry_seed(
@@ -5766,6 +5833,8 @@ class PostgresInventoryRepository:
         nonce_digest: str,
         signed_at: datetime,
         expires_at: datetime,
+        max_clock_skew_seconds: int = 300,
+        max_ttl_seconds: int = 600,
     ) -> dict[str, Any] | None:
         """Record one signed-request nonce and return its server-resolved auth context once."""
 
@@ -5774,10 +5843,28 @@ class PostgresInventoryRepository:
         _aware_datetime(expires_at, field="nonce expiry")
         if expires_at < signed_at:
             raise ValueError("runtime sensor nonce expiry precedes its signature")
+        if type(max_clock_skew_seconds) is not int or not 10 <= max_clock_skew_seconds <= 3600:
+            raise ValueError("runtime sensor clock skew bound is invalid")
+        if type(max_ttl_seconds) is not int or not 10 <= max_ttl_seconds <= 3600:
+            raise ValueError("runtime sensor nonce lifetime is invalid")
         with self._connect(row_factory=dict_row) as connection:
             row = connection.execute(
                 """
-                WITH context AS (
+                WITH expired AS (
+                  SELECT tenant_id, sensor_id, key_id, nonce_digest
+                  FROM runtime_sensor_nonce
+                  WHERE expires_at < now() - make_interval(secs => %s)
+                  ORDER BY expires_at
+                  LIMIT 1000
+                ), purged AS (
+                  DELETE FROM runtime_sensor_nonce nonce
+                  USING expired
+                  WHERE nonce.tenant_id = expired.tenant_id
+                    AND nonce.sensor_id = expired.sensor_id
+                    AND nonce.key_id = expired.key_id
+                    AND nonce.nonce_digest = expired.nonce_digest
+                  RETURNING 1
+                ), context AS (
                   SELECT sensor.id AS sensor_id, sensor.tenant_id, sensor.environment,
                          sensor.source_contract, sensor.workload_asset_id,
                          sensor.expected_cadence_seconds, sensor.epoch,
@@ -5788,6 +5875,10 @@ class PostgresInventoryRepository:
                     ON key.tenant_id = sensor.tenant_id AND key.sensor_id = sensor.id
                   WHERE sensor.id = %s::uuid AND key.id = %s::uuid
                     AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+                    AND %s >= now() - make_interval(secs => %s)
+                    AND %s <= now() + make_interval(secs => %s)
+                    AND %s > now()
+                    AND %s <= %s + make_interval(secs => %s)
                 ), inserted AS (
                   INSERT INTO runtime_sensor_nonce
                     (tenant_id, sensor_id, key_id, nonce_digest, signed_at, expires_at)
@@ -5799,7 +5890,22 @@ class PostgresInventoryRepository:
                 FROM context
                 JOIN inserted USING (tenant_id, sensor_id, key_id)
                 """,
-                (sensor_id, key_id, nonce_digest, signed_at, expires_at),
+                (
+                    max_ttl_seconds,
+                    sensor_id,
+                    key_id,
+                    signed_at,
+                    max_clock_skew_seconds,
+                    signed_at,
+                    max_clock_skew_seconds,
+                    expires_at,
+                    expires_at,
+                    signed_at,
+                    max_ttl_seconds,
+                    nonce_digest,
+                    signed_at,
+                    expires_at,
+                ),
             ).fetchone()
         return None if row is None else dict(row)
 
@@ -5834,6 +5940,96 @@ class PostgresInventoryRepository:
                 (tenant_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def revoke_runtime_sensor_enrollment(
+        self, tenant_id: str, enrollment_id: str
+    ) -> bool:
+        """Revoke an unused tenant-scoped enrollment without exposing its token digest."""
+
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_sensor_enrollment
+                SET state = 'revoked', revoked_at = now()
+                WHERE tenant_id = %s::uuid AND id = %s::uuid AND state = 'pending'
+                RETURNING id
+                """,
+                (tenant_id, enrollment_id),
+            ).fetchone()
+        return row is not None
+
+    def teardown_runtime_sensor(
+        self, tenant_id: str, sensor_id: str
+    ) -> dict[str, Any] | None:
+        """Revoke future ingestion while retaining immutable tenant evidence and audit history."""
+
+        cleanup_job_ids: list[str] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                sensor = connection.execute(
+                    """
+                    SELECT id, lifecycle_state
+                    FROM runtime_sensor
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchone()
+                if sensor is None:
+                    return None
+                if sensor["lifecycle_state"] != "deleted":
+                    connection.execute(
+                        """
+                        UPDATE runtime_sensor
+                        SET lifecycle_state = 'deleted',
+                            disabled_at = COALESCE(disabled_at, now()),
+                            deleted_at = now(), updated_at = now()
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (tenant_id, sensor_id),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE runtime_sensor_key
+                        SET state = 'revoked', revoked_at = now()
+                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                          AND state = 'active'
+                        """,
+                        (tenant_id, sensor_id),
+                    )
+                intents = connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent
+                    SET state = 'expired'
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND state = 'staging'
+                    RETURNING id
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchall()
+                for intent in intents:
+                    cleanup_job_ids.append(
+                        self._queue_runtime_evidence_cleanup(
+                            connection,
+                            tenant_id,
+                            str(intent["id"]),
+                            reason="sensor_teardown",
+                        )
+                    )
+                retained = connection.execute(
+                    """
+                    SELECT count(*) AS receipt_count
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                    """,
+                    (tenant_id, sensor_id),
+                ).fetchone()
+        return {
+            "sensor_id": sensor["id"],
+            "state": "deleted",
+            "cleanup_job_ids": cleanup_job_ids,
+            "retained_receipt_count": int(retained["receipt_count"]),
+        }
 
     def create_runtime_evidence_upload_intent(
         self,
@@ -5881,15 +6077,23 @@ class PostgresInventoryRepository:
                     raise ValueError("runtime sensor identity or contract is unavailable")
                 tenant_id = str(context["tenant_id"])
                 epoch = int(context["epoch"])
-                connection.execute(
+                expired_intents = connection.execute(
                     """
                     UPDATE runtime_evidence_upload_intent
                     SET state = 'expired'
                     WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
                       AND state = 'staging' AND expires_at <= now()
+                    RETURNING id
                     """,
                     (tenant_id, sensor_id),
-                )
+                ).fetchall()
+                for expired_intent in expired_intents:
+                    self._queue_runtime_evidence_cleanup(
+                        connection,
+                        tenant_id,
+                        str(expired_intent["id"]),
+                        reason="expired",
+                    )
                 receipt = connection.execute(
                     """
                     SELECT id AS receipt_id, 'accepted'::text AS state,
@@ -6030,9 +6234,17 @@ class PostgresInventoryRepository:
         intent_id: str,
         receipt_id: str,
         job_id: str,
+        storage_observed_bytes: int,
+        storage_observed_digest: str,
     ) -> tuple[dict[str, Any], bool]:
         """Commit an immutable receipt and durable job after object checksum verification."""
 
+        _sha256_hex(storage_observed_digest, field="storage-observed batch digest")
+        if (
+            type(storage_observed_bytes) is not int
+            or not 0 <= storage_observed_bytes <= 262_144_000
+        ):
+            raise ValueError("storage-observed runtime evidence size is invalid")
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 intent = connection.execute(
@@ -6059,6 +6271,11 @@ class PostgresInventoryRepository:
                 ):
                     raise ValueError("runtime evidence upload is unavailable")
                 if intent["state"] == "accepted":
+                    if (
+                        int(intent["storage_observed_bytes"]) != storage_observed_bytes
+                        or intent["storage_observed_digest"] != storage_observed_digest
+                    ):
+                        raise ValueError("accepted runtime evidence storage proof differs")
                     existing = connection.execute(
                         """
                         SELECT receipt.id AS receipt_id, receipt.sensor_id,
@@ -6081,6 +6298,33 @@ class PostgresInventoryRepository:
                     return dict(existing), False
                 if intent["state"] != "staging" or intent["expires_at"] <= datetime.now(UTC):
                     raise ValueError("runtime evidence upload is no longer active")
+                if (
+                    int(intent["expected_bytes"]) != storage_observed_bytes
+                    or intent["batch_digest"] != storage_observed_digest
+                ):
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_upload_intent
+                        SET state = 'rejected', rejected_at = now(),
+                            rejection_code = 'storage_checksum_mismatch',
+                            storage_observed_bytes = %s,
+                            storage_observed_digest = %s,
+                            storage_checked_at = now()
+                        WHERE id = %s::uuid AND state = 'staging'
+                        """,
+                        (storage_observed_bytes, storage_observed_digest, intent_id),
+                    )
+                    cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(intent["tenant_id"]),
+                        intent_id,
+                        reason="rejected",
+                    )
+                    return {
+                        "state": "rejected",
+                        "rejection_code": "storage_checksum_mismatch",
+                        "cleanup_job_id": cleanup_job_id,
+                    }, False
 
                 duplicate = connection.execute(
                     """
@@ -6114,10 +6358,13 @@ class PostgresInventoryRepository:
                             """
                             UPDATE runtime_evidence_upload_intent
                             SET state = 'rejected', rejected_at = now(),
-                                rejection_code = 'digest_metadata_conflict'
+                                rejection_code = 'digest_metadata_conflict',
+                                storage_observed_bytes = %s,
+                                storage_observed_digest = %s,
+                                storage_checked_at = now()
                             WHERE id = %s::uuid AND state = 'staging'
                             """,
-                            (intent_id,),
+                            (storage_observed_bytes, storage_observed_digest, intent_id),
                         )
                         connection.execute(
                             """
@@ -6146,20 +6393,34 @@ class PostgresInventoryRepository:
                             """,
                             (intent["tenant_id"], sensor_id, intent["sensor_epoch"]),
                         )
+                        cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                            connection,
+                            str(intent["tenant_id"]),
+                            intent_id,
+                            reason="rejected",
+                        )
                         return {
                             "state": "rejected",
                             "rejection_code": "digest_metadata_conflict",
                             "receipt_id": duplicate["id"],
-                            "cleanup_object_key": intent["object_key"],
+                            "cleanup_job_id": cleanup_job_id,
                         }, False
                     connection.execute(
                         """
                         UPDATE runtime_evidence_upload_intent
                         SET state = 'accepted', accepted_at = now(),
-                            accepted_receipt_id = %s::uuid
+                            accepted_receipt_id = %s::uuid,
+                            storage_observed_bytes = %s,
+                            storage_observed_digest = %s,
+                            storage_checked_at = now()
                         WHERE id = %s::uuid AND state = 'staging'
                         """,
-                        (duplicate["id"], intent_id),
+                        (
+                            duplicate["id"],
+                            storage_observed_bytes,
+                            storage_observed_digest,
+                            intent_id,
+                        ),
                     )
                     connection.execute(
                         """
@@ -6193,11 +6454,17 @@ class PostgresInventoryRepository:
                         sensor_id,
                         byte_count=int(intent["expected_bytes"]),
                     )
+                    cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(intent["tenant_id"]),
+                        intent_id,
+                        reason="duplicate",
+                    )
                     return {
                         "state": "accepted",
                         "receipt_id": duplicate["id"],
                         "duplicate": True,
-                        "cleanup_object_key": intent["object_key"],
+                        "cleanup_job_id": cleanup_job_id,
                         "server_received_at": duplicate["server_received_at"],
                     }, False
 
@@ -6284,22 +6551,14 @@ class PostgresInventoryRepository:
                 old_contiguous = int(checkpoint["highest_contiguous_sequence"])
                 old_accepted = int(checkpoint["highest_accepted_sequence"])
                 if int(intent["sequence_start"]) > old_contiguous + 1:
-                    connection.execute(
-                        """
-                        INSERT INTO runtime_evidence_order_event
-                          (tenant_id, sensor_id, sensor_epoch, event_type,
-                           sequence_start, sequence_end, receipt_id)
-                        VALUES (%s::uuid, %s::uuid, %s, 'gap_detected', %s, %s,
-                                %s::uuid)
-                        """,
-                        (
-                            intent["tenant_id"],
-                            sensor_id,
-                            intent["sensor_epoch"],
-                            old_contiguous + 1,
-                            int(intent["sequence_start"]) - 1,
-                            receipt_id,
-                        ),
+                    self._record_runtime_evidence_gaps(
+                        connection,
+                        tenant_id=str(intent["tenant_id"]),
+                        sensor_id=sensor_id,
+                        sensor_epoch=int(intent["sensor_epoch"]),
+                        interval_start=old_contiguous + 1,
+                        interval_end=int(intent["sequence_start"]) - 1,
+                        receipt_id=receipt_id,
                     )
                 if int(intent["sequence_end"]) <= old_accepted:
                     connection.execute(
@@ -6416,10 +6675,18 @@ class PostgresInventoryRepository:
                     """
                     UPDATE runtime_evidence_upload_intent
                     SET state = 'accepted', accepted_at = now(),
-                        accepted_receipt_id = %s::uuid
+                        accepted_receipt_id = %s::uuid,
+                        storage_observed_bytes = %s,
+                        storage_observed_digest = %s,
+                        storage_checked_at = now()
                     WHERE id = %s::uuid AND state = 'staging'
                     """,
-                    (receipt_id, intent_id),
+                    (
+                        receipt_id,
+                        storage_observed_bytes,
+                        storage_observed_digest,
+                        intent_id,
+                    ),
                 )
                 self._record_runtime_sensor_rate_acceptance(
                     connection,
@@ -6438,6 +6705,97 @@ class PostgresInventoryRepository:
                     "highest_contiguous_sequence": new_contiguous,
                 }
         return result, True
+
+    @staticmethod
+    def _record_runtime_evidence_gaps(
+        connection: psycopg.Connection[Any],
+        *,
+        tenant_id: str,
+        sensor_id: str,
+        sensor_epoch: int,
+        interval_start: int,
+        interval_end: int,
+        receipt_id: str,
+    ) -> None:
+        if interval_start > interval_end:
+            return
+        connection.execute(
+            """
+            WITH covered AS (
+              SELECT range_agg(
+                       int8range(
+                         GREATEST(sequence_start, %s),
+                         LEAST(sequence_end, %s) + 1,
+                         '[)'
+                       )
+                     ) AS spans
+              FROM runtime_evidence_receipt
+              WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                AND sensor_epoch = %s AND receipt_kind = 'evidence'
+                AND sequence_start <= %s AND sequence_end >= %s
+            ), missing AS (
+              SELECT unnest(
+                       int8multirange(int8range(%s, %s + 1, '[)'))
+                       - COALESCE(spans, '{}'::int8multirange)
+                     ) AS span
+              FROM covered
+            )
+            INSERT INTO runtime_evidence_order_event
+              (tenant_id, sensor_id, sensor_epoch, event_type,
+               sequence_start, sequence_end, receipt_id)
+            SELECT %s::uuid, %s::uuid, %s, 'gap_detected',
+                   lower(span), upper(span) - 1, %s::uuid
+            FROM missing
+            ON CONFLICT (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
+              WHERE event_type = 'gap_detected'
+            DO NOTHING
+            """,
+            (
+                interval_start,
+                interval_end,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                interval_end,
+                interval_start,
+                interval_start,
+                interval_end,
+                tenant_id,
+                sensor_id,
+                sensor_epoch,
+                receipt_id,
+            ),
+        )
+
+    @staticmethod
+    def _queue_runtime_evidence_cleanup(
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        intent_id: str,
+        *,
+        reason: str,
+    ) -> str:
+        row = connection.execute(
+            """
+            INSERT INTO runtime_evidence_object_cleanup_job
+              (tenant_id, upload_intent_id, cleanup_reason)
+            VALUES (%s::uuid, %s::uuid, %s)
+            ON CONFLICT (tenant_id, upload_intent_id) DO NOTHING
+            RETURNING id
+            """,
+            (tenant_id, intent_id, reason),
+        ).fetchone()
+        if row is None:
+            row = connection.execute(
+                """
+                SELECT id FROM runtime_evidence_object_cleanup_job
+                WHERE tenant_id = %s::uuid AND upload_intent_id = %s::uuid
+                """,
+                (tenant_id, intent_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("runtime evidence cleanup job was not created")
+        return str(row[0])
 
     @staticmethod
     def _record_runtime_sensor_rate_acceptance(
@@ -6561,27 +6919,69 @@ class PostgresInventoryRepository:
                         receipt_id,
                     ),
                 )
-                if sequence_start > int(checkpoint["highest_contiguous_sequence"]) + 1:
-                    gap_start = int(checkpoint["highest_contiguous_sequence"]) + 1
-                else:
-                    gap_start = sequence_start
-                connection.execute(
+                conflicts = connection.execute(
                     """
-                    INSERT INTO runtime_evidence_order_event
-                      (tenant_id, sensor_id, sensor_epoch, event_type,
-                       sequence_start, sequence_end, receipt_id)
-                    VALUES (%s::uuid, %s::uuid, %s, 'gap_detected', %s, %s,
-                            %s::uuid)
+                    SELECT id, sequence_start, sequence_end
+                    FROM runtime_evidence_receipt
+                    WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                      AND sensor_epoch = %s AND id <> %s::uuid
+                      AND sequence_start <= %s AND sequence_end >= %s
+                    ORDER BY server_received_at, id
                     """,
                     (
                         context["tenant_id"],
                         sensor_id,
                         context["epoch"],
-                        gap_start,
-                        sequence_end,
                         receipt_id,
+                        sequence_end,
+                        sequence_start,
                     ),
+                ).fetchall()
+                for conflict in conflicts:
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_evidence_order_event
+                          (tenant_id, sensor_id, sensor_epoch, event_type,
+                           sequence_start, sequence_end, receipt_id, related_receipt_id)
+                        VALUES (%s::uuid, %s::uuid, %s, 'contradiction', %s, %s,
+                                %s::uuid, %s::uuid)
+                        """,
+                        (
+                            context["tenant_id"],
+                            sensor_id,
+                            context["epoch"],
+                            max(sequence_start, int(conflict["sequence_start"])),
+                            min(sequence_end, int(conflict["sequence_end"])),
+                            receipt_id,
+                            conflict["id"],
+                        ),
+                    )
+                gap_start = max(
+                    int(checkpoint["highest_contiguous_sequence"]) + 1,
+                    sequence_start,
                 )
+                if gap_start <= sequence_end:
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_evidence_order_event
+                          (tenant_id, sensor_id, sensor_epoch, event_type,
+                           sequence_start, sequence_end, receipt_id)
+                        VALUES (%s::uuid, %s::uuid, %s, 'gap_detected', %s, %s,
+                                %s::uuid)
+                        ON CONFLICT
+                          (tenant_id, sensor_id, sensor_epoch, sequence_start, sequence_end)
+                          WHERE event_type = 'gap_detected'
+                        DO NOTHING
+                        """,
+                        (
+                            context["tenant_id"],
+                            sensor_id,
+                            context["epoch"],
+                            gap_start,
+                            sequence_end,
+                            receipt_id,
+                        ),
+                    )
                 connection.execute(
                     """
                     UPDATE runtime_sensor_checkpoint
@@ -6589,11 +6989,18 @@ class PostgresInventoryRepository:
                           highest_accepted_sequence, %s
                         ),
                         loss_count = loss_count + 1,
+                        contradiction_count = contradiction_count + %s,
                         last_accepted_at = now(), updated_at = now()
                     WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
                       AND sensor_epoch = %s
                     """,
-                    (sequence_end, context["tenant_id"], sensor_id, context["epoch"]),
+                    (
+                        sequence_end,
+                        len(conflicts),
+                        context["tenant_id"],
+                        sensor_id,
+                        context["epoch"],
+                    ),
                 )
                 self._record_runtime_sensor_rate_acceptance(
                     connection, str(context["tenant_id"]), sensor_id, byte_count=0
@@ -6610,39 +7017,72 @@ class PostgresInventoryRepository:
         if type(lease_seconds) is not int or not 10 <= lease_seconds <= 3600:
             raise ValueError("runtime evidence lease must be between 10 and 3600 seconds")
         with self._connect(row_factory=dict_row) as connection:
-            row = connection.execute(
-                """
-                WITH claimed AS (
-                  UPDATE runtime_evidence_normalization_job
-                  SET state = 'running', started_at = COALESCE(started_at, now()),
-                      attempt_count = attempt_count + 1,
-                      lease_expires_at = now() + make_interval(secs => %s),
-                      completed_at = NULL
-                  WHERE id = %s::uuid AND attempt_count < 5
-                    AND (
-                      state = 'queued'
-                      OR (state = 'running' AND lease_expires_at < now())
+            with connection.transaction():
+                exhausted = connection.execute(
+                    """
+                    UPDATE runtime_evidence_normalization_job
+                    SET state = 'failed', completed_at = now(), lease_expires_at = NULL,
+                        error_code = 'lease_exhausted',
+                        error_summary = %s
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND lease_expires_at <= now() AND attempt_count >= max_attempts
+                    RETURNING tenant_id, receipt_id
+                    """,
+                    (
+                        _runtime_evidence_error_summary("lease_exhausted"),
+                        job_id,
+                    ),
+                ).fetchone()
+                if exhausted is not None:
+                    upload = connection.execute(
+                        """
+                        SELECT upload_intent_id
+                        FROM runtime_evidence_receipt
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (exhausted["tenant_id"], exhausted["receipt_id"]),
+                    ).fetchone()
+                    self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(exhausted["tenant_id"]),
+                        str(upload["upload_intent_id"]),
+                        reason="normalization_failed",
                     )
-                  RETURNING *
-                )
-                SELECT claimed.*, receipt.sensor_id, receipt.key_id,
-                       receipt.upload_intent_id, receipt.sensor_epoch,
-                       receipt.source_contract, receipt.schema_version,
-                       receipt.batch_digest, receipt.byte_count,
-                       receipt.sequence_start, receipt.sequence_end,
-                       receipt.source_observed_started_at,
-                       receipt.source_observed_ended_at,
-                       receipt.server_received_at, upload.object_key
-                FROM claimed
-                JOIN runtime_evidence_receipt receipt
-                  ON receipt.tenant_id = claimed.tenant_id
-                 AND receipt.id = claimed.receipt_id
-                JOIN runtime_evidence_upload_intent upload
-                  ON upload.tenant_id = receipt.tenant_id
-                 AND upload.id = receipt.upload_intent_id
-                """,
-                (lease_seconds, job_id),
-            ).fetchone()
+                    return None
+                row = connection.execute(
+                    """
+                    WITH claimed AS (
+                      UPDATE runtime_evidence_normalization_job
+                      SET state = 'running', started_at = COALESCE(started_at, now()),
+                          attempt_count = attempt_count + 1,
+                          lease_expires_at = now() + make_interval(secs => %s),
+                          completed_at = NULL, modal_call_id = NULL,
+                          error_code = NULL, error_summary = NULL
+                      WHERE id = %s::uuid AND attempt_count < max_attempts
+                        AND (
+                          state = 'queued'
+                          OR (state = 'running' AND lease_expires_at < now())
+                        )
+                      RETURNING *
+                    )
+                    SELECT claimed.*, receipt.sensor_id, receipt.key_id,
+                           receipt.upload_intent_id, receipt.sensor_epoch,
+                           receipt.source_contract, receipt.schema_version,
+                           receipt.batch_digest, receipt.byte_count,
+                           receipt.sequence_start, receipt.sequence_end,
+                           receipt.source_observed_started_at,
+                           receipt.source_observed_ended_at,
+                           receipt.server_received_at, upload.object_key
+                    FROM claimed
+                    JOIN runtime_evidence_receipt receipt
+                      ON receipt.tenant_id = claimed.tenant_id
+                     AND receipt.id = claimed.receipt_id
+                    JOIN runtime_evidence_upload_intent upload
+                      ON upload.tenant_id = receipt.tenant_id
+                     AND upload.id = receipt.upload_intent_id
+                    """,
+                    (lease_seconds, job_id),
+                ).fetchone()
         return None if row is None else dict(row)
 
     def set_runtime_evidence_job_call_id(
@@ -6656,6 +7096,7 @@ class PostgresInventoryRepository:
                 UPDATE runtime_evidence_normalization_job
                 SET modal_call_id = %s
                 WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                  AND lease_expires_at > now()
                 RETURNING id
                 """,
                 (call_id, job_id, attempt_count),
@@ -6677,6 +7118,7 @@ class PostgresInventoryRepository:
                         error_code = NULL, error_summary = NULL,
                         completed_at = now(), lease_expires_at = NULL
                     WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                      AND lease_expires_at > now()
                     RETURNING tenant_id, receipt_id, state, completed_at
                     """,
                     (encoded, job_id, attempt_count),
@@ -6700,12 +7142,11 @@ class PostgresInventoryRepository:
                     """,
                     (row["tenant_id"], receipt["sensor_id"], receipt["sensor_epoch"]),
                 )
-                connection.execute(
-                    """
-                    UPDATE runtime_evidence_upload_intent SET object_key = ''
-                    WHERE tenant_id = %s::uuid AND id = %s::uuid
-                    """,
-                    (row["tenant_id"], receipt["upload_intent_id"]),
+                self._queue_runtime_evidence_cleanup(
+                    connection,
+                    str(row["tenant_id"]),
+                    str(receipt["upload_intent_id"]),
+                    reason="normalized",
                 )
         return {"state": row["state"], "completed_at": row["completed_at"]}
 
@@ -6715,31 +7156,35 @@ class PostgresInventoryRepository:
         *,
         attempt_count: int,
         error_code: str,
-        error_summary: str,
-        max_attempts: int,
     ) -> bool | None:
         """Requeue a current attempt or terminally fail it; stale writers change nothing."""
 
-        if not 1 <= max_attempts <= 5:
-            raise ValueError("runtime evidence attempts must be between 1 and 5")
-        if not 1 <= len(error_code) <= 64:
-            raise ValueError("runtime evidence error code is invalid")
+        error_summary = _runtime_evidence_error_summary(error_code)
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 row = connection.execute(
                     """
                     UPDATE runtime_evidence_normalization_job
-                    SET state = CASE WHEN attempt_count < %s THEN 'queued' ELSE 'failed' END,
-                        completed_at = CASE WHEN attempt_count < %s THEN NULL ELSE now() END,
-                        lease_expires_at = NULL, error_code = %s, error_summary = %s
+                    SET state = CASE
+                                  WHEN attempt_count < max_attempts THEN 'queued'
+                                  ELSE 'failed'
+                                END,
+                        completed_at = CASE
+                                         WHEN attempt_count < max_attempts THEN NULL
+                                         ELSE now()
+                                       END,
+                        lease_expires_at = NULL, error_code = %s, error_summary = %s,
+                        modal_call_id = CASE
+                                          WHEN attempt_count < max_attempts THEN NULL
+                                          ELSE modal_call_id
+                                        END
                     WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                      AND lease_expires_at > now()
                     RETURNING tenant_id, receipt_id, state
                     """,
                     (
-                        max_attempts,
-                        max_attempts,
                         error_code,
-                        error_summary[:500],
+                        error_summary,
                         job_id,
                         attempt_count,
                     ),
@@ -6747,17 +7192,268 @@ class PostgresInventoryRepository:
                 if row is None:
                     return None
                 if row["state"] == "failed":
-                    connection.execute(
+                    upload = connection.execute(
                         """
-                        UPDATE runtime_evidence_upload_intent SET object_key = ''
-                        WHERE tenant_id = %s::uuid AND id = (
-                          SELECT upload_intent_id FROM runtime_evidence_receipt
-                          WHERE tenant_id = %s::uuid AND id = %s::uuid
-                        )
+                        SELECT upload_intent_id FROM runtime_evidence_receipt
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
                         """,
-                        (row["tenant_id"], row["tenant_id"], row["receipt_id"]),
+                        (row["tenant_id"], row["receipt_id"]),
+                    ).fetchone()
+                    self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(row["tenant_id"]),
+                        str(upload["upload_intent_id"]),
+                        reason="normalization_failed",
                     )
         return row["state"] == "queued"
+
+    def reconcile_runtime_evidence_jobs(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Requeue expired leases or terminally fail exhausted normalization jobs."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence reconciliation limit is invalid")
+        reconciled: list[dict[str, Any]] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                rows = connection.execute(
+                    """
+                    SELECT id, tenant_id, receipt_id, attempt_count, max_attempts
+                    FROM runtime_evidence_normalization_job
+                    WHERE state = 'running' AND lease_expires_at <= now()
+                    ORDER BY lease_expires_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for job in rows:
+                    exhausted = int(job["attempt_count"]) >= int(job["max_attempts"])
+                    state = "failed" if exhausted else "queued"
+                    error_code = "lease_exhausted" if exhausted else "worker_timeout"
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_normalization_job
+                        SET state = %s,
+                            completed_at = CASE WHEN %s THEN now() ELSE NULL END,
+                            lease_expires_at = NULL, modal_call_id = NULL,
+                            error_code = %s, error_summary = %s
+                        WHERE id = %s::uuid AND state = 'running'
+                        """,
+                        (
+                            state,
+                            exhausted,
+                            error_code,
+                            _runtime_evidence_error_summary(error_code),
+                            job["id"],
+                        ),
+                    )
+                    cleanup_job_id = None
+                    if exhausted:
+                        upload = connection.execute(
+                            """
+                            SELECT upload_intent_id FROM runtime_evidence_receipt
+                            WHERE tenant_id = %s::uuid AND id = %s::uuid
+                            """,
+                            (job["tenant_id"], job["receipt_id"]),
+                        ).fetchone()
+                        cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                            connection,
+                            str(job["tenant_id"]),
+                            str(upload["upload_intent_id"]),
+                            reason="normalization_failed",
+                        )
+                    reconciled.append(
+                        {
+                            "id": job["id"],
+                            "state": state,
+                            "cleanup_job_id": cleanup_job_id,
+                        }
+                    )
+        return reconciled
+
+    def expire_runtime_evidence_uploads(self, *, limit: int = 100) -> list[str]:
+        """Expire bounded abandoned uploads and durably schedule their object cleanup."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence expiry limit is invalid")
+        cleanup_job_ids: list[str] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                intents = connection.execute(
+                    """
+                    SELECT id, tenant_id
+                    FROM runtime_evidence_upload_intent
+                    WHERE state = 'staging' AND expires_at <= now()
+                    ORDER BY expires_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for intent in intents:
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_upload_intent SET state = 'expired'
+                        WHERE id = %s::uuid AND state = 'staging'
+                        """,
+                        (intent["id"],),
+                    )
+                    cleanup_job_ids.append(
+                        self._queue_runtime_evidence_cleanup(
+                            connection,
+                            str(intent["tenant_id"]),
+                            str(intent["id"]),
+                            reason="expired",
+                        )
+                    )
+        return cleanup_job_ids
+
+    def claim_runtime_evidence_cleanup_job(
+        self, job_id: str, *, lease_seconds: int
+    ) -> dict[str, Any] | None:
+        """Claim one idempotent private-object deletion using a fenced durable lease."""
+
+        if type(lease_seconds) is not int or not 10 <= lease_seconds <= 3600:
+            raise ValueError("runtime evidence cleanup lease is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                WITH claimed AS (
+                  UPDATE runtime_evidence_object_cleanup_job
+                  SET state = 'running', started_at = COALESCE(started_at, now()),
+                      attempt_count = attempt_count + 1,
+                      lease_expires_at = now() + make_interval(secs => %s),
+                      completed_at = NULL, error_code = NULL
+                  WHERE id = %s::uuid AND attempt_count < max_attempts
+                    AND (
+                      state = 'queued'
+                      OR (state = 'running' AND lease_expires_at < now())
+                    )
+                  RETURNING *
+                )
+                SELECT claimed.*, upload.object_key
+                FROM claimed
+                JOIN runtime_evidence_upload_intent upload
+                  ON upload.tenant_id = claimed.tenant_id
+                 AND upload.id = claimed.upload_intent_id
+                """,
+                (lease_seconds, job_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def complete_runtime_evidence_cleanup_job(
+        self, job_id: str, *, attempt_count: int
+    ) -> bool:
+        """Record verified deletion and only then remove the durable object locator."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                row = connection.execute(
+                    """
+                    UPDATE runtime_evidence_object_cleanup_job
+                    SET state = 'succeeded', completed_at = now(), lease_expires_at = NULL,
+                        error_code = NULL
+                    WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                      AND lease_expires_at > now()
+                    RETURNING tenant_id, upload_intent_id
+                    """,
+                    (job_id, attempt_count),
+                ).fetchone()
+                if row is None:
+                    return False
+                connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent SET object_key = NULL
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    """,
+                    (row["tenant_id"], row["upload_intent_id"]),
+                )
+        return True
+
+    def record_runtime_evidence_cleanup_failure(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        error_code: str,
+    ) -> bool | None:
+        if error_code not in {"object_delete_failed", "worker_timeout", "worker_unavailable"}:
+            raise ValueError("runtime evidence cleanup error code is unsupported")
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_evidence_object_cleanup_job
+                SET state = CASE
+                              WHEN attempt_count < max_attempts THEN 'queued'
+                              ELSE 'failed'
+                            END,
+                    completed_at = CASE
+                                     WHEN attempt_count < max_attempts THEN NULL
+                                     ELSE now()
+                                   END,
+                    lease_expires_at = NULL, error_code = %s
+                WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+                  AND lease_expires_at > now()
+                RETURNING state
+                """,
+                (error_code, job_id, attempt_count),
+            ).fetchone()
+        return None if row is None else row["state"] == "queued"
+
+    def reconcile_runtime_evidence_cleanup_jobs(
+        self, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Recover expired cleanup leases without dropping the only object locator."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence cleanup reconciliation limit is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            rows = connection.execute(
+                """
+                WITH candidates AS (
+                  SELECT id
+                  FROM runtime_evidence_object_cleanup_job
+                  WHERE state = 'running' AND lease_expires_at <= now()
+                  ORDER BY lease_expires_at, id
+                  FOR UPDATE SKIP LOCKED
+                  LIMIT %s
+                )
+                UPDATE runtime_evidence_object_cleanup_job job
+                SET state = CASE
+                              WHEN job.attempt_count < job.max_attempts THEN 'queued'
+                              ELSE 'failed'
+                            END,
+                    completed_at = CASE
+                                     WHEN job.attempt_count < job.max_attempts THEN NULL
+                                     ELSE now()
+                                   END,
+                    lease_expires_at = NULL, error_code = CASE
+                      WHEN job.attempt_count < job.max_attempts
+                        THEN 'worker_timeout'
+                      ELSE 'lease_exhausted'
+                    END
+                FROM candidates
+                WHERE job.id = candidates.id
+                RETURNING job.id, job.state
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def runtime_evidence_cleanup_job_status(
+        self, tenant_id: str, job_id: str
+    ) -> dict[str, Any] | None:
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                SELECT id, upload_intent_id, cleanup_reason, state, attempt_count,
+                       max_attempts, error_code, created_at, started_at, completed_at
+                FROM runtime_evidence_object_cleanup_job
+                WHERE tenant_id = %s::uuid AND id = %s::uuid
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+        return None if row is None else dict(row)
 
     def runtime_evidence_job_status(
         self, tenant_id: str, job_id: str
