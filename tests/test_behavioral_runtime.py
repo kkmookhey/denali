@@ -11,6 +11,7 @@ from denali.behavioral_runtime import (
     MAX_REASONED_WINDOWS,
     BehavioralDisposition,
     DisabledReasoner,
+    FunctionSafeguardReasoner,
     OpenAICompatibleSafeguardReasoner,
     ReasonerDecision,
     ReasonerVerdict,
@@ -256,6 +257,37 @@ def test_environment_configuration_requires_reviewed_model_token_and_exact_revis
         )
     assert configured_policy_reasoner(base) is not None
     assert configured_policy_reasoner({**base, "DENALI_BEHAVIOR_REASONER_TOKEN": "short"}) is None
+
+
+def test_internal_function_reasoner_validates_output_and_abstains_on_failure() -> None:
+    canonical = {
+        "privacy": "metadata_only",
+        "signals": [{"code": "telemetry_gap"}],
+    }
+    valid = FunctionSafeguardReasoner(
+        lambda _input: {
+            "verdict": "suspicious",
+            "reason_codes": ["telemetry_gap"],
+            "missing_evidence": [],
+            "rationale": "Telemetry continuity changed and requires review.",
+        }
+    ).classify(canonical)
+    unsupported = FunctionSafeguardReasoner(
+        lambda _input: {
+            "verdict": "violation",
+            "reason_codes": ["unapproved_tool"],
+            "missing_evidence": [],
+            "rationale": "The tool was not approved.",
+        }
+    ).classify(canonical)
+    unavailable = FunctionSafeguardReasoner(
+        lambda _input: (_ for _ in ()).throw(RuntimeError("private remote detail"))
+    ).classify(canonical)
+
+    assert valid.verdict is ReasonerVerdict.SUSPICIOUS
+    assert unsupported.verdict is ReasonerVerdict.INCONCLUSIVE
+    assert unavailable.verdict is ReasonerVerdict.INCONCLUSIVE
+    assert unavailable.reason_codes == ("reasoner_unavailable",)
 
 
 def test_reasoning_budget_is_bounded_per_job() -> None:

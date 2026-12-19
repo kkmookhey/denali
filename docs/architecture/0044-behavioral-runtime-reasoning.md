@@ -80,9 +80,11 @@ Duplicate delivery, API replacement, worker failure, stale leases, retries, and 
 follow the existing durable-worker contract. Members can read status and results but cannot start
 an evaluation.
 
-The inference server runs inside Denali's existing Modal boundary using vLLM on an H100, scales to
-zero, requires a backend-only bearer token, and mounts the same core/provider Secret graph as the
-other hosted functions. Vercel receives no model endpoint or bearer token.
+The inference server runs inside a private Modal GPU class using vLLM on an H100 and scales to
+zero. vLLM binds only to container-local `127.0.0.1`; a random per-container token protects that
+loopback server. The durable worker invokes a typed Modal method, so no reasoner URL or proxy
+credential exists. The class mounts the same core/provider Secret graph as other hosted functions,
+while Vercel receives no model endpoint or token.
 
 ## Consequences
 
@@ -93,8 +95,8 @@ other hosted functions. Vercel receives no model endpoint or bearer token.
 - Reasoner outages degrade visibly to inconclusive coverage rather than hiding risk or blocking
   deterministic detections.
 - Model cold starts and GPU inference add latency and cost only for anomaly-gated windows.
-- Production enablement requires a protected Modal Secret update and live attack-replay acceptance
-  after merge; a feature branch or Vercel preview cannot enable production reasoning.
+- Production enablement requires the protected exact-main deployment and live attack-replay
+  acceptance after merge; a feature branch or Vercel preview cannot enable production reasoning.
 
 ## References
 

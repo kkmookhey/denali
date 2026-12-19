@@ -12,7 +12,7 @@ import json
 import os
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -345,6 +345,30 @@ class OpenAICompatibleSafeguardReasoner:
                 ("reasoner_unavailable",),
                 ("valid_policy_reasoner_result",),
                 "The configured policy reasoner did not return a valid bounded verdict.",
+            )
+
+
+class FunctionSafeguardReasoner:
+    """Strict adapter for an internal function boundary with no network endpoint."""
+
+    model_name = DEFAULT_MODEL
+    model_revision = DEFAULT_MODEL_REVISION
+
+    def __init__(self, classify: Callable[[dict[str, Any]], Any]):
+        self._classify = classify
+
+    def classify(self, canonical_input: dict[str, Any]) -> ReasonerDecision:
+        try:
+            raw = self._classify(canonical_input)
+            decision = raw if isinstance(raw, ReasonerDecision) else _parse_decision(raw)
+            _require_decision_evidence_support(decision, canonical_input)
+            return decision
+        except Exception:
+            return ReasonerDecision(
+                ReasonerVerdict.INCONCLUSIVE,
+                ("reasoner_unavailable",),
+                ("valid_policy_reasoner_result",),
+                "The internal policy reasoner did not return a valid bounded verdict.",
             )
 
 

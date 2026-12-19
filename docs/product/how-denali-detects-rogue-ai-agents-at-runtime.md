@@ -410,16 +410,15 @@ environment-specific Modal app using vLLM on an H100 GPU. The reviewed deploymen
 - 90% GPU memory utilization; and
 - a ten-minute scale-down window.
 
-The endpoint requires a backend-only bearer token of at least 32 characters. Its URL, token, model
-name, and exact revision live in the environment's core Modal Secret. They are not Vercel
-variables, browser configuration, build output, or repository content. The model scales to zero,
-so GPU cost is paid only when selected windows need reasoning, with cold-start latency as the
-tradeoff.
+The GPU class has no web endpoint. vLLM binds to container-local `127.0.0.1` behind a random
+per-container token, and the durable worker invokes it through a typed Modal method. The model name
+and exact revision are reviewed code pins; no URL, token, or API-ingress credential is copied into
+runtime configuration. The model scales to zero, so GPU cost is paid only when selected windows
+need reasoning, with cold-start latency as the tradeoff.
 
 Production deployment remains separate from code review. The exact merged `main` revision must be
-deployed through the protected workflow. Enabling the reasoner uses a two-phase bootstrap: deploy
-the reviewed revision to create the inference endpoint, add its URL and a distinct token to the
-Modal Secret, and rerun the protected deployment for the same merged revision.
+deployed through the protected workflow; there is no Secret-only bootstrap and no public endpoint
+to configure.
 
 ## 10. What an analyst sees
 

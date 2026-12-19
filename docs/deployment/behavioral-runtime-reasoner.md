@@ -2,31 +2,27 @@
 
 Denali hosts `openai/gpt-oss-safeguard-20b` in the existing environment-specific Modal app. The
 browser and Vercel never call the model. Only the durable Modal worker sends the canonical
-metadata-only projection to the authenticated vLLM endpoint.
+metadata-only projection across a private Modal function call. The GPU class starts vLLM on
+container-local `127.0.0.1`; there is no reasoner web endpoint.
 
-## Backend-only configuration
+## Pinned runtime configuration
 
-Add these values to the environment's existing core Modal Secret (`denali-dev` in development,
-`custom-secret` in production):
+The reviewed deployment pins these values in code:
 
-- `DENALI_BEHAVIOR_REASONER_URL`: the environment-local URL of
-  `behavioral_reasoner_server`, without `/v1/chat/completions`;
-- `DENALI_BEHAVIOR_REASONER_TOKEN`: a randomly generated bearer token of at least 32 characters;
-- `DENALI_BEHAVIOR_REASONER_MODEL=openai/gpt-oss-safeguard-20b`;
-- `DENALI_BEHAVIOR_REASONER_REVISION=8a11e17b25c973a24099d4016bf2e17dd7ec1574`; and
-- optionally `DENALI_BEHAVIOR_REASONER_TIMEOUT_SECONDS` between 5 and 180 (default 90).
+- model `openai/gpt-oss-safeguard-20b`;
+- revision `8a11e17b25c973a24099d4016bf2e17dd7ec1574`;
+- vLLM `0.18.1` on one H100;
+- 8,192 maximum model tokens and 90-second inference timeout; and
+- ten-minute idle scale-down.
 
-The current release accepts only that reviewed model name and the exact reviewed commit revision.
-An incomplete or altered configuration reports `configured=false`, does not enqueue automatic
-analysis, and terminalizes an already-committed job with a sanitized configuration error.
+The runtime creates a random container-local vLLM bearer token at startup. The token and localhost
+port never leave the GPU container and are not stored in Modal Secrets, Vercel, GitHub, Neon, logs,
+or the repository. The worker-to-GPU boundary is a typed Modal method, not HTTP ingress. Modal's
+production ban on unauthenticated URLs therefore remains intact.
 
-Do not add these values to Vercel, a `VITE_*` variable, GitHub Actions output, logs, screenshots, or
-the repository. Development and production require distinct bearer tokens and endpoints.
-
-Deploy the exact reviewed revision once to create the model server, read its URL from the Modal
-deployment output/dashboard, update the Modal Secret, then manually rerun the protected deployment
-workflow for the same exact merged SHA. This Secret-only redeploy is the documented two-phase
-bootstrap; it does not authorize an unmerged revision.
+Do not create or publish a model URL, copy the API ingress proxy credentials into a runtime Secret,
+or relax the Modal environment's endpoint policy. A model or revision change requires an ordinary
+reviewed PR, exact-main deployment, calibration evidence, and replay acceptance.
 
 ## Acceptance
 
