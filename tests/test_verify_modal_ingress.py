@@ -73,6 +73,7 @@ def run_check(
         environment, modal, web, VALUES if values is None else values,
         workspace=workspace, execution_mode=execution_mode, expected_revision=SHA,
         include_development_routes=development, request=request, pause=lambda _seconds: None,
+        stable_health_samples=1,
     ), calls
 
 
@@ -297,7 +298,7 @@ def test_readiness_waits_for_modal_and_vercel_convergence_without_credentials_on
     results = ingress.check(
         "production", *ingress.ORIGINS["production"], VALUES,
         expected_revision=SHA,
-        request=request, pause=waits.append,
+        request=request, pause=waits.append, stable_health_samples=1,
     )
     assert len(results) == 5
     assert waits == [5, 5]
@@ -317,7 +318,7 @@ def test_readiness_failure_is_bounded_and_does_not_retry_timeouts():
         ingress.check(
             "production", *ingress.ORIGINS["production"], VALUES,
             expected_revision=SHA,
-            request=request, pause=waits.append,
+            request=request, pause=waits.append, stable_health_samples=1,
         )
     assert len(calls) == ingress.READINESS_ATTEMPTS + 1
     assert waits == [5] * (ingress.READINESS_ATTEMPTS - 1)
@@ -334,10 +335,52 @@ def test_readiness_failure_is_bounded_and_does_not_retry_timeouts():
         ingress.check(
             "production", *ingress.ORIGINS["production"], VALUES,
             expected_revision=SHA,
-            request=timed_out, pause=waits.append,
+            request=timed_out, pause=waits.append, stable_health_samples=1,
         )
     assert len(calls) == 2
     assert waits == []
+
+
+def test_health_acceptance_requires_consecutive_exact_revision_samples():
+    identity = ingress.deployment_identity("production", "transilience", "active", SHA)
+    current = response(200, {"status": "ready", "deployment": identity})
+    stale = response(200, {
+        "status": "ready",
+        "deployment": {**identity, "revision": "b" * 40},
+    })
+    responses = iter([
+        response(401, None, content_type="text/plain"),
+        current, stale, current, current, current,
+        response(401, {"detail": "authentication required"}, authenticate="Bearer"),
+        current, current, current,
+        response(401, {"detail": "authentication required"}, authenticate="Bearer"),
+    ])
+    calls, waits = [], []
+
+    def request(*args):
+        calls.append(args)
+        return next(responses)
+
+    results = ingress.check(
+        "production", *ingress.ORIGINS["production"], VALUES,
+        expected_revision=SHA, request=request, pause=waits.append,
+    )
+
+    assert len(results) == 5
+    assert len(calls) == 11
+    assert waits == [5] * 6
+
+
+@pytest.mark.parametrize("samples", [0, 6, True, 2.5])
+def test_invalid_health_stability_budget_fails_before_network(samples):
+    calls = []
+    with pytest.raises(ingress.SmokeFailure, match="sample count is invalid"):
+        ingress.check(
+            "production", *ingress.ORIGINS["production"], VALUES,
+            expected_revision=SHA, stable_health_samples=samples,
+            request=lambda *args: calls.append(args),
+        )
+    assert calls == []
 
 
 @pytest.mark.parametrize("deployment", ["production", "development"])
@@ -372,6 +415,13 @@ def test_modal_asgi_ingress_requires_transport_authentication():
         item.arg == "requires_proxy_auth" and isinstance(item.value, ast.Constant)
         and item.value.value is True for item in asgi.keywords
     )
+    function = next(
+        item for item in api.decorator_list
+        if isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute)
+        and item.func.attr == "function"
+    )
+    scaledown = next(item.value for item in function.keywords if item.arg == "scaledown_window")
+    assert isinstance(scaledown, ast.Constant) and scaledown.value == 60
 
 
 def test_modal_images_pin_the_reviewed_deployment_identity():
@@ -512,6 +562,7 @@ def test_rolling_deployment_waits_boundedly_for_matching_revision_before_accepta
     results = ingress.check(
         "production", *ingress.ORIGINS["production"], VALUES,
         expected_revision=SHA, request=lambda *_args: next(responses), pause=waits.append,
+        stable_health_samples=1,
     )
     assert len(results) == 5
     assert waits == [5, 5]
