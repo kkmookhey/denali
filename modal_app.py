@@ -67,6 +67,10 @@ image = (
     .add_local_file("README.md", remote_path="/opt/denali/README.md", copy=True)
     .add_local_dir("src", remote_path="/opt/denali/src", copy=True)
     .run_commands("pip install '/opt/denali[api,aws,azure,gcp,github,hosted]'")
+    # Deployment identity is public function configuration, not secret material.
+    # Pinning it in the image makes every reviewed revision a concrete function
+    # change, so Modal cannot retain a warm ASGI container carrying an older SHA.
+    .env(execution.runtime_configuration())
 )
 # Modal re-imports this module inside each container without deploy-shell variables.
 # Keep every function's dependency graph identical locally and remotely. Workers
@@ -150,6 +154,7 @@ if execution.is_active:
         )
         .add_local_dir("src", remote_path="/opt/denali/src", copy=True)
         .env({
+            **execution.runtime_configuration(),
             "HF_XET_HIGH_PERFORMANCE": "1",
             "PYTHONPATH": "/opt/denali/src",
         })

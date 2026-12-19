@@ -157,6 +157,11 @@ clean-checkout and exact remote-SHA guards pass, both helpers prepend that verif
 absolute `src` directory to `PYTHONPATH` before Modal imports `modal_app.py`. This makes the
 shared worker-limit constants available without a local Denali installation. Full Denali
 dependencies still install inside the declared Modal image, not through the deploy interpreter.
+The reviewed deployment identity is also pinned as non-sensitive Modal image configuration for
+every function. A new main SHA therefore changes the runnable graph even when only deployment
+metadata changed; the anonymous runtime configuration Secret remains the later, identical
+fail-closed value. Smoke checks allow up to two minutes for rolling Modal and Vercel traffic to
+converge, then reject any healthy container that still reports a different full SHA.
 
 ### Required smoke checks
 
