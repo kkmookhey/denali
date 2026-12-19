@@ -28,7 +28,7 @@ exit contract. This checklist remains the operator control for completing its ho
   inventory resources, and pass hosted UI read isolation in both directions. Direct API mutation
   and `org:member` checks remain under the broader isolation gate. See the
   [2026-09-15 record](../product/two-organization-isolation-2026-09-15.md).
-- [ ] Split the Neon runtime and migration roles, enable production alerts/backups, and complete a
+- [ ] Enable and exercise production Neon alerts/backups, verify recovery settings, and complete a
   restore drill.
 - [x] Create and verify distinct least-privilege Neon runtime and migration roles and rotate the
   Modal DSNs. A later protected deployment replaced the warm production application and the
