@@ -27,6 +27,7 @@ METADATA_LIMIT_BYTES = 65536
 OPENAPI_LIMIT_BYTES = 4 * 1024 * 1024
 READINESS_ATTEMPTS = 25
 READINESS_DELAY_SECONDS = 5
+STABLE_HEALTH_SAMPLES = 3
 READINESS_RETRY_STATUSES = frozenset({401, 404, 502, 503, 504})
 ORIGINS = {
     environment: tuple(deployment_target(environment)[key] for key in (
@@ -168,6 +169,7 @@ def check(
     execution_mode: str = "active",
     expected_revision: str | None = None,
     include_development_routes: bool = False,
+    stable_health_samples: int = STABLE_HEALTH_SAMPLES,
     request: Callable[[str, str, Mapping[str, str], int], Response] = get,
     pause: Callable[[float], None] = time.sleep,
 ) -> list[str]:
@@ -177,6 +179,8 @@ def check(
     identity = deployment_identity(environment, workspace, execution_mode, expected_revision)
     if include_development_routes and environment != "development":
         raise SmokeFailure("development route check requires the development environment")
+    if type(stable_health_samples) is not int or not 1 <= stable_health_samples <= 5:
+        raise SmokeFailure("health stability sample count is invalid")
     probes = [
         ("anonymous direct health", modal_origin, "/healthz", {}, 401, "edge"),
         ("authenticated direct health", modal_origin, "/healthz", proxy_headers, 200, "health"),
@@ -196,9 +200,11 @@ def check(
     for label, origin, path, headers, expected_status, kind in probes:
         limit = OPENAPI_LIMIT_BYTES if kind == "openapi" else METADATA_LIMIT_BYTES
         try:
+            matching_health_samples = 0
             for attempt in range(READINESS_ATTEMPTS):
                 response = request(origin, path, headers, limit)
                 awaiting_identity = False
+                awaiting_stability = False
                 if kind == "health" and response.status == 200:
                     health = _json(response)
                     observed = health.get("deployment")
@@ -207,9 +213,17 @@ def check(
                             observed.get(key) != value for key, value in identity.items()
                         )
                     )
+                    if health.get("status") == "ready" and not awaiting_identity:
+                        matching_health_samples += 1
+                        awaiting_stability = matching_health_samples < stable_health_samples
+                    else:
+                        matching_health_samples = 0
+                elif kind == "health":
+                    matching_health_samples = 0
                 if (
                     kind != "health" or (
-                        response.status not in READINESS_RETRY_STATUSES and not awaiting_identity
+                        response.status not in READINESS_RETRY_STATUSES
+                        and not awaiting_identity and not awaiting_stability
                     )
                     or attempt == READINESS_ATTEMPTS - 1
                 ):

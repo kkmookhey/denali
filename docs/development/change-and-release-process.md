@@ -161,7 +161,10 @@ The reviewed deployment identity is also pinned as non-sensitive Modal image con
 every function. A new main SHA therefore changes the runnable graph even when only deployment
 metadata changed; the anonymous runtime configuration Secret remains the later, identical
 fail-closed value. Smoke checks allow up to two minutes for rolling Modal and Vercel traffic to
-converge, then reject any healthy container that still reports a different full SHA.
+converge and require three consecutive matching samples at both health boundaries, then reject
+any healthy container that still reports a different full SHA. The always-warm API uses a
+60-second scale-down window so a previous rolling revision drains inside that proof window;
+durable workers retain their independent lease and timeout settings.
 
 ### Required smoke checks
 

@@ -866,7 +866,10 @@ def _dispatch_resource_write(request_id: str) -> str | None:
     image=image,
     secrets=shared_connections_secrets,
     min_containers=1,
-    scaledown_window=600,
+    # Keep one API container warm, but let previous rolling revisions drain
+    # within the release smoke-check window instead of remaining eligible for
+    # traffic for ten minutes after a successful deployment.
+    scaledown_window=60,
     timeout=300,
     **_region_options(),
 )
