@@ -65,6 +65,7 @@ def test_complete_optional_native_gcp_identity_preserves_existing_groups() -> No
 def test_p0_configuration_gate_covers_core_and_every_provider() -> None:
     assert P0_CONFIGURATION_GROUPS == (
         "core",
+        "runtime_evidence",
         "aws",
         "azure",
         "entra",

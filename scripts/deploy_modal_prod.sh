@@ -89,6 +89,11 @@ run_modal() {
 }
 
 export DENALI_MODAL_PROVIDER_SECRET_NAME="${DENALI_MODAL_PROVIDER_SECRET_NAME:-denali-github-provider}"
+export DENALI_RUNTIME_EVIDENCE_BUCKET="${DENALI_RUNTIME_EVIDENCE_BUCKET:-}"
+if [[ "${DENALI_RUNTIME_EVIDENCE_BUCKET}" != "denali-runtime-evidence-331145994818-us-east-1" ]]; then
+  echo "Refusing production deployment without the reviewed runtime-evidence bucket." >&2
+  exit 2
+fi
 export DENALI_ENABLE_SHARED_JIRA_READS="${DENALI_ENABLE_SHARED_JIRA_READS-false}"
 if [[ "${DENALI_ENABLE_SHARED_JIRA_READS}" != "true" && "${DENALI_ENABLE_SHARED_JIRA_READS}" != "false" ]]; then
   echo "Refusing production deployment: DENALI_ENABLE_SHARED_JIRA_READS must be true or false." >&2
@@ -138,7 +143,7 @@ fi
 python3 scripts/modal_deployment_targets.py --environment production \
   --workspace "${DENALI_DEPLOYMENT_WORKSPACE}" --verify-credentials >/dev/null
 
-required_configuration_groups="core,aws,azure,entra,gcp,google_workspace,github,azure_repos"
+required_configuration_groups="core,runtime_evidence,aws,azure,entra,gcp,google_workspace,github,azure_repos"
 run_modal run --env "${prod_modal_environment}" modal_app.py::configuration_status \
   --required-groups "${required_configuration_groups}"
 if [[ "${DENALI_DEPLOYMENT_EXECUTION_MODE}" == "active" ]]; then

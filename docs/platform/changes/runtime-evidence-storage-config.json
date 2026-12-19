@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Carry the reviewed non-secret runtime-evidence bucket name through the existing protected deployment configuration overlay and fail the production release before migration when it is absent or points elsewhere. This enables no generic capability, CLI operation, MCP tool, permission expansion, or automatic exposure.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "The change is internal deployment configuration. Sensor and human API contracts, typed clients, authentication scopes, and command-line surfaces are unchanged."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No Platform receiver or adapter changes. The existing runtime-evidence protocol remains deliberately outside generic gateway exposure."
+  }
+}

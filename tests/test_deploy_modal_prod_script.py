@@ -96,6 +96,9 @@ exec "${FAKE_PYTHON}" "$@"
         "MODAL_TOKEN_ID": "ak-synthetic-service-user-test",
         "MODAL_TOKEN_SECRET": "as-synthetic-service-user-test",
         "DENALI_ACTIVE_DATABASE_FINGERPRINT": "b" * 64,
+        "DENALI_RUNTIME_EVIDENCE_BUCKET": (
+            "denali-runtime-evidence-331145994818-us-east-1"
+        ),
         "FAKE_GIT_STATUS": "",
         "FAKE_HEAD_SHA": SHA,
         "FAKE_REPOSITORY_ROOT": str(SCRIPT.parents[1]),
@@ -217,7 +220,8 @@ def test_production_deploy_runs_p0_check_migration_deploy_and_smoke_tests(
     calls = (tmp_path / "calls.log").read_text(encoding="utf-8")
     assert (
         "modal run --env denali-prod modal_app.py::configuration_status "
-        "--required-groups core,aws,azure,entra,gcp,google_workspace,github,azure_repos"
+        "--required-groups core,runtime_evidence,aws,azure,entra,gcp,"
+        "google_workspace,github,azure_repos"
     ) in calls
     assert "modal run --env denali-prod modal_app.py::migrate_database" in calls
     assert "modal run --env denali-prod modal_app.py::database_status" in calls
@@ -245,6 +249,20 @@ def test_production_deploy_rejects_invalid_jira_selector_before_modal(tmp_path: 
     result = _run(tmp_path, "--confirm-production", DENALI_ENABLE_SHARED_JIRA_READS="yes")
     assert result.returncode == 2
     assert "DENALI_ENABLE_SHARED_JIRA_READS must be true or false" in result.stderr
+    assert not (tmp_path / "calls.log").exists()
+
+
+@pytest.mark.parametrize("bucket", ["", "denali-onboarding-331145994818-us-east-1"])
+def test_production_deploy_requires_the_reviewed_runtime_evidence_bucket(
+    tmp_path: Path, bucket: str
+) -> None:
+    result = _run(
+        tmp_path,
+        "--confirm-production",
+        DENALI_RUNTIME_EVIDENCE_BUCKET=bucket,
+    )
+    assert result.returncode == 2
+    assert "reviewed runtime-evidence bucket" in result.stderr
     assert not (tmp_path / "calls.log").exists()
 
 

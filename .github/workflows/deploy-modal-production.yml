@@ -85,6 +85,8 @@ jobs:
       # Dedicated web-function transport credentials, separate from deployment tokens.
       DENALI_MODAL_API_PROXY_KEY: ${{ secrets.DENALI_MODAL_API_PROXY_KEY }}
       DENALI_MODAL_API_PROXY_SECRET: ${{ secrets.DENALI_MODAL_API_PROXY_SECRET }}
+      # Public operator-owned storage identifier; object access remains on the Modal OIDC role.
+      DENALI_RUNTIME_EVIDENCE_BUCKET: ${{ vars.DENALI_RUNTIME_EVIDENCE_BUCKET }}
       # Public, reviewed pilot config. Empty values keep the bridge disabled.
       DENALI_MODAL_SHARED_CONNECTIONS_ORIGIN: ${{ vars.DENALI_MODAL_SHARED_CONNECTIONS_ORIGIN }}
       DENALI_PLATFORM_ALLOWED_CLERK_ORG_IDS: ${{ vars.DENALI_PLATFORM_ALLOWED_CLERK_ORG_IDS }}
