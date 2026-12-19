@@ -319,8 +319,8 @@ def test_readiness_failure_is_bounded_and_does_not_retry_timeouts():
             expected_revision=SHA,
             request=request, pause=waits.append,
         )
-    assert len(calls) == 8
-    assert waits == [5] * 6
+    assert len(calls) == ingress.READINESS_ATTEMPTS + 1
+    assert waits == [5] * (ingress.READINESS_ATTEMPTS - 1)
     calls.clear()
     waits.clear()
 
@@ -371,6 +371,43 @@ def test_modal_asgi_ingress_requires_transport_authentication():
     assert any(
         item.arg == "requires_proxy_auth" and isinstance(item.value, ast.Constant)
         and item.value.value is True for item in asgi.keywords
+    )
+
+
+def test_modal_images_pin_the_reviewed_deployment_identity():
+    tree = ast.parse((ROOT / "modal_app.py").read_text())
+
+    def assignment(name):
+        return next(
+            node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+        )
+
+    def is_runtime_configuration(node):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "execution"
+            and node.func.attr == "runtime_configuration"
+        )
+
+    api_image_env = next(
+        node for node in ast.walk(assignment("image"))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "env"
+    )
+    assert any(is_runtime_configuration(argument) for argument in api_image_env.args)
+
+    reasoner_image_env = next(
+        node for node in ast.walk(assignment("behavior_reasoner_image"))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "env"
+    )
+    assert any(
+        is_runtime_configuration(value)
+        for argument in reasoner_image_env.args if isinstance(argument, ast.Dict)
+        for key, value in zip(argument.keys, argument.values, strict=True) if key is None
     )
 
 
