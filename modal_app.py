@@ -976,6 +976,7 @@ def reconcile_runtime_evidence() -> dict[str, int]:
             "behavior_materialized": 0,
             "cleanup_reconciled": 0,
             "uploads_expired": 0,
+            "otlp_attempts_purged": 0,
             "dispatch_failed": 0,
         }
     execution.verify_database(os.environ)

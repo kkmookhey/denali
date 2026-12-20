@@ -597,6 +597,10 @@ def test_human_routes_preserve_clerk_role_and_server_resolved_tenant() -> None:
         assert member_health.headers["cache-control"] == "no-store"
         assert member_health.json()["summary"]["silent"] == 1
         assert member_health.json()["items"][0]["coverage_state"] == "unknown"
+        assert member_health.json()["items"][0]["otlp"]["applicable"] is False
+        assert "normalization_coverage_state" not in (
+            member_health.json()["items"][0]["pipeline"]
+        )
         denied = client.post(
             "/v1/runtime-evidence/enrollments",
             headers={"Authorization": "Bearer member"},
@@ -619,6 +623,16 @@ def test_human_routes_preserve_clerk_role_and_server_resolved_tenant() -> None:
         )
         assert invalid.status_code == 422
         assert "bbbbbbbb" not in invalid.text
+        otlp_dark = client.post(
+            "/v1/runtime-evidence/enrollments",
+            headers={"Authorization": "Bearer admin"},
+            json={
+                "display_name": "Eiger OTLP",
+                "source_contract": "otlp_genai",
+                "expected_cadence_seconds": 60,
+            },
+        )
+        assert otlp_dark.status_code == 422
         created = client.post(
             "/v1/runtime-evidence/enrollments",
             headers={"Authorization": "Bearer admin"},

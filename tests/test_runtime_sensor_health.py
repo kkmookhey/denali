@@ -23,6 +23,9 @@ def _row(**overrides):
         "schema_rejection_count": 0,
         "last_schema_rejection_at": None,
         "last_unsupported_schema_version": None,
+        "otlp_rejection_count": 0,
+        "last_otlp_rejection_at": None,
+        "last_otlp_rejection_code": None,
         "auth_failure_count": 0,
         "last_auth_failure_at": None,
         "last_auth_failure_code": None,
@@ -44,6 +47,7 @@ def _row(**overrides):
         "normalization_job_id": "33333333-3333-4333-8333-333333333333",
         "normalization_state": "succeeded",
         "normalization_error_code": None,
+        "normalization_coverage_state": "complete",
         "normalization_completed_at": accepted + timedelta(seconds=2),
         "evaluation_job_id": "44444444-4444-4444-8444-444444444444",
         "evaluation_state": "succeeded",
@@ -58,6 +62,16 @@ def _row(**overrides):
         "last_loss_at": None,
         "last_duplicate_at": None,
         "last_contradiction_at": None,
+        "otlp_projection_receipt_id": None,
+        "otlp_profile_schema": None,
+        "otlp_signal": None,
+        "otlp_record_count": None,
+        "otlp_redacted_attribute_count": None,
+        "otlp_redacted_families": None,
+        "otlp_unmapped_attribute_count": None,
+        "otlp_upstream_dropped_attributes_count": None,
+        "otlp_upstream_dropped_events_count": None,
+        "otlp_upstream_dropped_links_count": None,
     }
     row.update(overrides)
     return row
@@ -77,6 +91,9 @@ def test_complete_health_keeps_source_pipeline_and_coverage_separate() -> None:
     assert item["pipeline"]["normalization_lag_seconds"] == 2
     assert item["pipeline"]["evaluation_lag_seconds"] == 4
     assert result["summary"]["coverage"]["complete"] == 1
+    assert item["otlp"]["applicable"] is False
+    assert item["otlp"]["projection_present"] is False
+    assert item["otlp"]["record_count"] is None
 
 
 def test_reasoner_gap_does_not_relabel_a_fresh_source_as_unhealthy() -> None:
@@ -243,3 +260,190 @@ def test_truncation_is_explicitly_incomplete() -> None:
         "sensors": True,
         "pending_enrollments": False,
     }
+
+
+def test_complete_otlp_projection_exposes_bounded_privacy_and_loss_metadata() -> None:
+    receipt_id = "22222222-2222-4222-8222-222222222222"
+    result = build_runtime_sensor_health(
+        {
+            "sensors": [
+                _row(
+                    source_contract="otlp_genai",
+                    otlp_projection_receipt_id=receipt_id,
+                    otlp_profile_schema="denali.otlp_genai.metadata.v1",
+                    otlp_signal="traces",
+                    otlp_record_count=3,
+                    otlp_redacted_attribute_count=5,
+                    otlp_redacted_families=["model_input", "span_name"],
+                    otlp_unmapped_attribute_count=0,
+                    otlp_upstream_dropped_attributes_count=0,
+                    otlp_upstream_dropped_events_count=0,
+                    otlp_upstream_dropped_links_count=0,
+                )
+            ],
+            "enrollments": [],
+        },
+        as_of=NOW,
+    )
+
+    item = result["items"][0]
+    assert item["coverage_state"] == "complete"
+    assert item["otlp"] == {
+        "applicable": True,
+        "projection_present": True,
+        "rejection_count": 0,
+        "last_rejection_at": None,
+        "last_rejection_code": None,
+        "profile_schema": "denali.otlp_genai.metadata.v1",
+        "signal": "traces",
+        "record_count": 3,
+        "redacted_attribute_count": 5,
+        "redacted_families": ["model_input", "span_name"],
+        "unmapped_attribute_count": 0,
+        "upstream_dropped_attributes_count": 0,
+        "upstream_dropped_events_count": 0,
+        "upstream_dropped_links_count": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    "code", ["unsupported_scope_schema", "unsupported_signal"]
+)
+def test_current_unsupported_otlp_contract_is_not_supported(code: str) -> None:
+    result = build_runtime_sensor_health(
+        {
+            "sensors": [
+                _row(
+                    source_contract="otlp_genai",
+                    otlp_rejection_count=1,
+                    last_otlp_rejection_at=NOW - timedelta(seconds=5),
+                    last_otlp_rejection_code=code,
+                )
+            ],
+            "enrollments": [],
+        },
+        as_of=NOW,
+    )
+
+    item = result["items"][0]
+    assert item["source_health_state"] == "unsupported"
+    assert item["coverage_state"] == "not_supported"
+    assert code in item["coverage_reasons"]
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["invalid_payload", "profile_rejected", "rate_limited", "request_too_large"],
+)
+def test_current_operational_otlp_rejection_degrades_without_claiming_unsupported(
+    code: str,
+) -> None:
+    result = build_runtime_sensor_health(
+        {
+            "sensors": [
+                _row(
+                    source_contract="otlp_genai",
+                    otlp_projection_receipt_id="22222222-2222-4222-8222-222222222222",
+                    otlp_rejection_count=2,
+                    last_otlp_rejection_at=NOW - timedelta(seconds=5),
+                    last_otlp_rejection_code=code,
+                )
+            ],
+            "enrollments": [],
+        },
+        as_of=NOW,
+    )
+
+    item = result["items"][0]
+    assert item["source_health_state"] == "degraded"
+    assert item["coverage_state"] == "partial"
+
+
+def test_later_success_makes_prior_otlp_rejection_historical() -> None:
+    accepted = NOW - timedelta(seconds=30)
+    result = build_runtime_sensor_health(
+        {
+            "sensors": [
+                _row(
+                    source_contract="otlp_genai",
+                    otlp_projection_receipt_id="22222222-2222-4222-8222-222222222222",
+                    last_accepted_at=accepted,
+                    latest_evidence_accepted_at=accepted,
+                    otlp_rejection_count=1,
+                    last_otlp_rejection_at=accepted - timedelta(seconds=1),
+                    last_otlp_rejection_code="invalid_payload",
+                )
+            ],
+            "enrollments": [],
+        },
+        as_of=NOW,
+    )
+
+    item = result["items"][0]
+    assert item["source_health_state"] == "healthy"
+    assert item["coverage_state"] == "complete"
+    assert item["otlp"]["rejection_count"] == 1
+
+
+def test_missing_otlp_projection_is_unknown_not_zero_record_coverage() -> None:
+    result = build_runtime_sensor_health(
+        {"sensors": [_row(source_contract="otlp_genai")], "enrollments": []},
+        as_of=NOW,
+    )
+
+    item = result["items"][0]
+    assert item["pipeline"]["state"] == "otlp_projection_missing"
+    assert item["coverage_state"] == "unknown"
+    assert "otlp_projection_missing" in item["coverage_reasons"]
+    assert item["otlp"]["record_count"] is None
+
+
+def test_missing_and_unsupported_normalization_coverage_remain_distinct() -> None:
+    missing = build_runtime_sensor_health(
+        {
+            "sensors": [_row(normalization_coverage_state=None)],
+            "enrollments": [],
+        },
+        as_of=NOW,
+    )["items"][0]
+    unsupported = build_runtime_sensor_health(
+        {
+            "sensors": [_row(normalization_coverage_state="unsupported")],
+            "enrollments": [],
+        },
+        as_of=NOW,
+    )["items"][0]
+
+    assert missing["pipeline"]["state"] == "normalization_coverage_unknown"
+    assert missing["coverage_state"] == "unknown"
+    assert unsupported["pipeline"]["state"] == "normalization_unsupported"
+    assert unsupported["coverage_state"] == "not_supported"
+
+
+@pytest.mark.parametrize(
+    "families",
+    [
+        ["unknown_family"],
+        ["model_input", "model_input"],
+        ["model_input"] * 33,
+        "model_input",
+        [1],
+    ],
+)
+def test_otlp_redaction_family_projection_fails_closed(families: object) -> None:
+    with pytest.raises(ValueError, match="redacted families"):
+        build_runtime_sensor_health(
+            {
+                "sensors": [
+                    _row(
+                        source_contract="otlp_genai",
+                        otlp_projection_receipt_id=(
+                            "22222222-2222-4222-8222-222222222222"
+                        ),
+                        otlp_redacted_families=families,
+                    )
+                ],
+                "enrollments": [],
+            },
+            as_of=NOW,
+        )
