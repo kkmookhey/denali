@@ -179,12 +179,35 @@ test("runtime coverage keeps reporting, source health, processing and coverage v
   } finally { rendered.close(); }
 });
 
-test("silence, unsupported schema, tamper, loss, contradiction and evaluation lag stay explicit", () => {
+test("sampled signed ingress rejections remain informational for complete evidence", () => {
+  const observed = sensor({
+    authentication: {
+      state: "informational",
+      failure_count: 3,
+      last_failure_at: "2026-12-20T00:59:58Z",
+      last_failure_code: "body_digest_mismatch",
+      tamper_suspected: true,
+    },
+  });
+  const health = snapshot([observed]);
+  const rendered = render(health);
+  try {
+    assert.equal(needsAttention(observed), false);
+    assert.equal(health.summary.source_degraded, 0);
+    assert.equal(health.summary.coverage.complete, 1);
+    assert.match(rendered.markup, /Rejected ingress/);
+    assert.match(rendered.markup, /3 sampled rejected requests/);
+    assert.match(rendered.markup, /signed content mismatch observed/);
+    assert.match(rendered.markup, /informational only/);
+  } finally { rendered.close(); }
+});
+
+test("silence, unsupported schema, loss, contradiction and evaluation lag stay explicit", () => {
   const degraded = sensor({
     reporting_state: "silent",
     source_health_state: "unsupported",
     coverage_state: "not_supported",
-    coverage_reasons: ["never_reported", "unsupported_schema", "tamper_suspected", "no_evidence"],
+    coverage_reasons: ["never_reported", "unsupported_schema", "no_evidence"],
     last_accepted_at: null,
     last_normalized_at: null,
     continuity: {
@@ -198,7 +221,7 @@ test("silence, unsupported schema, tamper, loss, contradiction and evaluation la
       last_contradiction_at: "2026-12-20T00:58:30Z",
     },
     schema: { ...sensor().schema, state: "unsupported", rejection_count: 3, last_unsupported_version: "2" },
-    authentication: { ...sensor().authentication, state: "failed", failure_count: 1, tamper_suspected: true },
+    authentication: { ...sensor().authentication, state: "informational", failure_count: 1, tamper_suspected: true },
     pipeline: { ...sensor().pipeline, state: "no_evidence", evaluation_lag_seconds: 7, behavior_state: "unsupported" },
   });
   const rendered = render(snapshot([degraded]));
@@ -212,7 +235,7 @@ test("silence, unsupported schema, tamper, loss, contradiction and evaluation la
     assert.match(detail, /Explicit loss2/);
     assert.match(detail, /Contradictions1/);
     assert.match(detail, /Unsupported/);
-    assert.match(detail, /Tamper suspected/);
+    assert.match(detail, /signed content mismatch observed/);
     assert.match(detail, /Evaluation lag7s/);
     assert.equal(needsAttention(degraded), true);
   } finally { rendered.close(); }
@@ -289,7 +312,7 @@ test("member and administrator controls remain visibly separated", () => {
   }
 });
 
-test("OTLP metadata health is explicit without exposing OTLP enrollment", () => {
+test("OTLP metadata health remains explicit without embedding enrollment controls in health cards", () => {
   const otlp = sensor({
     source_contract: "otlp_genai",
     display_name: "Eiger OTLP metadata",

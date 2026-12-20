@@ -170,14 +170,28 @@ OpenShell and runtime-sensor reference senders. Source-specific modules rebuild 
 reviewed metadata profiles before bytes enter that spool. These reference utilities do not deploy
 a kernel sensor or establish hosted acceptance by themselves.
 
-`src/denali/otlp_genai_profile.py` is the executable MESH-001 privacy boundary for generic OTLP
-GenAI/OpenInference ingestion. `otlp_genai_decoder.py` decodes bounded trace/log Protobuf in memory,
+`src/denali/otlp_genai_profile.py` is the executable MESH-001 privacy boundary for
+profile-conforming metadata-only OTLP GenAI/OpenInference ingestion. `otlp_genai_decoder.py`
+decodes bounded trace/log Protobuf in memory,
 `otlp_genai_bundle.py` packages only the deterministic sanitized projection, and
 `connectors/otlp_genai.py` normalizes that projection into canonical runtime activity without
-asserting inventory identity. Migration 038 and the existing runtime-evidence worker understand
-the future source, its exact provenance, health and retention. Release A exposes no OTLP route or
-enrollment and persists no raw OTLP; ADR 0047 defines the still-required authenticated Release B
-and hosted MESH-002 acceptance.
+asserting inventory identity. Migration 038 makes readers and workers source-compatible. The
+Release B receiver in `api/runtime_evidence.py` adds exact Ed25519-authenticated trace/log routes,
+server-resolved tenant/source/epoch, bounded pre-persistence projection, and server-side sanitized
+object staging. Migration 039 adds durable rate, concurrency, replay, lease, retry, expiry and
+atomic receipt/projection/job provenance. Its wire-admission transaction commits nonce and
+request/byte accounting before replay/projection, while bounded scheduled purges remove expired
+nonce and rate-window state. Expired projection cleanup retains the locator until a generation
+starting after the immutable writer-expiry horizon has deleted and verified object absence. Raw
+OTLP is not persisted. This code path is implemented but is not production-accepted until the
+isolated hosted Eiger gates in ADR 0047 pass.
+
+`src/denali/eiger_otlp_sender.py` is the package-local reference metadata-recipe sender. It accepts
+only a closed, profile-valid JSON recipe into an owner-only bounded spool, shares one monotonic
+sequence across trace, log, and loss records, constructs Protobuf only in memory, signs each retry
+with a fresh nonce, and advances its durable checkpoint only after the receiver returns the exact
+receipt/job acknowledgement. It is not a generic OTLP exporter and requires a reviewed Eiger
+instrumentation bridge for hosted acceptance.
 
 ## Connector and importer inventory
 
@@ -253,6 +267,8 @@ The migration sequence is append-only:
 | `033` | Durable behavioral-runtime reasoning jobs, append-only evaluations, and exact activity/asset provenance. |
 | `034`–`036` | Hosted runtime sensor enrollment, immutable receipts, durable normalization/cleanup, ordering/loss evidence, paced retries, and exact receipt-to-activity provenance. |
 | `037` | Durable receipt-bound evaluation jobs, atomic detection/issue publication, and exact source-bound behavioral retry state. |
+| `038` | Dark OTLP GenAI source/transport compatibility, ingress-attempt provenance, append-only sanitized projection, health and bounded retention. |
+| `039` | Authenticated OTLP receiver leases, fenced retries, active-attempt bounds, server-projection staging and exact atomic receipt/projection/job acceptance. |
 
 Never edit an applied migration. Add a new numbered migration. `src/denali/store/db.py` runs each
 migration once under a transaction-scoped PostgreSQL advisory lock. Hosted API startup never
@@ -428,7 +444,7 @@ separately.
 | Vulnerabilities and component identity | [ADR 0006](0006-sbom-first-vulnerability-model.md), [0013](0013-artifact-vulnerability-correlation.md), [0014](0014-package-occurrence-identity.md) |
 | Code-to-cloud semantics | [ADR 0010](0010-evidence-led-code-to-cloud.md), [0023](0023-provider-neutral-deployment-identity.md) |
 | Provider-specific code to cloud | [GCP 0024](0024-gcp-code-to-cloud.md), [Azure 0025](0025-azure-code-to-cloud.md), [AWS 0026](0026-aws-deployment-code-to-cloud.md), [Kubernetes 0027](0027-shared-kubernetes-code-to-cloud.md) |
-| Runtime activity and detections | [ADR 0015](0015-provider-neutral-runtime-activity.md), [0017](0017-evidence-led-runtime-detections.md), [AWS AgentCore AIDR 0035](0035-aws-agentcore-runtime-detection-and-response.md), [Azure Foundry AIDR 0036](0036-azure-foundry-runtime-detection-and-response.md), [Azure exact identity 0037](0037-azure-foundry-exact-runtime-identity.md), [OpenShell evidence boundary 0039](0039-openshell-evidence-boundary.md), [cross-system detections 0040](0040-cross-system-runtime-detections.md), [investigation workbench 0041](0041-runtime-investigation-workbench.md), [runtime sensors and governed Skills 0043](0043-runtime-sensors-and-governed-skills.md) |
+| Runtime activity and detections | [ADR 0015](0015-provider-neutral-runtime-activity.md), [0017](0017-evidence-led-runtime-detections.md), [AWS AgentCore AIDR 0035](0035-aws-agentcore-runtime-detection-and-response.md), [Azure Foundry AIDR 0036](0036-azure-foundry-runtime-detection-and-response.md), [Azure exact identity 0037](0037-azure-foundry-exact-runtime-identity.md), [OpenShell evidence boundary 0039](0039-openshell-evidence-boundary.md), [cross-system detections 0040](0040-cross-system-runtime-detections.md), [investigation workbench 0041](0041-runtime-investigation-workbench.md), [runtime sensors and governed Skills 0043](0043-runtime-sensors-and-governed-skills.md), [OTLP metadata profile 0046](0046-otlp-genai-metadata-profile.md), [OTLP receiver rollout 0047](0047-otlp-genai-receiver-rollout.md) |
 | Entra application discovery | [ADR 0016](0016-entra-shadow-ai-and-runtime.md) |
 | Provider onboarding | [AWS 0018](0018-self-service-aws-connections.md), [Azure 0019](0019-self-service-azure-connections.md), [GCP 0020](0020-self-service-gcp-connections.md), [GitHub 0021](0021-self-service-github-connections.md), [Entra 0029](0029-self-service-entra-connections.md) |
 | Hosted deployment status and next actions | [Pilot checklist](../deployment/pilot-launch-checklist.md) |

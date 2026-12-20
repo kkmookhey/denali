@@ -2,10 +2,12 @@
 
 ## Status
 
-Accepted implementation boundary for MESH-002. The compatibility release is implemented on a
-focused branch but is not an enabled, deployed, or accepted OTLP source. A later reviewed release
-must add authenticated intake and pass hosted Eiger acceptance before MESH-002 can be called
-accepted.
+Accepted implementation boundary for MESH-002. Release A compatibility is merged. The Release B
+authenticated receiver is implemented in the revision that updates this status, but that revision
+is not by itself proof of protected deployment or hosted operation. A package-local
+metadata-recipe sender implements the deterministic positive transport path. A real isolated
+Eiger instrumentation bridge and hosted positive/negative acceptance remain required before
+MESH-002 can be called accepted or OTLP can be described as a production source.
 
 ## Context
 
@@ -49,14 +51,14 @@ only `openshell` and `runtime_sensor`.
 
 ### Decode before persistence
 
-The pure decoder has no tenant or transport input. The future receiver must authenticate first,
-resolve the sensor and Denali tenant server-side, bound the raw request, decode and project it in
-memory, and discard the raw bytes. Only the deterministic sanitized ZIP may enter private object
+The pure decoder has no tenant or transport input. The Release B receiver authenticates first,
+resolves the sensor and Denali tenant server-side, bounds the raw request, decodes and projects it in
+memory, and discards the raw bytes. Only the deterministic sanitized ZIP may enter private object
 storage. Raw OTLP bytes, prompt/response content, span names, status messages, log bodies, unknown
 attribute names or values, and rejected values are never persisted or logged.
 
-Empty valid OTLP requests will be acknowledged without creating an upload, receipt, job, or
-coverage claim. Nonempty accepted requests will use `source_contract=otlp_genai`, schema `1`,
+Empty valid OTLP requests are acknowledged without creating an upload, receipt, job, or coverage
+claim. Nonempty accepted requests use `source_contract=otlp_genai`, schema `1`,
 profile `denali.otlp_genai.metadata.v1`, and `transport_kind=server_projection`. The legacy
 sources retain the default `client_presigned` transport.
 
@@ -76,8 +78,10 @@ Migration 038 is forward-only and preserves old writers:
 - an accepted attempt must name the exact matching evidence receipt and projected upload;
 - projection rows are append-only and require an exact OTLP evidence receipt;
 - redaction families are sorted, unique, bounded, and drawn from the closed profile list; and
-- terminal request-digest records may be retained for at most seven days and are deleted in
-  bounded, skip-locked batches by the existing minute reconciler.
+- terminal request-digest records become eligible for deletion after their immutable seven-day
+  deadline and are deleted in bounded, skip-locked batches by the minute reconciler. This is a
+  best-effort convergence deadline rather than an at-most-seven-day guarantee during a database,
+  scheduler, or deployment outage.
 
 No OTLP row can exist through a production API in Release A. This lets the migration deploy before
 the external protocol without creating mixed-version OTLP traffic. Rollback to pre-038 application
@@ -87,21 +91,39 @@ OTLP-aware revision; the migration itself is never reversed or edited.
 
 ### Release B: authenticated receiver and hosted acceptance
 
-The second release must add the full MESH-002 transport rather than treating Release A as feature
-completion. It must provide:
+The second release adds the full MESH-002 transport rather than treating Release A as feature
+completion. This revision implements the receiver and package-local sender portions:
 
 - one-time, expiring, administrator-created OTLP sensor enrollment;
 - Ed25519-authenticated trace and log endpoints with server-resolved tenant and active sensor
   epoch;
-- durable per-sensor request/byte rate limits, bounded concurrency, request replay/deduplication,
-  sequence ordering, loss, rejection, and expiry transitions;
+- a separate atomic wire-admission transaction that revalidates signed context against a
+  post-lock wall-clock decision, bounds nonce retention, and charges capped durable sensor,
+  tenant, and deployment request/byte counters before replay or projection;
+- exact limits of 120 requests/64 MiB per sensor-minute, 1,000 requests/512 MiB per tenant-minute,
+  and 8,000 requests/4 GiB per deployment-minute, plus eight active attempts per sensor, 64 per
+  tenant, and 32 active sensors plus 32 pending enrollments per tenant;
+- a bounded Modal execution envelope of 20 API containers, ten inputs per container, and an
+  eight-input target, while the minute reconciler may purge 10,000 terminal attempts per run;
+- bounded concurrency, request replay/deduplication, sequence ordering, loss, rejection, and
+  expiry transitions;
 - sanitized private-object staging followed by one atomic upload/receipt/projection/job commit;
-- retry, duplicate dispatch, timeout, stale lease, worker/API replacement, cleanup, disable,
-  rotation, and teardown behavior;
-- fixed non-echo error codes and structured identifiers without payloads or credentials;
-- a reference isolated Eiger exporter; and
-- hosted positive and negative acceptance proving tenant isolation, raw-content exclusion,
-  unsupported/redacted coverage, correlation, and exactly-once committed effects.
+- retry, duplicate dispatch, timeout, stale lease, worker/API replacement, two-generation
+  writer-quiescence cleanup with verified object absence, disable, rotation, and teardown
+  behavior;
+- fixed non-echo error codes and structured identifiers without payloads or credentials; and
+- a package-local metadata-recipe sender with owner-only durable state, a shared monotonic
+  trace/log/loss sequence, deterministic in-memory Protobuf construction, exact durable-ack
+  validation, bounded retry, and explicit loss reporting.
+
+Implementation is not acceptance. The sender accepts a closed metadata recipe; it is not a
+generic OpenTelemetry exporter and does not itself prove Eiger instrumentation. Release B still
+requires a real isolated Eiger-to-recipe bridge and hosted positive and negative acceptance
+proving tenant isolation, raw-content exclusion, unsupported/redacted coverage, correlation,
+exactly-once committed effects, lifecycle cleanup, and recovery across API/worker replacement. A
+separate controlled signed harness must exercise malformed, content-bearing, unsupported, and
+cross-tenant negative cases because the reference sender rejects them locally. Until those gates
+pass, the receiver and sender are implemented code only and are not a production source claim.
 
 No handler may accept a tenant UUID, Organization ID, object key, source contract, or sensor epoch
 from OTLP payload attributes or client-controlled routing. No process-local counter, lock, queue,
@@ -112,11 +134,13 @@ or result dictionary may own durable correctness.
 - Database and worker compatibility can be deployed and rolled through the fleet before any new
   external traffic exists.
 - OTLP content is removed before persistence rather than cleaned up after ingestion.
-- Provider-native runtime telemetry and generic OTLP metadata share the canonical activity,
+- Provider-native runtime telemetry and profile-conforming metadata-only OTLP GenAI share the
+  canonical activity,
   evaluation, detection, issue, and investigation model without asserting inventory identity.
 - Health can distinguish absent, unsupported, partial, rejected, and complete evidence without
   turning zero records or missing projection into a safe conclusion.
-- MESH-002 remains `in_progress` until Release B and hosted Eiger acceptance are complete.
+- MESH-002 remains `in_progress` until the Release B revision is reviewed, merged,
+  protected-deployed, and passes hosted Eiger bridge and signed-negative-harness acceptance.
 
 ## Verification
 
@@ -134,3 +158,4 @@ Release A requires:
 - the complete Python, Ruff, Modal compile, npm test, and production-build gates.
 
 Release B additionally requires every MESH-002 acceptance item in ADR 0046 and the execution plan.
+The implementation and PostgreSQL suites establish review evidence, not hosted acceptance.

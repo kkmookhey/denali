@@ -1,14 +1,20 @@
 # Denali runtime evidence sensor protocol v1
 
-Status: reviewed implementation contract for REG-003. This document fixes the interoperable wire
-format required by [ADR 0045](0045-hosted-runtime-evidence-gateway.md). A sender must not infer
-aliases or alternate serialization.
+Status: reviewed implementation contract for REG-003 and the MESH-002 Release B receiver and
+package-local metadata-recipe sender. This document fixes the interoperable wire format required by
+[ADR 0045](0045-hosted-runtime-evidence-gateway.md) and
+[ADR 0047](0047-otlp-genai-receiver-rollout.md). The Release B code in this revision is not a
+hosted-acceptance claim. A sender must not infer aliases or alternate serialization.
 
 The REG-008 OpenShell and REG-009 runtime-sensor implementations reuse one private spool/retry
-transport. Their source-specific privacy and operating contracts are documented in the
+transport. OTLP GenAI uses the same enrolled identity and durable continuity contract but sends a
+tightly bounded Protobuf request for server-side privacy projection instead of a client-created
+archive. The source-specific privacy and operating contracts are documented in the
 [hosted OpenShell sender](../development/openshell-hosted-sender.md) and
-[hosted runtime-sensor sender](../development/runtime-sensor-hosted-sender.md) runbooks. Neither
-reference implementation makes a hosted-acceptance claim.
+[hosted runtime-sensor sender](../development/runtime-sensor-hosted-sender.md) runbooks. The OTLP
+metadata recipe and package-local sender are documented in the
+[hosted OTLP GenAI sender](../development/otlp-genai-hosted-sender.md) runbook. None of these
+reference implementations makes a hosted-acceptance claim.
 
 ## Trust boundaries
 
@@ -21,19 +27,23 @@ reference implementation makes a hosted-acceptance claim.
 - The supported hosted path is sensor -> Vercel same-origin `/api/*` rewrite -> Modal FastAPI.
   Sensors never receive Modal proxy credentials or database access. The signed route is the
   post-rewrite FastAPI `/v1/*` path, not `/api/v1/*`, Host, Origin, or an absolute URL.
-- Archive bytes upload directly to a private S3 bucket using a short-lived checksum-, size-, type-,
-  encryption-, and cache-bound PUT. Only the control request enters FastAPI.
+- OpenShell and runtime-sensor archive bytes upload directly to a private S3 bucket using a
+  short-lived checksum-, size-, type-, encryption-, and cache-bound PUT. Only their control request
+  enters FastAPI. Bounded OTLP bytes enter FastAPI, are projected in memory, and are discarded;
+  only the deterministic sanitized ZIP is written to private storage by the server.
 
 ## Version and archive contract
 
 - Authorization scheme: `Denali-Sensor-V1`
 - Canonical envelope prefix: `DENALI-SENSOR-REQUEST-V1`
 - Outer evidence schema: exact string `1`
-- Source contract: exact string `openshell` or `runtime_sensor`
+- Enrollment and loss source contract: exact string `openshell`, `runtime_sensor`, or `otlp_genai`
 - Initial archive type: exact `application/zip`
 - Maximum compressed archive size: 262,144,000 bytes
 - Control request content type: exact `application/json`
 - Control request body maximum: 16,384 bytes
+- OTLP request content type: exact `application/x-protobuf`
+- OTLP request body maximum: 4,194,304 bytes
 - JSON bodies reject unknown fields. Integers are JSON numbers, not numeric strings.
 - Timestamps inside evidence declarations are timezone-aware RFC 3339 values.
 
@@ -62,6 +72,9 @@ The response returns a 32-byte unpadded base64url enrollment token exactly once 
 `Cache-Control: no-store`. Neon stores only its SHA-256 digest. The environment, tenant, creator,
 expiry ceiling, and optional exact workload binding are server-owned.
 
+An OTLP sender uses the same route with `source_contract` set to `otlp_genai`. The authenticated
+administrator selects that contract; the trace/log request cannot select or override it.
+
 The sensor generates an Ed25519 key pair locally and exchanges the token once:
 
 `POST /v1/runtime-evidence/sensors/enroll`
@@ -85,7 +98,7 @@ Every signed request uses:
 ```text
 Authorization: Denali-Sensor-V1 <sensor_uuid>.<key_uuid>.<signed_at>.<expires_at>.<nonce>.<signature>
 X-Denali-Content-SHA256: <lowercase SHA-256 of the exact HTTP body bytes>
-Content-Type: application/json
+Content-Type: <application/json|application/x-protobuf>
 ```
 
 - UUIDs are canonical lowercase RFC 4122 text.
@@ -95,7 +108,10 @@ Content-Type: application/json
 - The body digest is lowercase hexadecimal. The server hashes the raw body before JSON parsing and
   requires an exact match.
 - The signature window is at most ten minutes. Server clock skew tolerance is five minutes.
-- A nonce digest is durably consumed only after the signature verifies. Exact nonce reuse fails.
+- Signature verification alone does not mutate state. A separate PostgreSQL wire-admission
+  transaction revalidates the exact key fingerprint, environment, sensor epoch, and time window,
+  then consumes the nonce and increments the request/byte bucket atomically. Exact reuse of an
+  admitted nonce fails without another quota charge.
 
 ## Canonical signing bytes
 
@@ -112,18 +128,21 @@ environment=<server-assigned enrollment environment>
 signed_at=<Unix seconds>
 expires_at=<Unix seconds>
 nonce=<canonical unpadded base64url>
-source_contract=<openshell|runtime_sensor>
+source_contract=<openshell|runtime_sensor|otlp_genai>
 schema_version=<1|->
 sequence_start=<positive decimal|->
 sequence_end=<positive decimal|->
-content_type=application/json
+content_type=<application/json|application/x-protobuf>
 body_sha256=<lowercase SHA-256>
 object_sha256=<declared archive SHA-256|->
 ```
 
 Upload initiation and completion use the declaration's contract, schema, sequence interval, and
 archive digest. Loss receipts use `object_sha256=-`. Key rotation uses the enrolled source contract
-and `-` for schema, sequence, and object digest.
+and `-` for schema, sequence, and object digest. OTLP trace/log requests sign
+`source_contract=otlp_genai`, schema `1`, their exact single sequence,
+`application/x-protobuf`, and `object_sha256=-`. The request carries no client source field; the
+server resolves the enrolled contract and verifies the signature against that value.
 
 ### Known-answer vector
 
@@ -144,6 +163,69 @@ signature is:
 
 The line break above is for display only; the signature is one 128-character hexadecimal value.
 The executable vector is in `tests/test_runtime_evidence_api.py`.
+
+## OTLP GenAI trace and log intake
+
+The only Release B intake routes are:
+
+- `POST /v1/runtime-evidence/otlp/v1/traces` for an OTLP
+  `ExportTraceServiceRequest`; and
+- `POST /v1/runtime-evidence/otlp/v1/logs` for an OTLP `ExportLogsServiceRequest`.
+
+They require the signed authorization headers above plus:
+
+```http
+Content-Type: application/x-protobuf
+X-Denali-Schema-Version: 1
+X-Denali-Sequence-Start: <positive decimal>
+X-Denali-Sequence-End: <the same positive decimal>
+```
+
+Query parameters, content encoding, unsupported signals, alternate content types, a sequence
+range, and absent or different schema versions fail closed. Trace and log requests share one
+monotonic sensor-epoch sequence; separate per-signal sequence spaces would conceal cross-signal
+loss. Request count and byte budgets are atomic PostgreSQL state: at most 120 requests and 64 MiB
+per sensor per minute, 1,000 requests and 512 MiB per tenant per minute, and 8,000 requests and
+4 GiB for the deployment per minute. Admission uses one database wall-clock decision captured
+after the deployment fence, so lock waits cannot charge an old minute or validate expired
+authorization. A tenant already at its limit fails before taking that deployment fence. The
+receiver permits at most eight active attempts per sensor and 64 per tenant, a two-minute
+processing lease, a ten-minute request lifetime, and at most five fenced processing generations.
+Each tenant may have at most 32 active OTLP sensors and 32 live pending OTLP enrollments.
+
+Wire admission commits before request replay/projection work, so a fresh-nonce exact-body replay,
+invalid Protobuf, attempt-capacity rejection, storage outage, or later transaction failure remains
+charged. A request that would exceed a sensor, tenant, or deployment rate budget is rejected before
+its nonce or counter is written; admitted-wire counters therefore never exceed their configured
+limits. Authenticated rate and capacity rejection observations are sampled at most once per sensor
+per minute. These are receiver admission bounds, not coverage or safety conclusions.
+
+After authentication and admission, Denali decodes at most 128 resource groups, 256 scope groups,
+and 5,000 records in memory against the exact profile in
+[ADR 0046](0046-otlp-genai-metadata-profile.md). It removes content-bearing and unknown fields
+before persistence. The raw Protobuf, span name, log body, status text, arbitrary attribute names
+and values, and rejected values are neither stored nor logged. Only the deterministic ZIP
+containing `manifest.json` and `projection.json` is staged in private storage. One PostgreSQL
+transaction then commits the upload, immutable receipt, append-only OTLP projection, ordering
+state, and durable normalization job. A successful response acknowledges that commit only; it
+does not claim normalization, evaluation, or safety.
+
+An exact retry with a fresh nonce is charged and returns the committed receipt/job once they exist
+or reclaims an expired processing lease under a bounded generation fence. Durable request digest,
+nonce, rate, concurrency,
+sequence, loss, rejection, expiry, disable, rotation, teardown, and object-cleanup state survive
+API-container replacement. A reclaimed, rotated, disabled, torn-down, or expired generation loses
+database authority immediately. Cleanup that starts before the immutable upload expiry may delete
+opportunistically but must requeue and retain the locator. Only a generation that starts at or
+after that writer-quiescence horizon may delete, verify absence with a bounded object-store HEAD,
+mark cleanup successful, and clear the locator. A valid request containing no records returns
+success without an upload,
+receipt, job, checkpoint advance, or coverage claim.
+
+Success has an empty `application/x-protobuf` body, `Cache-Control: no-store`, and
+`X-Denali-Replayed`. A committed nonempty request also returns `X-Denali-Receipt-Id` and
+`X-Denali-Job-Id`. Errors contain only a fixed JSON code and optional bounded `Retry-After`; they
+never reflect Protobuf values or identity existence.
 
 ## Evidence upload
 
@@ -213,7 +295,8 @@ The closed reasons are `buffer_overflow`, `local_storage_unavailable`, `policy_f
 `sender_shutdown`, `source_unavailable`, and `telemetry_interrupted`. A loss receipt creates no
 archive and no normalization job. Exact replay returns the original receipt. Overlapping or
 contradictory evidence remains explicit ordering/coverage truth; missing evidence is never treated
-as safe.
+as safe. An OTLP sender reports an unrecoverable local sequence interval through this same route
+with `source_contract=otlp_genai`; it does not manufacture an empty trace/log request.
 
 ## Key rotation and revocation
 
@@ -242,7 +325,12 @@ queues staged-object cleanup, and preserves immutable receipts and key history.
   `WWW-Authenticate: Denali-Sensor-V1` and `Cache-Control: no-store`.
 - Unknown sensor, unknown key, wrong tenant, invalid signature, expired window, and nonce replay do
   not reveal which identifier existed.
+- Malformed or invalid signatures cannot write tenant health. A request that has already proved
+  key possession may create at most one sampled, closed-code ingress observation per sensor per
+  minute; that observation is informational and does not change coverage or source health.
 - Invalid bounded control bodies return sanitized `4xx` responses that never echo rejected values.
+- Invalid OTLP bodies return only fixed codes; raw Protobuf and decoded rejected values never enter
+  logs, errors, PostgreSQL, or object storage.
 - Semantic idempotency conflicts return stable `409` codes.
 - Storage unavailability returns a generic `503`; bucket, key and presigned URL are never logged.
 - Logs may contain tenant, sensor, receipt and job identifiers. They must never contain enrollment

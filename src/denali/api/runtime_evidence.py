@@ -18,18 +18,32 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from denali.otlp_genai_bundle import build_otlp_genai_projection_bundle
+from denali.otlp_genai_decoder import (
+    MAX_OTLP_REQUEST_BYTES,
+    OtlpGenAiDecodeError,
+    decode_and_project_otlp_protobuf,
+)
 from denali.runtime_evidence_protocol import (
     CanonicalBinding,
+    RuntimeEvidenceCapacityError,
     SensorAuthorization,
     b64url_decode,
     b64url_encode,
     canonical_sensor_request,
 )
 from denali.runtime_sensor_health import build_runtime_sensor_health
+from denali.worker_limits import (
+    RUNTIME_EVIDENCE_API_TIMEOUT_SECONDS,
+    RUNTIME_EVIDENCE_S3_CONNECT_TIMEOUT_SECONDS,
+    RUNTIME_EVIDENCE_S3_READ_TIMEOUT_SECONDS,
+    RUNTIME_EVIDENCE_S3_TOTAL_MAX_ATTEMPTS,
+    RUNTIME_EVIDENCE_WRITER_QUIESCENCE_MARGIN_SECONDS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +54,9 @@ UPLOAD_URL_MAX_TTL_SECONDS = 600
 ENROLLMENT_MAX_TTL_SECONDS = 900
 SENSOR_AUTH_MAX_CLOCK_SKEW_SECONDS = 300
 SENSOR_AUTH_MAX_TTL_SECONDS = 600
+OTLP_ATTEMPT_LEASE_SECONDS = 120
+OTLP_ATTEMPT_TTL_SECONDS = 600
+OTLP_CONTENT_TYPE = "application/x-protobuf"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _AUTH_RE = re.compile(
@@ -61,6 +78,14 @@ _LOSS_REASONS = Literal[
     "source_unavailable",
     "telemetry_interrupted",
 ]
+
+if OTLP_ATTEMPT_TTL_SECONDS <= (
+    RUNTIME_EVIDENCE_API_TIMEOUT_SECONDS
+    + RUNTIME_EVIDENCE_S3_CONNECT_TIMEOUT_SECONDS
+    + RUNTIME_EVIDENCE_S3_READ_TIMEOUT_SECONDS
+    + RUNTIME_EVIDENCE_WRITER_QUIESCENCE_MARGIN_SECONDS
+):
+    raise RuntimeError("OTLP attempt expiry must outlive every bounded API object writer")
 
 
 class RuntimeEvidenceObjectIntegrityError(RuntimeError):
@@ -102,6 +127,22 @@ class RuntimeEvidenceRepository(Protocol):
 
     def accept_runtime_evidence_upload(self, **kwargs: Any) -> tuple[dict[str, Any], bool]: ...
 
+    def begin_runtime_otlp_ingress_attempt(
+        self, **kwargs: Any
+    ) -> tuple[dict[str, Any], bool]: ...
+
+    def admit_runtime_otlp_request(self, **kwargs: Any) -> dict[str, Any]: ...
+
+    def discard_runtime_otlp_ingress_attempt(self, **kwargs: Any) -> bool: ...
+
+    def stage_runtime_otlp_projection(
+        self, **kwargs: Any
+    ) -> tuple[dict[str, Any], bool]: ...
+
+    def reject_runtime_otlp_ingress_attempt(
+        self, **kwargs: Any
+    ) -> tuple[dict[str, Any], bool]: ...
+
     def record_runtime_evidence_loss(self, **kwargs: Any) -> tuple[dict[str, Any], bool]: ...
 
     def set_runtime_evidence_job_call_id(
@@ -121,6 +162,10 @@ class RuntimeEvidenceObjectStore(Protocol):
     ) -> dict[str, Any]: ...
 
     def inspect_upload(self, *, object_key: str, content_type: str) -> dict[str, Any]: ...
+
+    def put_projection(
+        self, *, object_key: str, body: bytes, sha256_hex: str
+    ) -> dict[str, Any]: ...
 
     def download_object(
         self,
@@ -208,6 +253,38 @@ class S3RuntimeEvidenceObjectStore:
             raise ValueError("runtime evidence storage size is invalid")
         return {"size_bytes": size_bytes, "sha256": digest}
 
+    def put_projection(
+        self, *, object_key: str, body: bytes, sha256_hex: str
+    ) -> dict[str, Any]:
+        """Store only a server-created sanitized projection and verify its proof."""
+
+        _validate_object_key(object_key)
+        if not isinstance(body, bytes) or not 1 <= len(body) <= MAX_ARCHIVE_BYTES:
+            raise ValueError("runtime evidence projection size is invalid")
+        if (
+            _SHA256_RE.fullmatch(sha256_hex) is None
+            or hashlib.sha256(body).hexdigest() != sha256_hex
+        ):
+            raise ValueError("runtime evidence projection checksum is invalid")
+        checksum = base64.b64encode(bytes.fromhex(sha256_hex)).decode("ascii")
+        self._s3_client.put_object(
+            Bucket=self._bucket_name,
+            Key=object_key,
+            Body=body,
+            ContentType="application/zip",
+            ContentLength=len(body),
+            CacheControl="no-store",
+            ServerSideEncryption="AES256",
+            ChecksumSHA256=checksum,
+        )
+        observed = self.inspect_upload(
+            object_key=object_key,
+            content_type="application/zip",
+        )
+        if observed != {"size_bytes": len(body), "sha256": sha256_hex}:
+            raise ValueError("runtime evidence projection storage proof differs")
+        return observed
+
     def download_object(
         self,
         *,
@@ -257,6 +334,19 @@ class S3RuntimeEvidenceObjectStore:
     def delete_object(self, object_key: str) -> None:
         _validate_object_key(object_key)
         self._s3_client.delete_object(Bucket=self._bucket_name, Key=object_key)
+        try:
+            self._s3_client.head_object(Bucket=self._bucket_name, Key=object_key)
+        except Exception as error:
+            from botocore.exceptions import ClientError
+
+            if isinstance(error, ClientError) and str(
+                error.response.get("Error", {}).get("Code", "")
+            ) in {"404", "NoSuchKey", "NotFound"}:
+                return
+            raise
+        raise RuntimeEvidenceObjectIntegrityError(
+            "runtime evidence object still exists after deletion"
+        )
 
 
 class _StrictModel(BaseModel):
@@ -265,7 +355,7 @@ class _StrictModel(BaseModel):
 
 class EnrollmentCreate(_StrictModel):
     display_name: str = Field(min_length=1, max_length=120)
-    source_contract: Literal["openshell", "runtime_sensor"]
+    source_contract: Literal["openshell", "runtime_sensor", "otlp_genai"]
     expected_cadence_seconds: int = Field(strict=True, ge=10, le=86_400)
     workload_asset_id: UUID | None = None
     expires_in_seconds: int = Field(
@@ -312,7 +402,7 @@ class UploadCompletionBody(UploadIntentBody):
 
 
 class LossReceiptBody(_StrictModel):
-    source_contract: Literal["openshell", "runtime_sensor"]
+    source_contract: Literal["openshell", "runtime_sensor", "otlp_genai"]
     schema_version: Literal["1"]
     sequence_start: int = Field(strict=True, ge=1, le=9_223_372_036_854_775_806)
     sequence_end: int = Field(strict=True, ge=1, le=9_223_372_036_854_775_806)
@@ -369,6 +459,8 @@ def register_runtime_evidence_routes(app: FastAPI) -> None:
                 created_by=created_by,
                 expires_at=expires_at,
             )
+        except RuntimeEvidenceCapacityError:
+            return _runtime_sensor_capacity_error()
         except ValueError as error:
             # A missing, inactive, or cross-tenant workload has one indistinguishable result.
             raise HTTPException(
@@ -446,13 +538,16 @@ def register_runtime_evidence_routes(app: FastAPI) -> None:
         del raw
         token_digest = _enrollment_token_digest(request)
         public_key = _decode_public_key(body.public_key)
-        result = await run_in_threadpool(
-            repository.consume_runtime_sensor_enrollment,
-            token_digest=token_digest,
-            sensor_id=str(uuid4()),
-            key_id=str(uuid4()),
-            public_key=public_key,
-        )
+        try:
+            result = await run_in_threadpool(
+                repository.consume_runtime_sensor_enrollment,
+                token_digest=token_digest,
+                sensor_id=str(uuid4()),
+                key_id=str(uuid4()),
+                public_key=public_key,
+            )
+        except RuntimeEvidenceCapacityError:
+            return _runtime_sensor_capacity_error()
         if result is None:
             return _sensor_auth_failure("Denali-Enrollment-V1")
         return _json_response(
@@ -468,6 +563,14 @@ def register_runtime_evidence_routes(app: FastAPI) -> None:
                 "expected_cadence_seconds": result["expected_cadence_seconds"],
             },
         )
+
+    @app.post("/v1/runtime-evidence/otlp/v1/traces")
+    async def receive_otlp_traces(request: Request) -> Response:
+        return await _receive_otlp(request, signal="traces")
+
+    @app.post("/v1/runtime-evidence/otlp/v1/logs")
+    async def receive_otlp_logs(request: Request) -> Response:
+        return await _receive_otlp(request, signal="logs")
 
     @app.post("/v1/runtime-evidence/uploads")
     async def initiate_upload(request: Request) -> JSONResponse:
@@ -691,6 +794,309 @@ def register_runtime_evidence_routes(app: FastAPI) -> None:
         return _json_response(200, _rotation_projection(result))
 
 
+class _OtlpRequestFailure(Exception):
+    def __init__(self, status_code: int, code: str, *, retry_after: int | None = None):
+        self.status_code = status_code
+        self.code = code
+        self.retry_after = retry_after
+        super().__init__(code)
+
+
+async def _receive_otlp(request: Request, *, signal: Literal["traces", "logs"]) -> Response:
+    repository = _repository(request)
+    try:
+        _validate_otlp_envelope(request)
+        sequence_start, sequence_end = _otlp_sequence(request)
+    except _OtlpRequestFailure as error:
+        return _otlp_error(error.status_code, error.code, retry_after=error.retry_after)
+    auth, context, claimed_body_digest = await _authenticate_sensor_headers(
+        request,
+        repository,
+        CanonicalBinding(
+            source_contract="-",
+            schema_version="1",
+            sequence_start=str(sequence_start),
+            sequence_end=str(sequence_end),
+            content_type=OTLP_CONTENT_TYPE,
+        ),
+    )
+    if context["source_contract"] != "otlp_genai":
+        consumed = await _consume_verified_sensor_nonce(repository, auth)
+        if consumed is None:
+            await _record_auth_failure(repository, auth, "nonce_replay_or_window")
+            raise _SensorAuthFailure
+        return await _binding_failure(repository, auth)
+    try:
+        raw = await _otlp_body(request)
+    except _OtlpRequestFailure as error:
+        return _otlp_error(error.status_code, error.code, retry_after=error.retry_after)
+    if hashlib.sha256(raw).hexdigest() != claimed_body_digest:
+        await _record_auth_failure(repository, auth, "body_digest_mismatch")
+        raise _SensorAuthFailure
+    request_digest = hashlib.sha256(raw).hexdigest()
+    nonce_digest = hashlib.sha256(auth.nonce.encode("ascii")).hexdigest()
+    try:
+        admission = await run_in_threadpool(
+            repository.admit_runtime_otlp_request,
+            sensor_id=auth.sensor_id,
+            key_id=auth.key_id,
+            verified_public_key_fingerprint=str(context["public_key_fingerprint"]),
+            verified_environment=str(context["environment"]),
+            verified_sensor_epoch=int(context["epoch"]),
+            nonce_digest=nonce_digest,
+            signed_at=auth.signed_at,
+            nonce_expires_at=auth.expires_at,
+            request_bytes=len(raw),
+        )
+    except ValueError:
+        return _sensor_auth_failure("Denali-Sensor-V1")
+    except Exception:
+        return _otlp_error(503, "receiver_unavailable", retry_after=1)
+    if admission["state"] == "authentication_failed":
+        await _record_auth_failure(repository, auth, "nonce_replay_or_window")
+        raise _SensorAuthFailure
+    if admission["state"] == "rate_limited":
+        return _otlp_error(429, "rate_limited", retry_after=60)
+    if not raw:
+        return _otlp_success(replayed=False)
+
+    try:
+        store = _object_store(request)
+    except HTTPException:
+        return _otlp_error(
+            503,
+            "runtime_evidence_storage_unavailable",
+            retry_after=1,
+        )
+
+    now = datetime.now(UTC)
+    try:
+        attempt, created = await run_in_threadpool(
+            repository.begin_runtime_otlp_ingress_attempt,
+            sensor_id=auth.sensor_id,
+            key_id=auth.key_id,
+            attempt_id=str(uuid4()),
+            signal=signal,
+            request_digest=request_digest,
+            request_bytes=len(raw),
+            sequence_start=sequence_start,
+            sequence_end=sequence_end,
+            lease_expires_at=now + timedelta(seconds=OTLP_ATTEMPT_LEASE_SECONDS),
+            expires_at=now + timedelta(seconds=OTLP_ATTEMPT_TTL_SECONDS),
+        )
+    except ValueError:
+        return _otlp_error(409, "runtime_evidence_conflict")
+    except Exception:
+        return _otlp_error(503, "receiver_unavailable", retry_after=1)
+    for cleanup_job_id in attempt.get("cleanup_job_ids", ()):
+        await _dispatch_cleanup_job(request, str(cleanup_job_id))
+    if attempt["state"] == "conflict":
+        return _otlp_error(409, "runtime_evidence_conflict")
+    if attempt["state"] == "accepted":
+        return _otlp_success(
+            receipt_id=attempt.get("receipt_id"),
+            job_id=attempt.get("job_id"),
+            replayed=True,
+        )
+    if attempt["state"] in {"rejected", "expired"}:
+        return _otlp_rejection(str(attempt.get("rejection_code") or "invalid_payload"))
+    if not created and not attempt.get("reclaimed"):
+        return _otlp_error(503, "receiver_unavailable", retry_after=1)
+
+    generation = int(attempt["generation"])
+    attempt_id = str(attempt["id"])
+    try:
+        projection = decode_and_project_otlp_protobuf(raw, signal=signal)
+    except OtlpGenAiDecodeError as error:
+        try:
+            rejected, _ = await run_in_threadpool(
+                repository.reject_runtime_otlp_ingress_attempt,
+                sensor_id=auth.sensor_id,
+                key_id=auth.key_id,
+                attempt_id=attempt_id,
+                generation=generation,
+                rejection_code=error.code,
+            )
+        except (RuntimeError, ValueError):
+            return _otlp_error(503, "receiver_unavailable", retry_after=1)
+        return _otlp_rejection(str(rejected["rejection_code"]))
+    if projection.summary.record_count == 0:
+        discarded = await run_in_threadpool(
+            repository.discard_runtime_otlp_ingress_attempt,
+            sensor_id=auth.sensor_id,
+            key_id=auth.key_id,
+            attempt_id=attempt_id,
+            generation=generation,
+        )
+        return _otlp_success(replayed=False) if discarded else _otlp_error(
+            503, "receiver_unavailable", retry_after=1
+        )
+    try:
+        bundle = build_otlp_genai_projection_bundle(projection)
+    except ValueError:
+        try:
+            await run_in_threadpool(
+                repository.reject_runtime_otlp_ingress_attempt,
+                sensor_id=auth.sensor_id,
+                key_id=auth.key_id,
+                attempt_id=attempt_id,
+                generation=generation,
+                rejection_code="invalid_payload",
+            )
+        except (RuntimeError, ValueError):
+            return _otlp_error(503, "receiver_unavailable", retry_after=1)
+        return _otlp_error(400, "invalid_payload")
+    del raw
+    try:
+        intent, _ = await run_in_threadpool(
+            repository.stage_runtime_otlp_projection,
+            sensor_id=auth.sensor_id,
+            key_id=auth.key_id,
+            attempt_id=attempt_id,
+            generation=generation,
+            intent_id=str(uuid4()),
+            expected_bytes=bundle.byte_count,
+            batch_digest=bundle.sha256,
+            source_observed_started_at=bundle.source_observed_started_at,
+            source_observed_ended_at=bundle.source_observed_ended_at,
+            expires_at=attempt["expires_at"],
+        )
+    except (RuntimeError, ValueError):
+        return _otlp_error(503, "receiver_unavailable", retry_after=1)
+    try:
+        observed = await run_in_threadpool(
+            store.put_projection,
+            object_key=str(intent["object_key"]),
+            body=bundle.body,
+            sha256_hex=bundle.sha256,
+        )
+    except Exception:
+        return _otlp_error(503, "runtime_evidence_storage_unavailable", retry_after=1)
+    try:
+        result, _ = await run_in_threadpool(
+            repository.accept_runtime_evidence_upload,
+            sensor_id=auth.sensor_id,
+            key_id=auth.key_id,
+            intent_id=str(intent["id"]),
+            receipt_id=str(uuid4()),
+            job_id=str(uuid4()),
+            storage_observed_bytes=observed["size_bytes"],
+            storage_observed_digest=observed["sha256"],
+            otlp_attempt_id=attempt_id,
+            otlp_generation=generation,
+            otlp_projection=_otlp_projection_summary(projection),
+        )
+    except (RuntimeError, ValueError):
+        return _otlp_error(503, "receiver_unavailable", retry_after=1)
+    await _dispatch_normalization_job(request, repository, result)
+    return _otlp_success(
+        receipt_id=result.get("receipt_id"),
+        job_id=result.get("job_id"),
+        replayed=False,
+    )
+
+
+async def _otlp_body(request: Request) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            parsed_length = int(content_length)
+        except ValueError:
+            raise _OtlpRequestFailure(400, "invalid_request_binding") from None
+        if parsed_length < 0:
+            raise _OtlpRequestFailure(400, "invalid_request_binding")
+        if parsed_length > MAX_OTLP_REQUEST_BYTES:
+            raise _OtlpRequestFailure(413, "request_too_large")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_OTLP_REQUEST_BYTES:
+            raise _OtlpRequestFailure(413, "request_too_large")
+        raw.extend(chunk)
+    return bytes(raw)
+
+
+def _validate_otlp_envelope(request: Request) -> None:
+    if request.query_params:
+        raise _OtlpRequestFailure(400, "invalid_request_binding")
+    if request.headers.get("content-type", "") != OTLP_CONTENT_TYPE:
+        raise _OtlpRequestFailure(415, "unsupported_media_type")
+    if request.headers.get("content-encoding", "identity") != "identity":
+        raise _OtlpRequestFailure(415, "unsupported_media_type")
+    if request.headers.get("x-denali-schema-version", "") != "1":
+        raise _OtlpRequestFailure(400, "invalid_request_binding")
+
+
+def _otlp_sequence(request: Request) -> tuple[int, int]:
+    start_value = request.headers.get("x-denali-sequence-start", "")
+    end_value = request.headers.get("x-denali-sequence-end", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", start_value) or not re.fullmatch(
+        r"[1-9][0-9]{0,18}", end_value
+    ):
+        raise _OtlpRequestFailure(400, "invalid_request_binding")
+    start = int(start_value)
+    end = int(end_value)
+    if not 1 <= start == end <= 9_223_372_036_854_775_806:
+        raise _OtlpRequestFailure(400, "invalid_request_binding")
+    return start, end
+
+
+def _otlp_projection_summary(projection: Any) -> dict[str, Any]:
+    summary = projection.summary
+    return {
+        "profile_schema": summary.profile_schema,
+        "signal": summary.signal,
+        "record_count": summary.record_count,
+        "resource_group_count": summary.resource_group_count,
+        "scope_group_count": summary.scope_group_count,
+        "otel_genai_record_count": summary.otel_genai_record_count,
+        "openinference_record_count": summary.openinference_record_count,
+        "redacted_attribute_count": summary.redacted_attribute_count,
+        "redacted_families": list(summary.redacted_families),
+        "unmapped_attribute_count": summary.unmapped_attribute_count,
+        "upstream_dropped_attributes_count": summary.upstream_dropped_attributes_count,
+        "upstream_dropped_events_count": summary.upstream_dropped_events_count,
+        "upstream_dropped_links_count": summary.upstream_dropped_links_count,
+    }
+
+
+def _otlp_success(
+    *,
+    receipt_id: Any | None = None,
+    job_id: Any | None = None,
+    replayed: bool,
+) -> Response:
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Denali-Replayed": "true" if replayed else "false",
+    }
+    if receipt_id is not None:
+        headers["X-Denali-Receipt-Id"] = str(receipt_id)
+    if job_id is not None:
+        headers["X-Denali-Job-Id"] = str(job_id)
+    return Response(content=b"", media_type=OTLP_CONTENT_TYPE, headers=headers)
+
+
+def _otlp_rejection(code: str) -> JSONResponse:
+    status = 400
+    retry_after = None
+    if code in {"capacity_exceeded", "rate_limited"}:
+        status, retry_after = 429, 60
+    elif code == "request_too_large":
+        status = 413
+    elif code == "attempt_expired":
+        status = 409
+    return _otlp_error(status, code, retry_after=retry_after)
+
+
+def _otlp_error(
+    status_code: int, code: str, *, retry_after: int | None = None
+) -> JSONResponse:
+    headers = {"Cache-Control": "no-store"}
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return JSONResponse(status_code=status_code, content={"code": code}, headers=headers)
+
+
 async def _control_body(request: Request, model: type[_StrictModel]) -> tuple[bytes, Any]:
     if request.query_params:
         raise HTTPException(status_code=422, detail="unsupported query parameter")
@@ -726,13 +1132,43 @@ async def _authenticate_sensor(
     rotation_id: str | None = None,
     rotation_fingerprint: str | None = None,
 ) -> tuple[SensorAuthorization, dict[str, Any]]:
+    auth, context, claimed_body_digest = await _authenticate_sensor_headers(
+        request,
+        repository,
+        binding,
+        rotation_id=rotation_id,
+        rotation_fingerprint=rotation_fingerprint,
+    )
+    if claimed_body_digest != hashlib.sha256(raw_body).hexdigest():
+        await _record_auth_failure(repository, auth, "body_digest_mismatch")
+        raise _SensorAuthFailure
+    consumed = await _consume_verified_sensor_nonce(
+        repository,
+        auth,
+        rotation_id=rotation_id,
+        rotation_fingerprint=rotation_fingerprint,
+    )
+    if consumed is None:
+        await _record_auth_failure(repository, auth, "nonce_replay_or_window")
+        raise _SensorAuthFailure
+    return auth, context
+
+
+async def _authenticate_sensor_headers(
+    request: Request,
+    repository: RuntimeEvidenceRepository,
+    binding: CanonicalBinding,
+    *,
+    rotation_id: str | None = None,
+    rotation_fingerprint: str | None = None,
+) -> tuple[SensorAuthorization, dict[str, Any], str]:
+    """Verify signed headers before a public endpoint reads the bounded request body."""
+
     auth = _parse_sensor_authorization(request.headers.get("authorization", ""))
     if auth is None:
         raise _SensorAuthFailure
     claimed_body_digest = request.headers.get("x-denali-content-sha256", "")
-    actual_body_digest = hashlib.sha256(raw_body).hexdigest()
-    if claimed_body_digest != actual_body_digest:
-        await _record_auth_failure(repository, auth, "body_digest_mismatch")
+    if _SHA256_RE.fullmatch(claimed_body_digest) is None:
         raise _SensorAuthFailure
     if rotation_id is not None and rotation_fingerprint is not None:
         context = await run_in_threadpool(
@@ -760,6 +1196,7 @@ async def _authenticate_sensor(
                 schema_version=binding.schema_version,
                 sequence_start=binding.sequence_start,
                 sequence_end=binding.sequence_end,
+                content_type=binding.content_type,
                 object_sha256=binding.object_sha256,
             )
             if binding.source_contract == "-"
@@ -771,7 +1208,6 @@ async def _authenticate_sensor(
             auth.signature, message
         )
     except (InvalidSignature, ValueError):
-        await _record_auth_failure(repository, auth, "invalid_signature")
         raise _SensorAuthFailure from None
     now = datetime.now(UTC)
     if (
@@ -782,9 +1218,19 @@ async def _authenticate_sensor(
     ):
         await _record_auth_failure(repository, auth, "timestamp_window")
         raise _SensorAuthFailure
+    return auth, context, claimed_body_digest
+
+
+async def _consume_verified_sensor_nonce(
+    repository: RuntimeEvidenceRepository,
+    auth: SensorAuthorization,
+    *,
+    rotation_id: str | None = None,
+    rotation_fingerprint: str | None = None,
+) -> dict[str, Any] | None:
     nonce_digest = hashlib.sha256(auth.nonce.encode("ascii")).hexdigest()
     if rotation_id is not None and rotation_fingerprint is not None:
-        consumed = await run_in_threadpool(
+        return await run_in_threadpool(
             repository.consume_runtime_sensor_rotation_nonce,
             sensor_id=auth.sensor_id,
             key_id=auth.key_id,
@@ -794,19 +1240,14 @@ async def _authenticate_sensor(
             signed_at=auth.signed_at,
             expires_at=auth.expires_at,
         )
-    else:
-        consumed = await run_in_threadpool(
-            repository.consume_runtime_sensor_nonce,
-            sensor_id=auth.sensor_id,
-            key_id=auth.key_id,
-            nonce_digest=nonce_digest,
-            signed_at=auth.signed_at,
-            expires_at=auth.expires_at,
-        )
-    if consumed is None:
-        await _record_auth_failure(repository, auth, "nonce_replay_or_window")
-        raise _SensorAuthFailure
-    return auth, context
+    return await run_in_threadpool(
+        repository.consume_runtime_sensor_nonce,
+        sensor_id=auth.sensor_id,
+        key_id=auth.key_id,
+        nonce_digest=nonce_digest,
+        signed_at=auth.signed_at,
+        expires_at=auth.expires_at,
+    )
 
 
 class _SensorAuthFailure(Exception):
@@ -990,7 +1431,6 @@ def _sensor_projection(row: dict[str, Any]) -> dict[str, Any]:
         "auth_failure_count",
         "last_auth_failure_at",
         "last_auth_failure_code",
-        "active_key_id",
         "key_version",
         "public_key_fingerprint",
         "highest_contiguous_sequence",
@@ -1022,6 +1462,14 @@ def _sensor_auth_failure(scheme: str) -> JSONResponse:
         status_code=401,
         content={"code": "sensor_auth_failed"},
         headers={"WWW-Authenticate": scheme, "Cache-Control": "no-store"},
+    )
+
+
+def _runtime_sensor_capacity_error() -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"code": "runtime_sensor_capacity_exceeded"},
+        headers={"Cache-Control": "no-store", "Retry-After": "60"},
     )
 
 
@@ -1062,5 +1510,16 @@ def _validate_object_key(object_key: str) -> None:
 
 def _default_s3_client() -> Any:
     import boto3
+    from botocore.config import Config
 
-    return boto3.client("s3")
+    return boto3.client(
+        "s3",
+        config=Config(
+            connect_timeout=RUNTIME_EVIDENCE_S3_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=RUNTIME_EVIDENCE_S3_READ_TIMEOUT_SECONDS,
+            retries={
+                "mode": "standard",
+                "total_max_attempts": RUNTIME_EVIDENCE_S3_TOTAL_MAX_ATTEMPTS,
+            },
+        ),
+    )

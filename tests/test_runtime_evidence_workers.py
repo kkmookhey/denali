@@ -412,6 +412,8 @@ class MemoryRepository:
         self.evaluation_call_id: tuple[str, str] | None = None
         self.behavior_call_id: tuple[str, str] | None = None
         self.otlp_attempts_purged = 2
+        self.sensor_nonces_purged = 3
+        self.sensor_rate_windows_purged = 4
 
     def claim_runtime_evidence_job(self, job_id: str, *, lease_seconds: int):
         assert job_id == "job-1"
@@ -503,13 +505,13 @@ class MemoryRepository:
 
     def complete_runtime_evidence_cleanup_job(
         self, job_id: str, *, generation: int, attempt_count: int
-    ) -> bool:
+    ) -> str:
         assert job_id == "cleanup-1"
         assert generation == self.cleanup["generation"]
         assert attempt_count == self.cleanup["attempt_count"]
         self.cleanup["state"] = "succeeded"
         self.cleanup["object_key"] = None
-        return True
+        return "succeeded"
 
     def record_runtime_evidence_cleanup_failure(
         self,
@@ -548,8 +550,17 @@ class MemoryRepository:
         return []
 
     def purge_runtime_otlp_ingress_attempts(self, *, limit: int):
-        assert limit > 0
+        assert limit == 10_000
         return self.otlp_attempts_purged
+
+    def purge_runtime_sensor_nonces(self, *, limit: int):
+        assert limit == 10_000
+        return self.sensor_nonces_purged
+
+    def purge_runtime_sensor_rate_windows(self, *, retention_hours: int, limit: int):
+        assert retention_hours == 24
+        assert limit == 10_000
+        return self.sensor_rate_windows_purged
 
     def list_due_runtime_evidence_jobs(self, *, limit: int):
         assert limit > 0
@@ -1028,6 +1039,8 @@ def test_reconciler_recovers_api_replacement_with_identifier_only_dispatch() -> 
         "behavior_materialized": 0,
         "cleanup_reconciled": 0,
         "uploads_expired": 0,
+        "sensor_nonces_purged": 3,
+        "sensor_rate_windows_purged": 4,
         "otlp_attempts_purged": 2,
         "dispatch_failed": 0,
     }

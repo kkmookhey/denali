@@ -22,6 +22,8 @@ test("Vercel routing preserves API and platform-owned routes before the SPA fall
     "/api/v1/runtime-evidence/uploads",
     "/api/v1/runtime-evidence/uploads/123/complete",
     "/api/v1/runtime-evidence/losses",
+    "/api/v1/runtime-evidence/otlp/v1/traces",
+    "/api/v1/runtime-evidence/otlp/v1/logs",
     "/api/v1/vulnerabilities/imports",
     "/api/healthz",
     "/api/openapi.json",

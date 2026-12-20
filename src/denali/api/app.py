@@ -1728,6 +1728,9 @@ def create_app(
             "Content-Type",
             "Idempotency-Key",
             "X-Denali-Content-SHA256",
+            "X-Denali-Schema-Version",
+            "X-Denali-Sequence-Start",
+            "X-Denali-Sequence-End",
         ],
     )
     install_runtime_evidence_exception_handler(app)
@@ -7902,6 +7905,8 @@ def _is_public_request(request: Request) -> bool:
         request.url.path == "/v1/runtime-evidence/sensors/enroll"
         or request.url.path == "/v1/runtime-evidence/uploads"
         or request.url.path == "/v1/runtime-evidence/losses"
+        or request.url.path == "/v1/runtime-evidence/otlp/v1/traces"
+        or request.url.path == "/v1/runtime-evidence/otlp/v1/logs"
         or re.fullmatch(
             r"/v1/runtime-evidence/uploads/[0-9a-fA-F-]{36}/complete",
             request.url.path,

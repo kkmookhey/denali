@@ -699,6 +699,11 @@ github = [
 hosted = [
     { name = "modal" },
 ]
+otlp-sender = [
+    { name = "cryptography" },
+    { name = "opentelemetry-proto" },
+    { name = "protobuf" },
+]
 sensor = [
     { name = "cryptography" },
 ]
@@ -709,6 +714,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.43.9" },
     { name = "clerk-backend-api", marker = "extra == 'api'", specifier = ">=7,<8" },
     { name = "cryptography", marker = "extra == 'api'", specifier = ">=43" },
+    { name = "cryptography", marker = "extra == 'otlp-sender'", specifier = ">=43" },
     { name = "cryptography", marker = "extra == 'sensor'", specifier = ">=43" },
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115" },
     { name = "fissix", specifier = ">=24.4.24,<25" },
@@ -717,7 +723,9 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "modal", marker = "extra == 'hosted'", specifier = ">=1.1" },
     { name = "opentelemetry-proto", marker = "extra == 'api'", specifier = "==1.46.2" },
+    { name = "opentelemetry-proto", marker = "extra == 'otlp-sender'", specifier = "==1.46.2" },
     { name = "protobuf", marker = "extra == 'api'", specifier = ">=6.33.6,<7" },
+    { name = "protobuf", marker = "extra == 'otlp-sender'", specifier = ">=6.33.6,<7" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'github'", specifier = ">=2.9" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
@@ -726,7 +734,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'api'", specifier = ">=0.30" },
 ]
-provides-extras = ["api", "aws", "azure", "gcp", "github", "hosted", "sensor", "dev"]
+provides-extras = ["api", "aws", "azure", "gcp", "github", "hosted", "sensor", "otlp-sender", "dev"]
 
 [[package]]
 name = "fastapi"

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
@@ -58,6 +59,13 @@ const created: RuntimeSensorEnrollment = {
   state: "pending",
   expires_at: "2026-12-20T01:15:00Z",
   enrollment_token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+};
+
+const createdOtlp: RuntimeSensorEnrollment = {
+  ...created,
+  display_name: "Eiger OTLP exporter",
+  source_contract: "otlp_genai",
+  enrollment_token: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 };
 
 function sensor(id: string, lifecycle_state: RuntimeSensorHealthItem["lifecycle_state"]): RuntimeSensorHealthItem {
@@ -225,6 +233,157 @@ test("an administrator creates a tenant-implicit exact-workload enrollment and c
     await act(async () => button("Close").click());
     assert.equal(container.querySelector("[data-sensitive='true']"), null);
     assert.doesNotMatch(container.textContent ?? "", new RegExp(created.enrollment_token));
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    client.runtimeEvidenceHealth = originalHealth;
+    client.createRuntimeSensorEnrollment = originalCreate;
+  }
+});
+
+test("an administrator can enroll the metadata-only OTLP sender without exposing its key", async () => {
+  const originalHealth = client.runtimeEvidenceHealth;
+  const originalCreate = client.createRuntimeSensorEnrollment;
+  const requests: Array<Record<string, unknown>> = [];
+  client.runtimeEvidenceHealth = async () => emptyHealth;
+  client.createRuntimeSensorEnrollment = async (input) => { requests.push(input); return createdOtlp; };
+
+  try {
+    await act(async () => {
+      root.render(createElement(Component, { refreshVersion: 0, onViewDetections() {}, canWrite: true, assets: [workload] }));
+      await settle();
+    });
+    await act(async () => button("Enroll sender").click());
+
+    const name = container.querySelector<HTMLInputElement>(".runtime-enrollment-form input");
+    const selects = container.querySelectorAll<HTMLSelectElement>(".runtime-enrollment-form select");
+    assert.ok(name);
+    assert.match(selects[0]?.textContent ?? "", /OTLP GenAI · OpenTelemetry and OpenInference metadata/);
+    await inputValue(name, "Eiger OTLP exporter");
+    await selectValue(selects[0]!, "otlp_genai");
+    assert.match(container.querySelector(".runtime-enrollment-privacy")?.textContent ?? "", /accepts only a closed metadata recipe/i);
+    assert.match(container.querySelector(".runtime-enrollment-privacy")?.textContent ?? "", /Raw OTLP, prompts, responses/);
+
+    const form = container.querySelector<HTMLFormElement>(".runtime-enrollment-form");
+    assert.ok(form);
+    await act(async () => {
+      form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+      await settle();
+    });
+
+    assert.deepEqual(requests, [{
+      display_name: "Eiger OTLP exporter",
+      source_contract: "otlp_genai",
+      expected_cadence_seconds: 60,
+      workload_asset_id: null,
+    }]);
+    const commands = [
+      ...container.querySelectorAll(".runtime-enrollment-result code:not([data-sensitive])"),
+    ].map((item) => item.textContent ?? "");
+    assert.ok(commands.includes("python -m pip install 'denali-ai-security[otlp-sender]'"));
+    assert.ok(commands.includes("install -d -m 0700 /var/lib/denali/otlp-genai-sender"));
+    const sender = commands.find((item) => item.startsWith("denali-otlp-genai-sender ")) ?? "";
+    assert.match(sender, /denali-otlp-genai-sender --state-dir \/var\/lib\/denali\/otlp-genai-sender enroll/);
+    const project = readFileSync(new URL("../../pyproject.toml", import.meta.url), "utf8");
+    assert.match(project, /denali-otlp-genai-sender\s*=\s*"denali\.eiger_otlp_sender:main"/);
+    assert.ok(commands.every((command) => !command.includes(createdOtlp.enrollment_token)));
+    assert.match(container.textContent ?? "", /creates and retains its Ed25519 private key/i);
+    assert.equal(container.querySelector("[data-sensitive='true']")?.textContent, createdOtlp.enrollment_token);
+
+    await act(async () => button("Close").click());
+    assert.doesNotMatch(container.textContent ?? "", new RegExp(createdOtlp.enrollment_token));
+    await act(async () => button("Enroll sender").click());
+    assert.equal(container.querySelector("[data-sensitive='true']"), null);
+    assert.ok(container.querySelector(".runtime-enrollment-form"));
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    client.runtimeEvidenceHealth = originalHealth;
+    client.createRuntimeSensorEnrollment = originalCreate;
+  }
+});
+
+test("an enrollment token remains selectable when clipboard access fails", async () => {
+  const originalHealth = client.runtimeEvidenceHealth;
+  const originalCreate = client.createRuntimeSensorEnrollment;
+  const originalClipboard = Object.getOwnPropertyDescriptor(dom.window.navigator, "clipboard");
+  client.runtimeEvidenceHealth = async () => emptyHealth;
+  client.createRuntimeSensorEnrollment = async () => createdOtlp;
+  Object.defineProperty(dom.window.navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async () => { throw new Error("clipboard denied"); } },
+  });
+
+  try {
+    await act(async () => {
+      root.render(createElement(Component, { refreshVersion: 0, onViewDetections() {}, canWrite: true, assets: [] }));
+      await settle();
+    });
+    await act(async () => button("Enroll sender").click());
+    const name = container.querySelector<HTMLInputElement>(".runtime-enrollment-form input");
+    assert.ok(name);
+    await inputValue(name, "Eiger OTLP exporter");
+    const select = container.querySelector<HTMLSelectElement>(".runtime-enrollment-form select");
+    assert.ok(select);
+    await selectValue(select, "otlp_genai");
+    const form = container.querySelector<HTMLFormElement>(".runtime-enrollment-form");
+    assert.ok(form);
+    await act(async () => {
+      form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+      await settle();
+    });
+    await act(async () => {
+      button("Copy token").click();
+      await settle();
+    });
+    assert.match(container.querySelector("[role='alert']")?.textContent ?? "", /Clipboard access failed/);
+    assert.equal(container.querySelector("[data-sensitive='true']")?.textContent, createdOtlp.enrollment_token);
+  } finally {
+    if (originalClipboard) Object.defineProperty(dom.window.navigator, "clipboard", originalClipboard);
+    else Reflect.deleteProperty(dom.window.navigator, "clipboard");
+    await act(async () => root.unmount());
+    container.remove();
+    client.runtimeEvidenceHealth = originalHealth;
+    client.createRuntimeSensorEnrollment = originalCreate;
+  }
+});
+
+test("enrollment exposes distinct pending and failure states while retaining the safe form", async () => {
+  const originalHealth = client.runtimeEvidenceHealth;
+  const originalCreate = client.createRuntimeSensorEnrollment;
+  let rejectCreate: ((reason?: unknown) => void) | undefined;
+  client.runtimeEvidenceHealth = async () => emptyHealth;
+  client.createRuntimeSensorEnrollment = () => new Promise((_resolve, reject) => { rejectCreate = reject; });
+
+  try {
+    await act(async () => {
+      root.render(createElement(Component, { refreshVersion: 0, onViewDetections() {}, canWrite: true, assets: [workload] }));
+      await settle();
+    });
+    await act(async () => button("Enroll sender").click());
+    const name = container.querySelector<HTMLInputElement>(".runtime-enrollment-form input");
+    assert.ok(name);
+    await inputValue(name, "Eiger OTLP exporter");
+    const form = container.querySelector<HTMLFormElement>(".runtime-enrollment-form");
+    assert.ok(form);
+    await act(async () => {
+      form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+      await settle();
+    });
+
+    assert.equal(form.getAttribute("aria-busy"), "true");
+    assert.equal(name.disabled, true);
+    assert.equal([...form.querySelectorAll("select")].every((element) => element.disabled), true);
+    assert.equal(button("Creating…").disabled, true);
+
+    await act(async () => {
+      rejectCreate?.(new Error("Enrollment service unavailable"));
+      await settle();
+    });
+    assert.equal(form.getAttribute("aria-busy"), "false");
+    assert.equal(name.disabled, false);
+    assert.match(container.querySelector("[role='alert']")?.textContent ?? "", /Enrollment service unavailable/);
+    assert.ok(container.querySelector(".runtime-enrollment-form"));
   } finally {
     await act(async () => root.unmount());
     container.remove();

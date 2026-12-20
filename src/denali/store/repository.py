@@ -74,6 +74,7 @@ from denali.issues import (
     evaluate_deployed_bedrock_governance_gap,
     evaluate_unreviewed_ai_consent_then_use,
 )
+from denali.runtime_evidence_protocol import RuntimeEvidenceCapacityError
 
 _ASSERTION_RANK_SQL = """
 CASE aa.assertion_type
@@ -93,6 +94,19 @@ _MAX_RUNTIME_EVIDENCE_RESULT_BYTES = 32_000
 _MAX_RUNTIME_EVIDENCE_INITIATIONS_PER_MINUTE = 120
 _MAX_RUNTIME_EVIDENCE_ACCEPTED_BATCHES_PER_MINUTE = 120
 _MAX_RUNTIME_EVIDENCE_ACCEPTED_BYTES_PER_MINUTE = 524_288_000
+_MAX_RUNTIME_OTLP_REQUESTS_PER_MINUTE = 120
+_MAX_RUNTIME_OTLP_REQUEST_BYTES_PER_MINUTE = 64 * 1024 * 1024
+_MAX_RUNTIME_OTLP_TENANT_REQUESTS_PER_MINUTE = 1_000
+_MAX_RUNTIME_OTLP_TENANT_REQUEST_BYTES_PER_MINUTE = 512 * 1024 * 1024
+_MAX_RUNTIME_OTLP_DEPLOYMENT_REQUESTS_PER_MINUTE = 8_000
+_MAX_RUNTIME_OTLP_DEPLOYMENT_REQUEST_BYTES_PER_MINUTE = 4 * 1024 * 1024 * 1024
+_MAX_RUNTIME_OTLP_ACTIVE_ATTEMPTS = 8
+_MAX_RUNTIME_OTLP_TENANT_ACTIVE_ATTEMPTS = 64
+_MAX_RUNTIME_OTLP_ACTIVE_SENSORS_PER_TENANT = 32
+_MAX_RUNTIME_OTLP_PENDING_ENROLLMENTS_PER_TENANT = 32
+_MAX_RUNTIME_OTLP_ATTEMPTS = 5
+_RUNTIME_OTLP_STALE_CLEANUP_DELAY_SECONDS = 300
+_RUNTIME_OTLP_DEPLOYMENT_ADMISSION_LOCK = "denali-runtime-otlp-deployment-admission"
 _RUNTIME_EVIDENCE_SOURCE_CLOCK_SKEW_SECONDS = 300
 _RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN = re.compile(
     r"^[a-z0-9][a-z0-9._-]{0,63}$"
@@ -6231,43 +6245,86 @@ class PostgresInventoryRepository:
         if expires_at <= datetime.now(UTC):
             raise ValueError("enrollment expiry must be in the future")
         with self._connect(row_factory=dict_row) as connection:
-            row = connection.execute(
-                """
-                INSERT INTO runtime_sensor_enrollment
-                  (id, tenant_id, token_digest, display_name, environment,
-                   source_contract, workload_asset_id, expected_cadence_seconds,
-                   created_by, expires_at)
-                SELECT %s::uuid, tenant.id, %s, %s, %s, %s, %s::uuid, %s, %s, %s
-                FROM denali_tenant tenant
-                WHERE tenant.id = %s::uuid
-                  AND (
-                    %s::uuid IS NULL
-                    OR EXISTS (
-                      SELECT 1 FROM asset
-                      WHERE asset.tenant_id = tenant.id AND asset.id = %s::uuid
-                        AND asset.kind = 'ai_workload'
-                        AND asset.lifecycle_state = 'active'
-                    )
-                  )
-                RETURNING id, display_name, environment, source_contract,
-                          workload_asset_id, expected_cadence_seconds, state,
-                          created_at, expires_at
-                """,
-                (
-                    enrollment_id,
-                    token_digest,
-                    display_name,
-                    environment,
-                    source_contract,
-                    workload_asset_id,
-                    expected_cadence_seconds,
-                    created_by,
-                    expires_at,
-                    tenant_id,
-                    workload_asset_id,
-                    workload_asset_id,
-                ),
-            ).fetchone()
+            with connection.transaction():
+                tenant = connection.execute(
+                    """
+                    SELECT id
+                    FROM denali_tenant
+                    WHERE id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (tenant_id,),
+                ).fetchone()
+                if tenant is None:
+                    raise ValueError("tenant or exact active workload is unavailable")
+                if workload_asset_id is not None:
+                    workload = connection.execute(
+                        """
+                        SELECT id
+                        FROM asset
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                          AND kind = 'ai_workload'
+                          AND lifecycle_state = 'active'
+                        """,
+                        (tenant_id, workload_asset_id),
+                    ).fetchone()
+                    if workload is None:
+                        raise ValueError("tenant or exact active workload is unavailable")
+                if source_contract == "otlp_genai":
+                    capacity = connection.execute(
+                        """
+                        SELECT
+                          (
+                            SELECT count(*)
+                            FROM runtime_sensor
+                            WHERE tenant_id = %s::uuid
+                              AND source_contract = 'otlp_genai'
+                              AND lifecycle_state = 'active'
+                          ) AS active_sensor_count,
+                          (
+                            SELECT count(*)
+                            FROM runtime_sensor_enrollment
+                            WHERE tenant_id = %s::uuid
+                              AND source_contract = 'otlp_genai'
+                              AND state = 'pending' AND expires_at > now()
+                          ) AS pending_enrollment_count
+                        """,
+                        (tenant_id, tenant_id),
+                    ).fetchone()
+                    if (
+                        int(capacity["active_sensor_count"])
+                        >= _MAX_RUNTIME_OTLP_ACTIVE_SENSORS_PER_TENANT
+                        or int(capacity["pending_enrollment_count"])
+                        >= _MAX_RUNTIME_OTLP_PENDING_ENROLLMENTS_PER_TENANT
+                    ):
+                        raise RuntimeEvidenceCapacityError(
+                            "OTLP runtime sensor enrollment capacity is exceeded"
+                        )
+                row = connection.execute(
+                    """
+                    INSERT INTO runtime_sensor_enrollment
+                      (id, tenant_id, token_digest, display_name, environment,
+                       source_contract, workload_asset_id, expected_cadence_seconds,
+                       created_by, expires_at)
+                    VALUES
+                      (%s::uuid, %s::uuid, %s, %s, %s, %s, %s::uuid, %s, %s, %s)
+                    RETURNING id, display_name, environment, source_contract,
+                              workload_asset_id, expected_cadence_seconds, state,
+                              created_at, expires_at
+                    """,
+                    (
+                        enrollment_id,
+                        tenant_id,
+                        token_digest,
+                        display_name,
+                        environment,
+                        source_contract,
+                        workload_asset_id,
+                        expected_cadence_seconds,
+                        created_by,
+                        expires_at,
+                    ),
+                ).fetchone()
         if row is None:
             raise ValueError("tenant or exact active workload is unavailable")
         return dict(row)
@@ -6307,6 +6364,33 @@ class PostgresInventoryRepository:
                 ).fetchone()
                 if enrollment is None:
                     return None
+                connection.execute(
+                    """
+                    SELECT id
+                    FROM denali_tenant
+                    WHERE id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (enrollment["tenant_id"],),
+                ).fetchone()
+                if enrollment["source_contract"] == "otlp_genai":
+                    active = connection.execute(
+                        """
+                        SELECT count(*) AS active_sensor_count
+                        FROM runtime_sensor
+                        WHERE tenant_id = %s::uuid
+                          AND source_contract = 'otlp_genai'
+                          AND lifecycle_state = 'active'
+                        """,
+                        (enrollment["tenant_id"],),
+                    ).fetchone()
+                    if (
+                        int(active["active_sensor_count"])
+                        >= _MAX_RUNTIME_OTLP_ACTIVE_SENSORS_PER_TENANT
+                    ):
+                        raise RuntimeEvidenceCapacityError(
+                            "OTLP runtime sensor capacity is exceeded"
+                        )
                 connection.execute(
                     """
                     INSERT INTO runtime_sensor
@@ -6468,10 +6552,13 @@ class PostgresInventoryRepository:
     def record_runtime_sensor_auth_failure(
         self, *, sensor_id: str, key_id: str, error_code: str
     ) -> bool:
-        """Record bounded auth health only for a server-resolved active sensor/key pair."""
+        """Sample rejected ingress without allowing public traffic to amplify writes."""
 
         if error_code not in _RUNTIME_SENSOR_AUTH_FAILURE_CODES:
             raise ValueError("runtime sensor authentication error code is unsupported")
+        if error_code == "invalid_signature":
+            # A caller that has not proved key possession cannot author tenant health.
+            return False
         with self._connect() as connection:
             row = connection.execute(
                 """
@@ -6487,6 +6574,10 @@ class PostgresInventoryRepository:
                   AND key.sensor_id = sensor.id
                   AND sensor.lifecycle_state = 'active'
                   AND key.state = 'active'
+                  AND (
+                    sensor.last_auth_failure_at IS NULL
+                    OR sensor.last_auth_failure_at <= now() - interval '1 minute'
+                  )
                 RETURNING sensor.id
                 """,
                 (error_code, sensor_id, key_id),
@@ -6514,6 +6605,30 @@ class PostgresInventoryRepository:
         cleanup_job_ids: list[str] = []
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
+                resolved_tenant_id = tenant_id
+                if resolved_tenant_id is None:
+                    identity = connection.execute(
+                        """
+                        SELECT tenant_id
+                        FROM runtime_sensor
+                        WHERE id = %s::uuid
+                        """,
+                        (sensor_id,),
+                    ).fetchone()
+                    if identity is None:
+                        return None
+                    resolved_tenant_id = str(identity["tenant_id"])
+                locked_tenant = connection.execute(
+                    """
+                    SELECT id
+                    FROM denali_tenant
+                    WHERE id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (resolved_tenant_id,),
+                ).fetchone()
+                if locked_tenant is None:
+                    return None
                 sensor = connection.execute(
                     """
                     SELECT id, tenant_id, epoch
@@ -6636,6 +6751,14 @@ class PostgresInventoryRepository:
                         fingerprint,
                         authority_kind,
                     ),
+                )
+                cleanup_job_ids.extend(
+                    self._expire_runtime_otlp_attempts(
+                        connection,
+                        tenant_id=str(sensor["tenant_id"]),
+                        sensor_id=sensor_id,
+                        key_id=str(active["id"]),
+                    )
                 )
                 intents = connection.execute(
                     """
@@ -6863,7 +6986,7 @@ class PostgresInventoryRepository:
                        sensor.auth_failure_count,
                        sensor.last_auth_failure_at,
                        sensor.last_auth_failure_code,
-                       key.id AS active_key_id, key.key_version,
+                       key.key_version,
                        key.public_key_fingerprint,
                        checkpoint.highest_contiguous_sequence,
                        checkpoint.highest_accepted_sequence,
@@ -7259,6 +7382,16 @@ class PostgresInventoryRepository:
         cleanup_job_ids: list[str] = []
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
+                locked_tenant = connection.execute(
+                    """
+                    SELECT id FROM denali_tenant
+                    WHERE id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (tenant_id,),
+                ).fetchone()
+                if locked_tenant is None:
+                    return None
                 sensor = connection.execute(
                     """
                     SELECT id, lifecycle_state
@@ -7289,6 +7422,13 @@ class PostgresInventoryRepository:
                         """,
                         (tenant_id, sensor_id),
                     )
+                cleanup_job_ids.extend(
+                    self._expire_runtime_otlp_attempts(
+                        connection,
+                        tenant_id=tenant_id,
+                        sensor_id=sensor_id,
+                    )
+                )
                 intents = connection.execute(
                     """
                     UPDATE runtime_evidence_upload_intent
@@ -7331,6 +7471,16 @@ class PostgresInventoryRepository:
         cleanup_job_ids: list[str] = []
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
+                locked_tenant = connection.execute(
+                    """
+                    SELECT id FROM denali_tenant
+                    WHERE id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (tenant_id,),
+                ).fetchone()
+                if locked_tenant is None:
+                    return None
                 sensor = connection.execute(
                     """
                     SELECT id, lifecycle_state
@@ -7369,6 +7519,13 @@ class PostgresInventoryRepository:
                         """,
                         (tenant_id, sensor_id),
                     )
+                cleanup_job_ids.extend(
+                    self._expire_runtime_otlp_attempts(
+                        connection,
+                        tenant_id=tenant_id,
+                        sensor_id=sensor_id,
+                    )
+                )
                 intents = connection.execute(
                     """
                     UPDATE runtime_evidence_upload_intent
@@ -7402,6 +7559,669 @@ class PostgresInventoryRepository:
             "cleanup_job_ids": cleanup_job_ids,
             "retained_receipt_count": int(retained["receipt_count"]),
         }
+
+    def begin_runtime_otlp_ingress_attempt(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        attempt_id: str,
+        signal: str,
+        request_digest: str,
+        request_bytes: int,
+        sequence_start: int,
+        sequence_end: int,
+        lease_expires_at: datetime,
+        expires_at: datetime,
+    ) -> tuple[dict[str, Any], bool]:
+        """Durably admit or replay one signed OTLP request without storing its body."""
+
+        _sha256_hex(request_digest, field="OTLP request digest")
+        _aware_datetime(lease_expires_at, field="OTLP attempt lease expiry")
+        _aware_datetime(expires_at, field="OTLP attempt expiry")
+        now = datetime.now(UTC)
+        if signal not in {"traces", "logs"}:
+            raise ValueError("OTLP signal is unsupported")
+        if type(request_bytes) is not int or not 1 <= request_bytes <= 4 * 1024 * 1024:
+            raise ValueError("OTLP request size is invalid")
+        if (
+            type(sequence_start) is not int
+            or type(sequence_end) is not int
+            or not 1 <= sequence_start <= sequence_end <= 9_223_372_036_854_775_806
+        ):
+            raise ValueError("OTLP request sequence is invalid")
+        if not now < lease_expires_at <= expires_at:
+            raise ValueError("OTLP attempt lease is invalid")
+
+        cleanup_job_ids: list[str] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                identity = connection.execute(
+                    """
+                    SELECT sensor.tenant_id, sensor.epoch
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id
+                     AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+                if identity is None:
+                    raise ValueError("OTLP sensor identity is unavailable")
+                tenant_id = str(identity["tenant_id"])
+                epoch = int(identity["epoch"])
+                tenant = connection.execute(
+                    """
+                    SELECT id
+                    FROM denali_tenant
+                    WHERE id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (tenant_id,),
+                ).fetchone()
+                if tenant is None:
+                    raise ValueError("OTLP sensor identity is unavailable")
+                existing = connection.execute(
+                    """
+                    SELECT attempt.*, job.id AS job_id, job.state AS job_state,
+                           job.attempt_count AS job_attempt_count
+                    FROM runtime_otlp_ingress_attempt attempt
+                    LEFT JOIN runtime_evidence_normalization_job job
+                      ON job.tenant_id = attempt.tenant_id
+                     AND job.receipt_id = attempt.receipt_id
+                    WHERE attempt.tenant_id = %s::uuid
+                      AND attempt.sensor_id = %s::uuid
+                      AND attempt.sensor_epoch = %s
+                      AND attempt.request_digest = %s
+                    FOR UPDATE OF attempt
+                    """,
+                    (tenant_id, sensor_id, epoch, request_digest),
+                ).fetchone()
+                context = connection.execute(
+                    """
+                    SELECT sensor.tenant_id, sensor.epoch, sensor.source_contract,
+                           sensor.lifecycle_state, key.state AS key_state
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id
+                     AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                    FOR UPDATE OF sensor
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+                if (
+                    context is None
+                    or str(context["tenant_id"]) != tenant_id
+                    or int(context["epoch"]) != epoch
+                    or context["source_contract"] != "otlp_genai"
+                    or context["lifecycle_state"] != "active"
+                    or context["key_state"] != "active"
+                ):
+                    raise ValueError("OTLP sensor identity is unavailable")
+                decision_now = connection.execute(
+                    "SELECT clock_timestamp() AS decision_now"
+                ).fetchone()["decision_now"]
+                if existing is not None:
+                    expected = (
+                        key_id,
+                        signal,
+                        request_bytes,
+                        sequence_start,
+                        sequence_end,
+                        "1",
+                        "1",
+                        "denali.otlp_genai.metadata.v1",
+                    )
+                    actual = (
+                        str(existing["key_id"]),
+                        existing["signal"],
+                        int(existing["request_bytes"]),
+                        int(existing["sequence_start"]),
+                        int(existing["sequence_end"]),
+                        existing["requested_schema_version"],
+                        existing["resolved_schema_version"],
+                        existing["profile_schema"],
+                    )
+                    if actual != expected:
+                        return {
+                            "state": "conflict",
+                            "cleanup_job_ids": cleanup_job_ids,
+                        }, False
+                    if existing["state"] in {"accepted", "rejected", "expired"}:
+                        result = dict(existing)
+                        result["cleanup_job_ids"] = cleanup_job_ids
+                        return result, False
+                    if existing["expires_at"] <= decision_now or (
+                        int(existing["attempt_count"]) >= int(existing["max_attempts"])
+                        and existing["lease_expires_at"] <= decision_now
+                    ):
+                        upload_id = existing["upload_intent_id"]
+                        if upload_id is not None:
+                            connection.execute(
+                                """
+                                UPDATE runtime_evidence_upload_intent
+                                SET state = 'expired'
+                                WHERE tenant_id = %s::uuid
+                                  AND id = %s::uuid AND state = 'staging'
+                                """,
+                                (tenant_id, upload_id),
+                            )
+                            cleanup_job_ids.append(
+                                self._queue_runtime_evidence_cleanup(
+                                    connection,
+                                    tenant_id,
+                                    str(upload_id),
+                                    reason="expired",
+                                    delay_seconds=(
+                                        _RUNTIME_OTLP_STALE_CLEANUP_DELAY_SECONDS
+                                    ),
+                                )
+                            )
+                        terminal = connection.execute(
+                            """
+                            UPDATE runtime_otlp_ingress_attempt
+                            SET state = 'expired', rejection_code = 'attempt_expired',
+                                lease_expires_at = NULL,
+                                completed_at = clock_timestamp()
+                            WHERE tenant_id = %s::uuid AND id = %s::uuid
+                            RETURNING *
+                            """,
+                            (tenant_id, existing["id"]),
+                        ).fetchone()
+                        self._record_runtime_otlp_rejection(
+                            connection, tenant_id, sensor_id, "attempt_expired"
+                        )
+                        result = dict(terminal)
+                        result["cleanup_job_ids"] = cleanup_job_ids
+                        return result, False
+                    if existing["lease_expires_at"] > decision_now:
+                        result = dict(existing)
+                        result["cleanup_job_ids"] = cleanup_job_ids
+                        return result, False
+                    if existing["state"] == "staged":
+                        old_upload_id = str(existing["upload_intent_id"])
+                        retired = connection.execute(
+                            """
+                            UPDATE runtime_evidence_upload_intent
+                            SET state = 'expired'
+                            WHERE tenant_id = %s::uuid
+                              AND id = %s::uuid AND state = 'staging'
+                            RETURNING id
+                            """,
+                            (tenant_id, old_upload_id),
+                        ).fetchone()
+                        if retired is None:
+                            raise RuntimeError("stale OTLP projection upload was not active")
+                        cleanup_job_ids.append(
+                            self._queue_runtime_evidence_cleanup(
+                                connection,
+                                tenant_id,
+                                old_upload_id,
+                                reason="expired",
+                                delay_seconds=_RUNTIME_OTLP_STALE_CLEANUP_DELAY_SECONDS,
+                            )
+                        )
+                    reclaim_lease_expires_at = min(
+                        lease_expires_at, existing["expires_at"]
+                    )
+                    if reclaim_lease_expires_at <= decision_now:
+                        raise RuntimeError("expired OTLP attempt was not terminalized")
+                    reclaimed = connection.execute(
+                        """
+                        UPDATE runtime_otlp_ingress_attempt
+                        SET generation = generation + 1,
+                            attempt_count = attempt_count + 1,
+                            state = 'projecting',
+                            upload_intent_id = NULL,
+                            lease_expires_at = %s,
+                            last_retry_at = now()
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                          AND generation = %s
+                          AND state IN ('projecting', 'staged')
+                          AND lease_expires_at <= clock_timestamp()
+                          AND expires_at > clock_timestamp()
+                          AND %s > clock_timestamp()
+                          AND attempt_count < max_attempts
+                        RETURNING *
+                        """,
+                        (
+                            reclaim_lease_expires_at,
+                            tenant_id,
+                            existing["id"],
+                            existing["generation"],
+                            reclaim_lease_expires_at,
+                        ),
+                    ).fetchone()
+                    if reclaimed is None:
+                        terminal = connection.execute(
+                            """
+                            UPDATE runtime_otlp_ingress_attempt
+                            SET state = 'expired', rejection_code = 'attempt_expired',
+                                lease_expires_at = NULL,
+                                completed_at = clock_timestamp()
+                            WHERE tenant_id = %s::uuid AND id = %s::uuid
+                              AND state IN ('projecting', 'staged')
+                              AND expires_at <= clock_timestamp()
+                            RETURNING *
+                            """,
+                            (tenant_id, existing["id"]),
+                        ).fetchone()
+                        if terminal is None:
+                            raise RuntimeError(
+                                "OTLP attempt reclaim lost its durable fence"
+                            )
+                        self._record_runtime_otlp_rejection(
+                            connection, tenant_id, sensor_id, "attempt_expired"
+                        )
+                        result = dict(terminal)
+                        result["cleanup_job_ids"] = cleanup_job_ids
+                        return result, False
+                    result = dict(reclaimed)
+                    result["cleanup_job_ids"] = cleanup_job_ids
+                    result["reclaimed"] = True
+                    return result, False
+
+                if lease_expires_at <= decision_now or expires_at <= decision_now:
+                    raise ValueError("OTLP attempt lease is invalid")
+                active = connection.execute(
+                    """
+                    SELECT
+                      count(*) FILTER (WHERE sensor_id = %s::uuid) AS sensor_active_count,
+                      count(*) AS tenant_active_count
+                    FROM runtime_otlp_ingress_attempt
+                    WHERE tenant_id = %s::uuid
+                      AND state IN ('projecting', 'staged') AND expires_at > now()
+                    """,
+                    (sensor_id, tenant_id),
+                ).fetchone()
+                if (
+                    int(active["sensor_active_count"])
+                    >= _MAX_RUNTIME_OTLP_ACTIVE_ATTEMPTS
+                    or int(active["tenant_active_count"])
+                    >= _MAX_RUNTIME_OTLP_TENANT_ACTIVE_ATTEMPTS
+                ):
+                    self._record_runtime_otlp_rejection(
+                        connection,
+                        tenant_id,
+                        sensor_id,
+                        "capacity_exceeded",
+                        sampled=True,
+                    )
+                    return {
+                        "state": "rejected",
+                        "rejection_code": "capacity_exceeded",
+                        "cleanup_job_ids": cleanup_job_ids,
+                    }, False
+                row = connection.execute(
+                    """
+                    INSERT INTO runtime_otlp_ingress_attempt
+                      (id, tenant_id, sensor_id, key_id, sensor_epoch, signal,
+                       requested_schema_version, resolved_schema_version,
+                       profile_schema, request_digest, request_bytes,
+                       sequence_start, sequence_end, max_attempts,
+                       lease_expires_at, expires_at)
+                    VALUES
+                      (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s,
+                       '1', '1', 'denali.otlp_genai.metadata.v1', %s, %s,
+                       %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        attempt_id,
+                        tenant_id,
+                        sensor_id,
+                        key_id,
+                        epoch,
+                        signal,
+                        request_digest,
+                        request_bytes,
+                        sequence_start,
+                        sequence_end,
+                        _MAX_RUNTIME_OTLP_ATTEMPTS,
+                        lease_expires_at,
+                        expires_at,
+                    ),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("OTLP ingress attempt was not created")
+                result = dict(row)
+                result["cleanup_job_ids"] = cleanup_job_ids
+                return result, True
+
+    def admit_runtime_otlp_request(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        verified_public_key_fingerprint: str,
+        verified_environment: str,
+        verified_sensor_epoch: int,
+        nonce_digest: str,
+        signed_at: datetime,
+        nonce_expires_at: datetime,
+        request_bytes: int,
+    ) -> dict[str, Any]:
+        """Atomically authenticate and rate-account one OTLP wire request."""
+
+        if type(request_bytes) is not int or not 0 <= request_bytes <= 4 * 1024 * 1024:
+            raise ValueError("OTLP request size is invalid")
+        _sha256_hex(nonce_digest, field="runtime sensor nonce digest")
+        _sha256_hex(
+            verified_public_key_fingerprint,
+            field="runtime sensor public key fingerprint",
+        )
+        if not isinstance(verified_environment, str) or not verified_environment:
+            raise ValueError("runtime sensor environment is invalid")
+        if type(verified_sensor_epoch) is not int or verified_sensor_epoch < 1:
+            raise ValueError("runtime sensor epoch is invalid")
+        _aware_datetime(signed_at, field="signed timestamp")
+        _aware_datetime(nonce_expires_at, field="nonce expiry")
+        if nonce_expires_at < signed_at:
+            raise ValueError("runtime sensor nonce expiry precedes its signature")
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                admission = self._admit_runtime_otlp_transport(
+                    connection,
+                    sensor_id=sensor_id,
+                    key_id=key_id,
+                    verified_public_key_fingerprint=verified_public_key_fingerprint,
+                    verified_environment=verified_environment,
+                    verified_sensor_epoch=verified_sensor_epoch,
+                    nonce_digest=nonce_digest,
+                    signed_at=signed_at,
+                    nonce_expires_at=nonce_expires_at,
+                    request_bytes=request_bytes,
+                )
+                return admission
+
+    def discard_runtime_otlp_ingress_attempt(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        attempt_id: str,
+        generation: int,
+    ) -> bool:
+        """Forget a semantically empty admitted request while retaining its rate accounting."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                WITH context AS (
+                  SELECT sensor.tenant_id
+                  FROM runtime_sensor sensor
+                  JOIN runtime_sensor_key key
+                    ON key.tenant_id = sensor.tenant_id
+                   AND key.sensor_id = sensor.id
+                  WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                    AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+                )
+                DELETE FROM runtime_otlp_ingress_attempt attempt
+                USING context
+                WHERE attempt.tenant_id = context.tenant_id
+                  AND attempt.id = %s::uuid
+                  AND attempt.sensor_id = %s::uuid AND attempt.key_id = %s::uuid
+                  AND attempt.generation = %s AND attempt.state = 'projecting'
+                  AND attempt.upload_intent_id IS NULL AND attempt.receipt_id IS NULL
+                RETURNING attempt.id
+                """,
+                (sensor_id, key_id, attempt_id, sensor_id, key_id, generation),
+            ).fetchone()
+        return row is not None
+
+    def stage_runtime_otlp_projection(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        attempt_id: str,
+        generation: int,
+        intent_id: str,
+        expected_bytes: int,
+        batch_digest: str,
+        source_observed_started_at: datetime,
+        source_observed_ended_at: datetime,
+        expires_at: datetime,
+    ) -> tuple[dict[str, Any], bool]:
+        """Bind one deterministic sanitized ZIP to a generation-fenced OTLP attempt."""
+
+        _sha256_hex(batch_digest, field="OTLP projection digest")
+        _aware_datetime(source_observed_started_at, field="OTLP observation start")
+        _aware_datetime(source_observed_ended_at, field="OTLP observation end")
+        _aware_datetime(expires_at, field="OTLP upload expiry")
+        if type(expected_bytes) is not int or not 1 <= expected_bytes <= 262_144_000:
+            raise ValueError("OTLP projection size is invalid")
+        if source_observed_ended_at < source_observed_started_at:
+            raise ValueError("OTLP observation interval is reversed")
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                context = connection.execute(
+                    """
+                    SELECT sensor.tenant_id
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id
+                     AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+                if context is None:
+                    raise ValueError("OTLP sensor identity is unavailable")
+                attempt = connection.execute(
+                    """
+                    SELECT attempt.*, sensor.lifecycle_state,
+                           sensor.epoch AS current_epoch, key.state AS key_state
+                    FROM runtime_otlp_ingress_attempt attempt
+                    JOIN runtime_sensor sensor
+                      ON sensor.tenant_id = attempt.tenant_id
+                     AND sensor.id = attempt.sensor_id
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = attempt.tenant_id
+                     AND key.sensor_id = attempt.sensor_id
+                     AND key.id = attempt.key_id
+                    WHERE attempt.tenant_id = %s::uuid
+                      AND attempt.id = %s::uuid
+                      AND attempt.sensor_id = %s::uuid
+                      AND attempt.key_id = %s::uuid
+                    FOR UPDATE OF attempt, sensor
+                    """,
+                    (context["tenant_id"], attempt_id, sensor_id, key_id),
+                ).fetchone()
+                if (
+                    attempt is None
+                    or attempt["lifecycle_state"] != "active"
+                    or attempt["key_state"] != "active"
+                    or int(attempt["sensor_epoch"]) != int(attempt["current_epoch"])
+                    or int(attempt["generation"]) != generation
+                    or attempt["expires_at"] != expires_at
+                    or attempt["expires_at"] <= datetime.now(UTC)
+                    or attempt["lease_expires_at"] <= datetime.now(UTC)
+                ):
+                    raise ValueError("OTLP ingress attempt is unavailable")
+                if attempt["state"] == "staged":
+                    existing = connection.execute(
+                        """
+                        SELECT * FROM runtime_evidence_upload_intent
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                        """,
+                        (attempt["tenant_id"], attempt["upload_intent_id"]),
+                    ).fetchone()
+                    if existing is None:
+                        raise RuntimeError("staged OTLP projection upload is missing")
+                    expected = (
+                        expected_bytes,
+                        batch_digest,
+                        source_observed_started_at,
+                        source_observed_ended_at,
+                    )
+                    actual = (
+                        int(existing["expected_bytes"]),
+                        existing["batch_digest"],
+                        existing["source_observed_started_at"],
+                        existing["source_observed_ended_at"],
+                    )
+                    if actual != expected:
+                        raise ValueError("OTLP retry projection differs from staged evidence")
+                    return dict(existing), False
+                if attempt["state"] != "projecting":
+                    raise ValueError("OTLP ingress attempt is not projectable")
+                object_key = _runtime_evidence_object_key(
+                    str(attempt["tenant_id"]),
+                    sensor_id,
+                    int(attempt["sensor_epoch"]),
+                    intent_id,
+                    "application/zip",
+                )
+                row = connection.execute(
+                    """
+                    INSERT INTO runtime_evidence_upload_intent
+                      (id, tenant_id, sensor_id, key_id, sensor_epoch,
+                       source_contract, requested_schema_version,
+                       resolved_schema_version, transport_kind, content_type,
+                       object_key, expected_bytes, batch_digest,
+                       sequence_start, sequence_end,
+                       source_observed_started_at, source_observed_ended_at,
+                       expires_at)
+                    VALUES
+                      (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s,
+                       'otlp_genai', '1', '1', 'server_projection',
+                       'application/zip', %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        intent_id,
+                        attempt["tenant_id"],
+                        sensor_id,
+                        key_id,
+                        attempt["sensor_epoch"],
+                        object_key,
+                        expected_bytes,
+                        batch_digest,
+                        attempt["sequence_start"],
+                        attempt["sequence_end"],
+                        source_observed_started_at,
+                        source_observed_ended_at,
+                        expires_at,
+                    ),
+                ).fetchone()
+                changed = connection.execute(
+                    """
+                    UPDATE runtime_otlp_ingress_attempt
+                    SET state = 'staged', upload_intent_id = %s::uuid
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid AND generation = %s
+                      AND state = 'projecting'
+                    RETURNING id
+                    """,
+                    (intent_id, attempt["tenant_id"], attempt_id, generation),
+                ).fetchone()
+                if row is None or changed is None:
+                    raise RuntimeError("OTLP projection staging lost its durable fence")
+                return dict(row), True
+
+    def reject_runtime_otlp_ingress_attempt(
+        self,
+        *,
+        sensor_id: str,
+        key_id: str,
+        attempt_id: str,
+        generation: int,
+        rejection_code: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Terminalize one exact receiver attempt with a bounded non-echoing code."""
+
+        allowed = {
+            "capacity_exceeded",
+            "attempt_expired",
+            "invalid_payload",
+            "profile_rejected",
+            "rate_limited",
+            "request_too_large",
+            "unsupported_scope_schema",
+            "unsupported_signal",
+        }
+        if rejection_code not in allowed:
+            raise ValueError("OTLP rejection code is invalid")
+        cleanup_job_id: str | None = None
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                context = connection.execute(
+                    """
+                    SELECT sensor.tenant_id
+                    FROM runtime_sensor sensor
+                    JOIN runtime_sensor_key key
+                      ON key.tenant_id = sensor.tenant_id
+                     AND key.sensor_id = sensor.id
+                    WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+                    """,
+                    (sensor_id, key_id),
+                ).fetchone()
+                if context is None:
+                    raise ValueError("OTLP sensor identity is unavailable")
+                attempt = connection.execute(
+                    """
+                    SELECT * FROM runtime_otlp_ingress_attempt
+                    WHERE tenant_id = %s::uuid
+                      AND id = %s::uuid AND sensor_id = %s::uuid
+                      AND key_id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (context["tenant_id"], attempt_id, sensor_id, key_id),
+                ).fetchone()
+                if attempt is None:
+                    raise ValueError("OTLP ingress attempt is unavailable")
+                if attempt["state"] in {"rejected", "expired"}:
+                    return dict(attempt), False
+                if (
+                    attempt["state"] == "accepted"
+                    or int(attempt["generation"]) != generation
+                    or attempt["lease_expires_at"] <= datetime.now(UTC)
+                ):
+                    raise ValueError("OTLP ingress attempt is unavailable")
+                upload_id = attempt["upload_intent_id"]
+                if upload_id is not None:
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_upload_intent
+                        SET state = 'rejected', rejected_at = now(),
+                            rejection_code = 'storage_metadata_invalid'
+                        WHERE tenant_id = %s::uuid
+                          AND id = %s::uuid AND state = 'staging'
+                        """,
+                        (attempt["tenant_id"], upload_id),
+                    )
+                    cleanup_job_id = self._queue_runtime_evidence_cleanup(
+                        connection,
+                        str(attempt["tenant_id"]),
+                        str(upload_id),
+                        reason="rejected",
+                        delay_seconds=_RUNTIME_OTLP_STALE_CLEANUP_DELAY_SECONDS,
+                    )
+                terminal = connection.execute(
+                    """
+                    UPDATE runtime_otlp_ingress_attempt
+                    SET state = 'rejected', rejection_code = %s,
+                        lease_expires_at = NULL, completed_at = now()
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid AND generation = %s
+                      AND state IN ('projecting', 'staged')
+                      AND lease_expires_at > now()
+                    RETURNING *
+                    """,
+                    (rejection_code, attempt["tenant_id"], attempt_id, generation),
+                ).fetchone()
+                if terminal is None:
+                    raise RuntimeError("OTLP rejection lost its durable fence")
+                self._record_runtime_otlp_rejection(
+                    connection,
+                    str(attempt["tenant_id"]),
+                    sensor_id,
+                    rejection_code,
+                )
+                result = dict(terminal)
+                result["cleanup_job_id"] = cleanup_job_id
+                return result, True
 
     def create_runtime_evidence_upload_intent(
         self,
@@ -7662,6 +8482,9 @@ class PostgresInventoryRepository:
         job_id: str,
         storage_observed_bytes: int,
         storage_observed_digest: str,
+        otlp_attempt_id: str | None = None,
+        otlp_generation: int | None = None,
+        otlp_projection: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Commit an immutable receipt and durable job after object checksum verification."""
 
@@ -7671,8 +8494,67 @@ class PostgresInventoryRepository:
             or not 0 <= storage_observed_bytes <= 262_144_000
         ):
             raise ValueError("storage-observed runtime evidence size is invalid")
+        supplied_otlp_fields = sum(
+            value is not None
+            for value in (otlp_attempt_id, otlp_generation, otlp_projection)
+        )
+        if supplied_otlp_fields not in {0, 3}:
+            raise ValueError("OTLP acceptance provenance is incomplete")
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
+                identity = connection.execute(
+                    """
+                    SELECT tenant_id, source_contract
+                    FROM runtime_evidence_upload_intent
+                    WHERE id = %s::uuid AND sensor_id = %s::uuid
+                      AND key_id = %s::uuid
+                    """,
+                    (intent_id, sensor_id, key_id),
+                ).fetchone()
+                if identity is None:
+                    raise ValueError("runtime evidence upload is unavailable")
+                identity_is_otlp = identity["source_contract"] == "otlp_genai"
+                if identity_is_otlp != (supplied_otlp_fields == 3):
+                    raise ValueError(
+                        "runtime evidence acceptance path conflicts with its source"
+                    )
+                if identity_is_otlp:
+                    locked_tenant = connection.execute(
+                        """
+                        SELECT id FROM denali_tenant
+                        WHERE id = %s::uuid
+                        FOR UPDATE
+                        """,
+                        (identity["tenant_id"],),
+                    ).fetchone()
+                    if locked_tenant is None:
+                        raise ValueError("runtime evidence upload is unavailable")
+                otlp_attempt = None
+                if identity_is_otlp:
+                    if type(otlp_generation) is not int or otlp_generation < 1:
+                        raise ValueError("OTLP acceptance generation is invalid")
+                    # OTLP transitions lock attempt before upload everywhere. Expiry,
+                    # rejection and acceptance therefore cannot form a lock cycle.
+                    otlp_attempt = connection.execute(
+                        """
+                        SELECT * FROM runtime_otlp_ingress_attempt
+                        WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                          AND key_id = %s::uuid AND id = %s::uuid
+                          AND generation = %s
+                          AND upload_intent_id = %s::uuid
+                        FOR UPDATE
+                        """,
+                        (
+                            identity["tenant_id"],
+                            sensor_id,
+                            key_id,
+                            otlp_attempt_id,
+                            otlp_generation,
+                            intent_id,
+                        ),
+                    ).fetchone()
+                    if otlp_attempt is None:
+                        raise ValueError("OTLP ingress attempt is unavailable")
                 intent = connection.execute(
                     """
                     SELECT intent.*, sensor.lifecycle_state, sensor.epoch AS current_epoch,
@@ -7683,11 +8565,12 @@ class PostgresInventoryRepository:
                     JOIN runtime_sensor_key key
                       ON key.tenant_id = intent.tenant_id
                      AND key.sensor_id = intent.sensor_id AND key.id = intent.key_id
-                    WHERE intent.id = %s::uuid AND intent.sensor_id = %s::uuid
+                    WHERE intent.tenant_id = %s::uuid
+                      AND intent.id = %s::uuid AND intent.sensor_id = %s::uuid
                       AND intent.key_id = %s::uuid
                     FOR UPDATE OF intent, sensor
                     """,
-                    (intent_id, sensor_id, key_id),
+                    (identity["tenant_id"], intent_id, sensor_id, key_id),
                 ).fetchone()
                 if (
                     intent is None
@@ -7696,7 +8579,30 @@ class PostgresInventoryRepository:
                     or int(intent["sensor_epoch"]) != int(intent["current_epoch"])
                 ):
                     raise ValueError("runtime evidence upload is unavailable")
+                is_otlp = intent["source_contract"] == "otlp_genai"
+                if is_otlp != identity_is_otlp:
+                    raise RuntimeError("runtime evidence upload identity changed while locking")
+                if is_otlp:
+                    if (
+                        int(otlp_attempt["sequence_start"])
+                        != int(intent["sequence_start"])
+                        or int(otlp_attempt["sequence_end"])
+                        != int(intent["sequence_end"])
+                        or otlp_attempt["expires_at"] != intent["expires_at"]
+                    ):
+                        raise RuntimeError(
+                            "OTLP ingress attempt does not match its projected upload"
+                        )
                 if intent["state"] == "accepted":
+                    if (
+                        is_otlp
+                        and (
+                            otlp_attempt["state"] != "accepted"
+                            or otlp_attempt["receipt_id"]
+                            != intent["accepted_receipt_id"]
+                        )
+                    ):
+                        raise RuntimeError("accepted OTLP provenance is incomplete")
                     if (
                         int(intent["storage_observed_bytes"]) != storage_observed_bytes
                         or intent["storage_observed_digest"] != storage_observed_digest
@@ -7738,10 +8644,17 @@ class PostgresInventoryRepository:
                     return dict(existing), False
                 if intent["state"] != "staging" or intent["expires_at"] <= datetime.now(UTC):
                     raise ValueError("runtime evidence upload is no longer active")
+                if is_otlp and (
+                    otlp_attempt["state"] != "staged"
+                    or otlp_attempt["lease_expires_at"] <= datetime.now(UTC)
+                ):
+                    raise ValueError("OTLP ingress attempt is no longer active")
                 if (
                     int(intent["expected_bytes"]) != storage_observed_bytes
                     or intent["batch_digest"] != storage_observed_digest
                 ):
+                    if is_otlp:
+                        raise ValueError("OTLP projection storage proof differs")
                     connection.execute(
                         """
                         UPDATE runtime_evidence_upload_intent
@@ -7750,9 +8663,15 @@ class PostgresInventoryRepository:
                             storage_observed_bytes = %s,
                             storage_observed_digest = %s,
                             storage_checked_at = now()
-                        WHERE id = %s::uuid AND state = 'staging'
+                        WHERE tenant_id = %s::uuid
+                          AND id = %s::uuid AND state = 'staging'
                         """,
-                        (storage_observed_bytes, storage_observed_digest, intent_id),
+                        (
+                            storage_observed_bytes,
+                            storage_observed_digest,
+                            intent["tenant_id"],
+                            intent_id,
+                        ),
                     )
                     cleanup_job_id = self._queue_runtime_evidence_cleanup(
                         connection,
@@ -7772,6 +8691,7 @@ class PostgresInventoryRepository:
                     FROM runtime_evidence_receipt
                     WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
                       AND sensor_epoch = %s AND batch_digest = %s
+                      AND %s <> 'otlp_genai'
                     FOR SHARE
                     """,
                     (
@@ -7779,6 +8699,7 @@ class PostgresInventoryRepository:
                         sensor_id,
                         intent["sensor_epoch"],
                         intent["batch_digest"],
+                        intent["source_contract"],
                     ),
                 ).fetchone()
                 metadata_fields = (
@@ -7803,9 +8724,15 @@ class PostgresInventoryRepository:
                                 storage_observed_bytes = %s,
                                 storage_observed_digest = %s,
                                 storage_checked_at = now()
-                            WHERE id = %s::uuid AND state = 'staging'
+                            WHERE tenant_id = %s::uuid
+                              AND id = %s::uuid AND state = 'staging'
                             """,
-                            (storage_observed_bytes, storage_observed_digest, intent_id),
+                            (
+                                storage_observed_bytes,
+                                storage_observed_digest,
+                                intent["tenant_id"],
+                                intent_id,
+                            ),
                         )
                         connection.execute(
                             """
@@ -7854,12 +8781,14 @@ class PostgresInventoryRepository:
                             storage_observed_bytes = %s,
                             storage_observed_digest = %s,
                             storage_checked_at = now()
-                        WHERE id = %s::uuid AND state = 'staging'
+                        WHERE tenant_id = %s::uuid
+                          AND id = %s::uuid AND state = 'staging'
                         """,
                         (
                             duplicate["id"],
                             storage_observed_bytes,
                             storage_observed_digest,
+                            intent["tenant_id"],
                             intent_id,
                         ),
                     )
@@ -7994,7 +8923,11 @@ class PostgresInventoryRepository:
                     FROM runtime_evidence_receipt
                     WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
                       AND sensor_epoch = %s AND id <> %s::uuid
-                      AND (receipt_kind = 'loss' OR batch_digest <> %s)
+                      AND (
+                        receipt_kind = 'loss'
+                        OR %s = 'otlp_genai'
+                        OR batch_digest <> %s
+                      )
                       AND sequence_start <= %s AND sequence_end >= %s
                     ORDER BY server_received_at, id
                     """,
@@ -8003,6 +8936,7 @@ class PostgresInventoryRepository:
                         sensor_id,
                         intent["sensor_epoch"],
                         receipt_id,
+                        intent["source_contract"],
                         intent["batch_digest"],
                         intent["sequence_end"],
                         intent["sequence_start"],
@@ -8124,6 +9058,50 @@ class PostgresInventoryRepository:
                     """,
                     (job_id, intent["tenant_id"], receipt_id),
                 ).fetchone()
+                if is_otlp:
+                    projection = otlp_projection or {}
+                    if (
+                        projection.get("profile_schema")
+                        != "denali.otlp_genai.metadata.v1"
+                        or projection.get("signal") != otlp_attempt["signal"]
+                    ):
+                        raise ValueError("OTLP projection summary conflicts with its attempt")
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_evidence_otlp_projection
+                          (tenant_id, receipt_id, sensor_id, sensor_epoch,
+                           profile_schema, signal, record_count,
+                           resource_group_count, scope_group_count,
+                           otel_genai_record_count, openinference_record_count,
+                           redacted_attribute_count, redacted_families,
+                           unmapped_attribute_count,
+                           upstream_dropped_attributes_count,
+                           upstream_dropped_events_count,
+                           upstream_dropped_links_count)
+                        VALUES
+                          (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s,
+                           %s, %s, %s, %s, %s, %s::text[], %s, %s, %s, %s)
+                        """,
+                        (
+                            intent["tenant_id"],
+                            receipt_id,
+                            sensor_id,
+                            intent["sensor_epoch"],
+                            projection.get("profile_schema"),
+                            projection.get("signal"),
+                            projection.get("record_count"),
+                            projection.get("resource_group_count"),
+                            projection.get("scope_group_count"),
+                            projection.get("otel_genai_record_count"),
+                            projection.get("openinference_record_count"),
+                            projection.get("redacted_attribute_count"),
+                            projection.get("redacted_families"),
+                            projection.get("unmapped_attribute_count"),
+                            projection.get("upstream_dropped_attributes_count"),
+                            projection.get("upstream_dropped_events_count"),
+                            projection.get("upstream_dropped_links_count"),
+                        ),
+                    )
                 connection.execute(
                     """
                     UPDATE runtime_evidence_upload_intent
@@ -8132,15 +9110,40 @@ class PostgresInventoryRepository:
                         storage_observed_bytes = %s,
                         storage_observed_digest = %s,
                         storage_checked_at = now()
-                    WHERE id = %s::uuid AND state = 'staging'
+                    WHERE tenant_id = %s::uuid
+                      AND id = %s::uuid AND state = 'staging'
                     """,
                     (
                         receipt_id,
                         storage_observed_bytes,
                         storage_observed_digest,
+                        intent["tenant_id"],
                         intent_id,
                     ),
                 )
+                if is_otlp:
+                    accepted_attempt = connection.execute(
+                        """
+                        UPDATE runtime_otlp_ingress_attempt
+                        SET state = 'accepted', receipt_id = %s::uuid,
+                            lease_expires_at = NULL, completed_at = now()
+                        WHERE tenant_id = %s::uuid
+                          AND id = %s::uuid AND generation = %s
+                          AND state = 'staged'
+                          AND upload_intent_id = %s::uuid
+                          AND lease_expires_at > now()
+                        RETURNING id
+                        """,
+                        (
+                            receipt_id,
+                            intent["tenant_id"],
+                            otlp_attempt_id,
+                            otlp_generation,
+                            intent_id,
+                        ),
+                    ).fetchone()
+                    if accepted_attempt is None:
+                        raise RuntimeError("OTLP acceptance lost its durable fence")
                 self._record_runtime_sensor_rate_acceptance(
                     connection,
                     str(intent["tenant_id"]),
@@ -8162,6 +9165,9 @@ class PostgresInventoryRepository:
                     "contradiction": bool(conflicts),
                     "highest_contiguous_sequence": new_contiguous,
                 }
+                if is_otlp:
+                    result["otlp_attempt_id"] = otlp_attempt_id
+                    result["otlp_generation"] = otlp_generation
         return result, True
 
     @staticmethod
@@ -8313,16 +9319,22 @@ class PostgresInventoryRepository:
         intent_id: str,
         *,
         reason: str,
+        delay_seconds: int = 0,
     ) -> str:
+        if type(delay_seconds) is not int or not 0 <= delay_seconds <= 3600:
+            raise ValueError("runtime evidence cleanup delay is invalid")
         row = connection.execute(
             """
             INSERT INTO runtime_evidence_object_cleanup_job
-              (tenant_id, upload_intent_id, cleanup_reason)
-            VALUES (%s::uuid, %s::uuid, %s)
+              (tenant_id, upload_intent_id, cleanup_reason, available_at)
+            VALUES (
+              %s::uuid, %s::uuid, %s,
+              now() + make_interval(secs => %s)
+            )
             ON CONFLICT (tenant_id, upload_intent_id) DO NOTHING
             RETURNING id
             """,
-            (tenant_id, intent_id, reason),
+            (tenant_id, intent_id, reason, delay_seconds),
         ).fetchone()
         if row is None:
             row = connection.execute(
@@ -8335,6 +9347,81 @@ class PostgresInventoryRepository:
         if row is None:
             raise RuntimeError("runtime evidence cleanup job was not created")
         return str(row["id"])
+
+    def _expire_runtime_otlp_attempts(
+        self,
+        connection: psycopg.Connection[Any],
+        *,
+        tenant_id: str,
+        sensor_id: str,
+        key_id: str | None = None,
+        only_due: bool = False,
+        limit: int | None = None,
+    ) -> list[str]:
+        predicates = [
+            "tenant_id = %s::uuid",
+            "sensor_id = %s::uuid",
+            "state IN ('projecting', 'staged')",
+        ]
+        parameters: list[Any] = [tenant_id, sensor_id]
+        if key_id is not None:
+            predicates.append("key_id = %s::uuid")
+            parameters.append(key_id)
+        if only_due:
+            predicates.append("expires_at <= now()")
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = "LIMIT %s"
+            parameters.append(limit)
+        attempts = connection.execute(
+            f"""
+            SELECT id, upload_intent_id
+            FROM runtime_otlp_ingress_attempt
+            WHERE {' AND '.join(predicates)}
+            ORDER BY expires_at, id
+            FOR UPDATE SKIP LOCKED
+            {limit_sql}
+            """,
+            tuple(parameters),
+        ).fetchall()
+        cleanup_job_ids: list[str] = []
+        for attempt in attempts:
+            upload_id = attempt["upload_intent_id"]
+            if upload_id is not None:
+                connection.execute(
+                    """
+                    UPDATE runtime_evidence_upload_intent
+                    SET state = 'expired'
+                    WHERE tenant_id = %s::uuid
+                      AND id = %s::uuid AND state = 'staging'
+                    """,
+                    (tenant_id, upload_id),
+                )
+                cleanup_job_ids.append(
+                    self._queue_runtime_evidence_cleanup(
+                        connection,
+                        tenant_id,
+                        str(upload_id),
+                        reason="expired",
+                        delay_seconds=_RUNTIME_OTLP_STALE_CLEANUP_DELAY_SECONDS,
+                    )
+                )
+            terminal = connection.execute(
+                """
+                UPDATE runtime_otlp_ingress_attempt
+                SET state = 'expired', rejection_code = 'attempt_expired',
+                    lease_expires_at = NULL, completed_at = now()
+                WHERE tenant_id = %s::uuid AND id = %s::uuid
+                  AND state IN ('projecting', 'staged')
+                RETURNING id
+                """,
+                (tenant_id, attempt["id"]),
+            ).fetchone()
+            if terminal is not None:
+                self._record_runtime_otlp_rejection(
+                    connection, tenant_id, sensor_id, "attempt_expired"
+                )
+        return cleanup_job_ids
 
     @staticmethod
     def _consume_runtime_sensor_initiation_rate(
@@ -8362,6 +9449,373 @@ class PostgresInventoryRepository:
         ).fetchone()
         if row is None:
             raise ValueError("runtime evidence initiation rate is exceeded")
+
+    @staticmethod
+    def _admit_runtime_otlp_transport(
+        connection: psycopg.Connection[Any],
+        *,
+        sensor_id: str,
+        key_id: str,
+        verified_public_key_fingerprint: str,
+        verified_environment: str,
+        verified_sensor_epoch: int,
+        nonce_digest: str,
+        signed_at: datetime,
+        nonce_expires_at: datetime,
+        request_bytes: int,
+    ) -> dict[str, Any]:
+        """Serialize OTLP identity, nonce, and tenant rate admission."""
+
+        identity = connection.execute(
+            """
+            SELECT sensor.tenant_id
+            FROM runtime_sensor sensor
+            JOIN runtime_sensor_key key
+              ON key.tenant_id = sensor.tenant_id
+             AND key.sensor_id = sensor.id
+            WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+            """,
+            (sensor_id, key_id),
+        ).fetchone()
+        if identity is None:
+            return {"state": "authentication_failed"}
+        tenant_id = str(identity["tenant_id"])
+        tenant = connection.execute(
+            """
+            SELECT id
+            FROM denali_tenant
+            WHERE id = %s::uuid
+            FOR UPDATE
+            """,
+            (tenant_id,),
+        ).fetchone()
+        if tenant is None:
+            return {"state": "authentication_failed"}
+        context = connection.execute(
+            """
+            SELECT sensor.tenant_id, sensor.epoch
+            FROM runtime_sensor sensor
+            JOIN runtime_sensor_key key
+              ON key.tenant_id = sensor.tenant_id
+             AND key.sensor_id = sensor.id
+            WHERE sensor.id = %s::uuid AND key.id = %s::uuid
+              AND sensor.source_contract = 'otlp_genai'
+              AND sensor.lifecycle_state = 'active' AND key.state = 'active'
+              AND key.public_key_fingerprint = %s
+              AND sensor.environment = %s
+              AND sensor.epoch = %s
+              AND %s <= %s + make_interval(secs => 600)
+            FOR UPDATE OF sensor
+            """,
+            (
+                sensor_id,
+                key_id,
+                verified_public_key_fingerprint,
+                verified_environment,
+                verified_sensor_epoch,
+                nonce_expires_at,
+                signed_at,
+            ),
+        ).fetchone()
+        if context is None or str(context["tenant_id"]) != tenant_id:
+            return {"state": "authentication_failed"}
+        replay = connection.execute(
+            """
+            SELECT 1
+            FROM runtime_sensor_nonce
+            WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+              AND key_id = %s::uuid AND nonce_digest = %s
+            """,
+            (tenant_id, sensor_id, key_id, nonce_digest),
+        ).fetchone()
+        if replay is not None:
+            return {"state": "authentication_failed"}
+        precheck_now = connection.execute(
+            "SELECT clock_timestamp() AS decision_now"
+        ).fetchone()["decision_now"]
+        if not PostgresInventoryRepository._runtime_otlp_auth_time_is_valid(
+            decision_now=precheck_now,
+            signed_at=signed_at,
+            nonce_expires_at=nonce_expires_at,
+        ):
+            return {"state": "authentication_failed"}
+        if PostgresInventoryRepository._runtime_otlp_tenant_rate_is_saturated(
+            connection,
+            tenant_id,
+            sensor_id,
+            request_bytes=request_bytes,
+            decision_now=precheck_now,
+        ):
+            PostgresInventoryRepository._record_runtime_otlp_rejection(
+                connection,
+                tenant_id,
+                sensor_id,
+                "rate_limited",
+                sampled=True,
+            )
+            return {"state": "rate_limited"}
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (_RUNTIME_OTLP_DEPLOYMENT_ADMISSION_LOCK,),
+        )
+        decision_now = connection.execute(
+            "SELECT clock_timestamp() AS decision_now"
+        ).fetchone()["decision_now"]
+        if not PostgresInventoryRepository._runtime_otlp_auth_time_is_valid(
+            decision_now=decision_now,
+            signed_at=signed_at,
+            nonce_expires_at=nonce_expires_at,
+        ):
+            return {"state": "authentication_failed"}
+        if PostgresInventoryRepository._runtime_otlp_tenant_rate_is_saturated(
+            connection,
+            tenant_id,
+            sensor_id,
+            request_bytes=request_bytes,
+            decision_now=decision_now,
+        ):
+            PostgresInventoryRepository._record_runtime_otlp_rejection(
+                connection,
+                tenant_id,
+                sensor_id,
+                "rate_limited",
+                sampled=True,
+            )
+            return {"state": "rate_limited"}
+        if PostgresInventoryRepository._runtime_otlp_deployment_rate_is_saturated(
+            connection,
+            request_bytes=request_bytes,
+            decision_now=decision_now,
+        ):
+            PostgresInventoryRepository._record_runtime_otlp_rejection(
+                connection,
+                tenant_id,
+                sensor_id,
+                "rate_limited",
+                sampled=True,
+            )
+            return {"state": "rate_limited"}
+        inserted = connection.execute(
+            """
+            INSERT INTO runtime_sensor_nonce
+              (tenant_id, sensor_id, key_id, nonce_digest, signed_at, expires_at)
+            VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s)
+            ON CONFLICT DO NOTHING
+            RETURNING nonce_digest
+            """,
+            (
+                tenant_id,
+                sensor_id,
+                key_id,
+                nonce_digest,
+                signed_at,
+                nonce_expires_at,
+            ),
+        ).fetchone()
+        if inserted is None:
+            return {"state": "authentication_failed"}
+        admitted = PostgresInventoryRepository._consume_runtime_otlp_rate(
+            connection,
+            tenant_id,
+            sensor_id,
+            request_bytes=request_bytes,
+            decision_now=decision_now,
+        )
+        if not admitted:
+            connection.execute(
+                """
+                DELETE FROM runtime_sensor_nonce
+                WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                  AND key_id = %s::uuid AND nonce_digest = %s
+                """,
+                (tenant_id, sensor_id, key_id, nonce_digest),
+            )
+            PostgresInventoryRepository._record_runtime_otlp_rejection(
+                connection,
+                tenant_id,
+                sensor_id,
+                "rate_limited",
+                sampled=True,
+            )
+            return {"state": "rate_limited"}
+        return {
+            "state": "admitted",
+            "tenant_id": tenant_id,
+            "epoch": int(context["epoch"]),
+        }
+
+    @staticmethod
+    def _runtime_otlp_auth_time_is_valid(
+        *,
+        decision_now: datetime,
+        signed_at: datetime,
+        nonce_expires_at: datetime,
+    ) -> bool:
+        return bool(
+            decision_now - timedelta(seconds=300)
+            <= signed_at
+            <= decision_now + timedelta(seconds=300)
+            and nonce_expires_at > decision_now
+            and nonce_expires_at <= signed_at + timedelta(seconds=600)
+        )
+
+    @staticmethod
+    def _consume_runtime_otlp_rate(
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        sensor_id: str,
+        *,
+        request_bytes: int,
+        decision_now: datetime,
+    ) -> bool:
+        row = connection.execute(
+            """
+            WITH charged AS (
+              INSERT INTO runtime_sensor_rate_window
+                (tenant_id, sensor_id, window_started_at,
+                 otlp_request_count, otlp_request_bytes)
+              VALUES (
+                %s::uuid, %s::uuid,
+                date_bin(
+                  '1 minute', %s, timestamptz '2000-01-01 00:00:00+00'
+                ),
+                1, %s
+              )
+              ON CONFLICT (tenant_id, sensor_id, window_started_at)
+              DO UPDATE SET otlp_request_count =
+                                runtime_sensor_rate_window.otlp_request_count + 1,
+                            otlp_request_bytes =
+                                runtime_sensor_rate_window.otlp_request_bytes
+                                + EXCLUDED.otlp_request_bytes,
+                            updated_at = %s
+              RETURNING window_started_at, otlp_request_count, otlp_request_bytes
+            ), tenant_total AS (
+              SELECT COALESCE(sum(rate.otlp_request_count), 0) AS request_count,
+                     COALESCE(sum(rate.otlp_request_bytes), 0) AS request_bytes
+              FROM runtime_sensor_rate_window rate
+              JOIN charged ON charged.window_started_at = rate.window_started_at
+              WHERE rate.tenant_id = %s::uuid
+            ), deployment_total AS (
+              SELECT COALESCE(sum(rate.otlp_request_count), 0) AS request_count,
+                     COALESCE(sum(rate.otlp_request_bytes), 0) AS request_bytes
+              FROM runtime_sensor_rate_window rate
+              JOIN charged ON charged.window_started_at = rate.window_started_at
+            )
+            SELECT charged.otlp_request_count <= %s
+                     AND charged.otlp_request_bytes <= %s
+                     AND tenant_total.request_count <= %s
+                     AND tenant_total.request_bytes <= %s
+                     AND deployment_total.request_count <= %s
+                     AND deployment_total.request_bytes <= %s AS admitted
+            FROM charged CROSS JOIN tenant_total CROSS JOIN deployment_total
+            """,
+            (
+                tenant_id,
+                sensor_id,
+                decision_now,
+                request_bytes,
+                decision_now,
+                tenant_id,
+                _MAX_RUNTIME_OTLP_REQUESTS_PER_MINUTE,
+                _MAX_RUNTIME_OTLP_REQUEST_BYTES_PER_MINUTE,
+                _MAX_RUNTIME_OTLP_TENANT_REQUESTS_PER_MINUTE,
+                _MAX_RUNTIME_OTLP_TENANT_REQUEST_BYTES_PER_MINUTE,
+                _MAX_RUNTIME_OTLP_DEPLOYMENT_REQUESTS_PER_MINUTE,
+                _MAX_RUNTIME_OTLP_DEPLOYMENT_REQUEST_BYTES_PER_MINUTE,
+            ),
+        ).fetchone()
+        return bool(row["admitted"])
+
+    @staticmethod
+    def _runtime_otlp_tenant_rate_is_saturated(
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        sensor_id: str,
+        *,
+        request_bytes: int,
+        decision_now: datetime,
+    ) -> bool:
+        row = connection.execute(
+            """
+            SELECT
+              COALESCE(sum(otlp_request_count), 0) AS tenant_request_count,
+              COALESCE(sum(otlp_request_bytes), 0) AS tenant_request_bytes,
+              COALESCE(
+                max(otlp_request_count) FILTER (WHERE sensor_id = %s::uuid), 0
+              ) AS sensor_request_count,
+              COALESCE(
+                max(otlp_request_bytes) FILTER (WHERE sensor_id = %s::uuid), 0
+              ) AS sensor_request_bytes
+            FROM runtime_sensor_rate_window
+            WHERE tenant_id = %s::uuid
+              AND window_started_at = date_bin(
+                '1 minute', %s, timestamptz '2000-01-01 00:00:00+00'
+              )
+            """,
+            (sensor_id, sensor_id, tenant_id, decision_now),
+        ).fetchone()
+        return bool(
+            int(row["sensor_request_count"]) + 1
+            > _MAX_RUNTIME_OTLP_REQUESTS_PER_MINUTE
+            or int(row["sensor_request_bytes"]) + request_bytes
+            > _MAX_RUNTIME_OTLP_REQUEST_BYTES_PER_MINUTE
+            or int(row["tenant_request_count"]) + 1
+            > _MAX_RUNTIME_OTLP_TENANT_REQUESTS_PER_MINUTE
+            or int(row["tenant_request_bytes"]) + request_bytes
+            > _MAX_RUNTIME_OTLP_TENANT_REQUEST_BYTES_PER_MINUTE
+        )
+
+    @staticmethod
+    def _runtime_otlp_deployment_rate_is_saturated(
+        connection: psycopg.Connection[Any], *, request_bytes: int, decision_now: datetime
+    ) -> bool:
+        row = connection.execute(
+            """
+            SELECT COALESCE(sum(otlp_request_count), 0) AS request_count,
+                   COALESCE(sum(otlp_request_bytes), 0) AS request_bytes
+            FROM runtime_sensor_rate_window
+            WHERE window_started_at = date_bin(
+              '1 minute', %s, timestamptz '2000-01-01 00:00:00+00'
+            )
+            """,
+            (decision_now,),
+        ).fetchone()
+        return bool(
+            int(row["request_count"]) + 1
+            > _MAX_RUNTIME_OTLP_DEPLOYMENT_REQUESTS_PER_MINUTE
+            or int(row["request_bytes"]) + request_bytes
+            > _MAX_RUNTIME_OTLP_DEPLOYMENT_REQUEST_BYTES_PER_MINUTE
+        )
+
+    @staticmethod
+    def _record_runtime_otlp_rejection(
+        connection: psycopg.Connection[Any],
+        tenant_id: str,
+        sensor_id: str,
+        rejection_code: str,
+        *,
+        sampled: bool = False,
+    ) -> None:
+        changed = connection.execute(
+            """
+            UPDATE runtime_sensor
+            SET otlp_rejection_count = otlp_rejection_count + 1,
+                last_otlp_rejection_at = clock_timestamp(),
+                last_otlp_rejection_code = %s,
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s::uuid AND id = %s::uuid
+              AND source_contract = 'otlp_genai'
+              AND (
+                NOT %s
+                OR last_otlp_rejection_at IS NULL
+                OR last_otlp_rejection_at <= clock_timestamp() - interval '1 minute'
+              )
+            RETURNING id
+            """,
+            (rejection_code, tenant_id, sensor_id, sampled),
+        ).fetchone()
+        if changed is None and not sampled:
+            raise RuntimeError("OTLP rejection sensor is unavailable")
 
     @staticmethod
     def _record_runtime_sensor_rate_acceptance(
@@ -9552,6 +11006,55 @@ class PostgresInventoryRepository:
         cleanup_job_ids: list[str] = []
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
+                attempts = connection.execute(
+                    """
+                    SELECT id, tenant_id, sensor_id, upload_intent_id
+                    FROM runtime_otlp_ingress_attempt
+                    WHERE state IN ('projecting', 'staged')
+                      AND expires_at <= now()
+                    ORDER BY expires_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for attempt in attempts:
+                    upload_id = attempt["upload_intent_id"]
+                    if upload_id is not None:
+                        connection.execute(
+                            """
+                            UPDATE runtime_evidence_upload_intent
+                            SET state = 'expired'
+                            WHERE tenant_id = %s::uuid
+                              AND id = %s::uuid AND state = 'staging'
+                            """,
+                            (attempt["tenant_id"], upload_id),
+                        )
+                        cleanup_job_ids.append(
+                            self._queue_runtime_evidence_cleanup(
+                                connection,
+                                str(attempt["tenant_id"]),
+                                str(upload_id),
+                                reason="expired",
+                                delay_seconds=_RUNTIME_OTLP_STALE_CLEANUP_DELAY_SECONDS,
+                            )
+                        )
+                    connection.execute(
+                        """
+                        UPDATE runtime_otlp_ingress_attempt
+                        SET state = 'expired', rejection_code = 'attempt_expired',
+                            lease_expires_at = NULL, completed_at = now()
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                          AND state IN ('projecting', 'staged')
+                        """,
+                        (attempt["tenant_id"], attempt["id"]),
+                    )
+                    self._record_runtime_otlp_rejection(
+                        connection,
+                        str(attempt["tenant_id"]),
+                        str(attempt["sensor_id"]),
+                        "attempt_expired",
+                    )
                 intents = connection.execute(
                     """
                     SELECT id, tenant_id
@@ -9561,7 +11064,7 @@ class PostgresInventoryRepository:
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                     """,
-                    (limit,),
+                    (limit - len(attempts),),
                 ).fetchall()
                 for intent in intents:
                     connection.execute(
@@ -9628,25 +11131,79 @@ class PostgresInventoryRepository:
 
     def complete_runtime_evidence_cleanup_job(
         self, job_id: str, *, generation: int, attempt_count: int
-    ) -> bool:
-        """Record verified deletion and only then remove the durable object locator."""
+    ) -> str | None:
+        """Fence deletion across the OTLP writer horizon before clearing its locator."""
 
         with self._connect(row_factory=dict_row) as connection:
             with connection.transaction():
                 row = connection.execute(
                     """
-                    UPDATE runtime_evidence_object_cleanup_job
-                    SET state = 'succeeded', completed_at = now(), lease_expires_at = NULL,
-                        error_code = NULL
-                    WHERE id = %s::uuid AND state = 'running'
-                      AND generation = %s AND attempt_count = %s
-                      AND lease_expires_at > now()
-                    RETURNING tenant_id, upload_intent_id
+                    SELECT job.tenant_id, job.upload_intent_id, job.cleanup_reason,
+                           job.generation, job.started_at,
+                           upload.source_contract, upload.state AS upload_state,
+                           upload.expires_at, upload.object_key
+                    FROM runtime_evidence_object_cleanup_job job
+                    JOIN runtime_evidence_upload_intent upload
+                      ON upload.tenant_id = job.tenant_id
+                     AND upload.id = job.upload_intent_id
+                    WHERE job.id = %s::uuid AND job.state = 'running'
+                      AND job.generation = %s AND job.attempt_count = %s
+                      AND job.lease_expires_at > now()
+                    FOR UPDATE OF job, upload
                     """,
                     (job_id, generation, attempt_count),
                 ).fetchone()
                 if row is None:
-                    return False
+                    return None
+                writer_can_still_exist = (
+                    row["source_contract"] == "otlp_genai"
+                    and row["upload_state"] in {"expired", "rejected"}
+                    and row["cleanup_reason"]
+                    in {"expired", "rejected", "sensor_teardown"}
+                    and row["started_at"] < row["expires_at"]
+                )
+                if writer_can_still_exist:
+                    if int(row["generation"]) >= 100:
+                        connection.execute(
+                            """
+                            UPDATE runtime_evidence_object_cleanup_job
+                            SET state = 'failed', completed_at = now(),
+                                lease_expires_at = NULL,
+                                error_code = 'writer_quiescence_generation_exhausted'
+                            WHERE id = %s::uuid AND state = 'running'
+                              AND generation = %s AND attempt_count = %s
+                            """,
+                            (job_id, generation, attempt_count),
+                        )
+                        return None
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_object_cleanup_job
+                        SET state = 'queued', generation = generation + 1,
+                            attempt_count = 0, error_code = NULL,
+                            started_at = NULL, completed_at = NULL,
+                            lease_expires_at = NULL,
+                            available_at = GREATEST(%s, now()),
+                            last_requeued_at = now()
+                        WHERE id = %s::uuid AND state = 'running'
+                          AND generation = %s AND attempt_count = %s
+                        """,
+                        (row["expires_at"], job_id, generation, attempt_count),
+                    )
+                    return "requeued"
+                completed = connection.execute(
+                    """
+                    UPDATE runtime_evidence_object_cleanup_job
+                    SET state = 'succeeded', completed_at = now(),
+                        lease_expires_at = NULL, error_code = NULL
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND generation = %s AND attempt_count = %s
+                    RETURNING id
+                    """,
+                    (job_id, generation, attempt_count),
+                ).fetchone()
+                if completed is None:
+                    return None
                 connection.execute(
                     """
                     UPDATE runtime_evidence_upload_intent SET object_key = NULL
@@ -9654,7 +11211,7 @@ class PostgresInventoryRepository:
                     """,
                     (row["tenant_id"], row["upload_intent_id"]),
                 )
-        return True
+        return "succeeded"
 
     def record_runtime_evidence_cleanup_failure(
         self,

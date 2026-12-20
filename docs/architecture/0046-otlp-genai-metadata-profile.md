@@ -4,8 +4,10 @@
 
 Accepted, merged, and deployed executable MESH-001 profile through PR 181 at
 `91d5e142876dc00252de4d1f7fc4f3bb7cbe3f37`. This decision does not implement or enable an OTLP
-endpoint. ADR 0047 defines the two-release MESH-002 rollout; authenticated intake and hosted Eiger
-acceptance remain required before OTLP is described as a production source.
+endpoint. ADR 0047 defines the two-release MESH-002 rollout. The Release B receiver is implemented
+alongside a package-local metadata-recipe sender in the revision that updates this status, but
+protected deployment and hosted Eiger acceptance remain required before OTLP is described as a
+production source.
 
 ## Context
 
@@ -77,7 +79,7 @@ identity; a body, attribute, resource, query, route parameter, or header cannot 
 
 Projection happens before persistence:
 
-1. A future receiver bounds the request before decoding it.
+1. The Release B receiver bounds the request before decoding it.
 2. It decodes in memory, preserves the raw ordered OTLP `KeyValue` entries, and validates
    structural IDs, time, status, type, count, duplicate keys, and byte limits before projection.
 3. Known content-bearing fields are removed. Only a fixed family name and count survive.
@@ -120,9 +122,10 @@ Profile v1 enforces:
 - finite numeric values and bounded integers; and
 - sorted projected attributes so input map order cannot change the canonical result.
 
-Request bytes, record count, resource/scope groups, concurrent requests, rate, retention, and
-sender buffering remain MESH-002 receiver/transport bounds. They must be durable or enforced by
-shared infrastructure, not process-local counters.
+Request bytes, record count, resource/scope groups, concurrent requests, rate, and retention remain
+MESH-002 receiver/transport bounds. They are durable or enforced by shared infrastructure, not
+process-local counters. Sender buffering is separately bounded in owner-only durable local state;
+process memory is not its continuity authority.
 
 ## Consequences
 
@@ -146,9 +149,11 @@ client-selected tenant values.
 
 ADR 0047's compatibility release implements the bounded binary decoder, deterministic sanitized
 bundle, normalizer, persistence compatibility, health projection, and retention primitives while
-keeping intake dark. MESH-002 must additionally prove invalid/expired/revoked identity,
-cross-tenant isolation,
-request/rate bounds, replay/deduplication, loss and ordering, API/worker replacement, retry,
-timeout, stale lease, exactly-once committed effects, cleanup, and visible unsupported/redacted
-coverage. Hosted acceptance requires a real isolated Eiger exporter and cannot be inferred from
-unit tests, a healthy badge, a preview, or this ADR.
+keeping intake dark. Its Release B receiver implementation adds authenticated intake and durable
+receiver state, but MESH-002 acceptance must still prove invalid/expired/revoked identity,
+cross-tenant isolation, request/rate bounds, replay/deduplication, loss and ordering, API/worker
+replacement, retry, timeout, stale lease, exactly-once committed effects, cleanup, and visible
+unsupported/redacted coverage. The package-local metadata-recipe sender supplies the reviewed
+positive transport path, but hosted acceptance still requires a real isolated Eiger
+instrumentation bridge plus a separately controlled signed negative harness. Acceptance cannot
+be inferred from unit tests, a healthy badge, a preview, or this ADR.
