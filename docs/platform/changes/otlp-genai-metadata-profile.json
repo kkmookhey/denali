@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Define the package-local MESH-001 executable metadata-only projection for future OTLP GenAI and OpenInference adapters. The change adds no route, persistence, tenant selection, sender, provider grant, shared Platform capability or response authority. MESH-002 must separately implement and review the authenticated durable receiver before any capability is exposed.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "No Denali or shared Transilience CLI command, option, login scope or package contract changed."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No route or generic gateway capability is added. The future receiver remains separately gated by Clerk-equivalent sensor authorization, server-resolved tenancy and the durable runtime-evidence contract."
+  }
+}
