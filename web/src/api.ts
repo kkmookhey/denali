@@ -144,6 +144,117 @@ export type RuntimeEvidenceSensor = {
   last_normalized_at: string | null;
 };
 
+export type RuntimeSensorHealth = {
+  as_of: string;
+  summary: {
+    expected: number;
+    enrolled: number;
+    pending_enrollment: number;
+    reporting: number;
+    fresh: number;
+    stale: number;
+    silent: number;
+    disabled: number;
+    deleted: number;
+    source_degraded: number;
+    pipeline_incomplete: number;
+    truncated: boolean;
+    coverage: Record<"complete" | "partial" | "unknown" | "not_supported" | "failed", number>;
+  };
+  items: RuntimeSensorHealthItem[];
+  pending_enrollments: RuntimeSensorExpectedEnrollment[];
+  truncated: {
+    sensors: boolean;
+    pending_enrollments: boolean;
+  };
+};
+
+export type RuntimeSensorHealthItem = {
+  id: string;
+  display_name: string;
+  environment: string;
+  source_contract: "openshell" | "runtime_sensor";
+  workload_asset_id: string | null;
+  epoch: number;
+  lifecycle_state: "active" | "disabled" | "deleted";
+  expected: boolean;
+  enrolled: true;
+  expected_cadence_seconds: number;
+  freshness_window_seconds: number;
+  freshness_deadline_at: string | null;
+  reporting_state: "fresh" | "stale" | "silent" | "disabled" | "deleted";
+  source_health_state: "healthy" | "degraded" | "unsupported" | "stale" | "silent" | "disabled" | "deleted";
+  coverage_state: "complete" | "partial" | "unknown" | "not_supported" | "failed";
+  coverage_reasons: string[];
+  last_initiated_at: string | null;
+  last_accepted_at: string | null;
+  last_normalized_at: string | null;
+  continuity: {
+    state: "complete" | "incomplete";
+    highest_contiguous_sequence: number;
+    highest_accepted_sequence: number;
+    unresolved_gap_count: number;
+    unresolved_sequence_count: number;
+    accepted_count: number;
+    duplicate_count: number;
+    contradiction_count: number;
+    loss_count: number;
+    clock_skew_count: number;
+    last_loss_at: string | null;
+    last_duplicate_at: string | null;
+    last_contradiction_at: string | null;
+    last_clock_skew_at: string | null;
+  };
+  schema: {
+    state: "supported" | "unsupported";
+    requested_version: string | null;
+    resolved_version: string | null;
+    rejection_count: number;
+    last_rejection_at: string | null;
+    last_unsupported_version: string | null;
+  };
+  authentication: {
+    state: "healthy" | "failed";
+    failure_count: number;
+    last_failure_at: string | null;
+    last_failure_code: string | null;
+    tamper_suspected: boolean;
+  };
+  pipeline: {
+    state: "no_evidence" | "normalization_missing" | "normalization_queued" | "normalizing" | "normalization_failed" | "evaluation_missing" | "evaluation_queued" | "evaluating" | "evaluation_failed" | "behavior_queued" | "reasoning" | "behavior_failed" | "partial" | "complete";
+    latest_receipt_id: string | null;
+    latest_evidence_accepted_at: string | null;
+    normalization_job_id: string | null;
+    normalization_state: string | null;
+    normalization_error_code: string | null;
+    normalization_completed_at: string | null;
+    normalization_lag_seconds: number | null;
+    evaluation_job_id: string | null;
+    evaluation_state: string | null;
+    evaluation_coverage_state: string | null;
+    evaluation_error_code: string | null;
+    evaluation_completed_at: string | null;
+    evaluation_lag_seconds: number | null;
+    behavior_state: string;
+    source_observed_started_at: string | null;
+    source_observed_ended_at: string | null;
+  };
+};
+
+export type RuntimeSensorExpectedEnrollment = {
+  id: string;
+  display_name: string;
+  environment: string;
+  source_contract: "openshell" | "runtime_sensor";
+  workload_asset_id: string | null;
+  expected_cadence_seconds: number;
+  state: "pending" | "expired";
+  expected: boolean;
+  enrolled: false;
+  created_at: string;
+  expires_at: string;
+};
+
 export type RuntimeSensorEnrollment = {
   id: string;
   display_name: string;
@@ -642,6 +753,8 @@ export const api = {
     request<{ items: RuntimeEvidenceSensor[]; count: number }>(
       "/v1/runtime-evidence/sensors",
     ),
+  runtimeEvidenceHealth: () =>
+    request<RuntimeSensorHealth>("/v1/runtime-evidence/health"),
   createRuntimeSensorEnrollment: (input: {
     display_name: string;
     source_contract: "openshell" | "runtime_sensor";

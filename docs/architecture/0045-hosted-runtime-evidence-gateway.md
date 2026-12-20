@@ -214,6 +214,13 @@ schema support, clock skew, tamper/authentication failures, evaluation lag, disa
 teardown. Source health, rule applicability, and detections remain separate. Silence, stale data,
 unsupported schema, or a failed worker never appears as safe.
 
+REG-006 implements that read boundary as a tenant-scoped snapshot derived from durable enrollment,
+sensor, checkpoint, receipt, order-event, normalization, and evaluation records. Freshness uses two
+declared reporting periods with a five-minute minimum. A source timestamp more than five minutes
+ahead of server receipt records an immutable clock-skew event; delayed evidence remains visible as
+lag rather than being mislabeled as skew. See the
+[runtime sensor health contract](../development/runtime-sensor-health.md).
+
 ### Threat model
 
 | Threat | Required control and observable outcome |

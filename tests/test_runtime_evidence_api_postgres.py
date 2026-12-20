@@ -258,6 +258,15 @@ def test_hosted_receive_survives_api_replacement_and_preserves_tenant_boundary()
         )
         assert enrollment.status_code == 201
         token = enrollment.json()["enrollment_token"]
+        pending_health = client.get(
+            "/v1/runtime-evidence/health",
+            headers={"Authorization": "Bearer alpha-member"},
+        ).json()
+        assert pending_health["summary"]["expected"] == 1
+        assert pending_health["summary"]["enrolled"] == 0
+        assert pending_health["summary"]["pending_enrollment"] == 1
+        assert pending_health["pending_enrollments"][0]["state"] == "pending"
+        assert "enrollment_token" not in pending_health["pending_enrollments"][0]
         enrolled = client.post(
             "/v1/runtime-evidence/sensors/enroll",
             headers={
@@ -292,6 +301,22 @@ def test_hosted_receive_survives_api_replacement_and_preserves_tenant_boundary()
             "/v1/runtime-evidence/sensors",
             headers={"Authorization": "Bearer beta-admin"},
         ).json() == {"items": [], "count": 0}
+        alpha_health = client.get(
+            "/v1/runtime-evidence/health",
+            headers={"Authorization": "Bearer alpha-member"},
+        )
+        assert alpha_health.status_code == 200
+        assert alpha_health.headers["cache-control"] == "no-store"
+        assert alpha_health.json()["summary"]["expected"] == 1
+        assert alpha_health.json()["summary"]["enrolled"] == 1
+        assert alpha_health.json()["summary"]["silent"] == 1
+        assert alpha_health.json()["items"][0]["source_health_state"] == "silent"
+        beta_health = client.get(
+            "/v1/runtime-evidence/health",
+            headers={"Authorization": "Bearer beta-admin"},
+        ).json()
+        assert beta_health["summary"]["enrolled"] == 0
+        assert beta_health["items"] == []
 
         body, binding = _upload_body()
         initiated = client.post(
@@ -328,6 +353,14 @@ def test_hosted_receive_survives_api_replacement_and_preserves_tenant_boundary()
         assert completed.status_code == 202
         receipt_id = completed.json()["receipt_id"]
         job_id = completed.json()["job_id"]
+        queued_health = client.get(
+            "/v1/runtime-evidence/health",
+            headers={"Authorization": "Bearer alpha-member"},
+        ).json()["items"][0]
+        assert queued_health["reporting_state"] == "fresh"
+        assert queued_health["pipeline"]["state"] == "normalization_queued"
+        assert queued_health["pipeline"]["latest_receipt_id"] == receipt_id
+        assert queued_health["coverage_state"] == "unknown"
 
     # A new API container recovers the committed receipt without the original process state.
     with TestClient(_app(repository, store, authenticator)) as replacement:
@@ -354,6 +387,13 @@ def test_hosted_receive_survives_api_replacement_and_preserves_tenant_boundary()
             headers={"Authorization": "Bearer alpha-admin"},
         )
         assert disabled.status_code == 200
+        disabled_health = replacement.get(
+            "/v1/runtime-evidence/health",
+            headers={"Authorization": "Bearer alpha-member"},
+        ).json()["items"][0]
+        assert disabled_health["reporting_state"] == "disabled"
+        assert disabled_health["source_health_state"] == "disabled"
+        assert disabled_health["coverage_state"] == "unknown"
         blocked = replacement.post(
             "/v1/runtime-evidence/uploads",
             content=body,

@@ -23,6 +23,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from denali.runtime_sensor_health import build_runtime_sensor_health
+
 logger = logging.getLogger(__name__)
 
 MAX_CONTROL_BODY_BYTES = 16 * 1024
@@ -88,6 +90,8 @@ class RuntimeEvidenceRepository(Protocol):
     def record_runtime_sensor_auth_failure(self, **kwargs: Any) -> bool: ...
 
     def list_runtime_sensors(self, tenant_id: str) -> list[dict[str, Any]]: ...
+
+    def runtime_sensor_health_snapshot(self, tenant_id: str) -> dict[str, Any]: ...
 
     def rotate_runtime_sensor_key(self, **kwargs: Any) -> dict[str, Any] | None: ...
 
@@ -391,6 +395,14 @@ def register_runtime_evidence_routes(app: FastAPI) -> None:
         repository, tenant_id = _human_context(request)
         rows = await run_in_threadpool(repository.list_runtime_sensors, tenant_id)
         return {"items": [_sensor_projection(row) for row in rows], "count": len(rows)}
+
+    @app.get("/v1/runtime-evidence/health")
+    async def sensor_health(request: Request) -> JSONResponse:
+        repository, tenant_id = _human_context(request)
+        snapshot = await run_in_threadpool(
+            repository.runtime_sensor_health_snapshot, tenant_id
+        )
+        return _json_response(200, build_runtime_sensor_health(snapshot))
 
     @app.post("/v1/runtime-evidence/enrollments", status_code=201)
     async def create_enrollment(request: Request, body: EnrollmentCreate) -> JSONResponse:
