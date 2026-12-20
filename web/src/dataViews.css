@@ -559,6 +559,7 @@
   font-size: var(--body-xs-font-size);
 }
 .runtime-coverage-heading .secondary-action,
+.runtime-coverage-heading .primary-action,
 .runtime-interpretation-boundary .secondary-action,
 .runtime-sensor-load-error .secondary-action {
   min-height: var(--spacing-2xl);
@@ -566,6 +567,7 @@
   white-space: nowrap;
 }
 .runtime-coverage-heading .secondary-action svg,
+.runtime-coverage-heading .primary-action svg,
 .runtime-interpretation-boundary .secondary-action svg,
 .runtime-sensor-load-error .secondary-action svg {
   width: var(--spacing-md);
@@ -573,6 +575,8 @@
 }
 
 .runtime-interpretation-boundary,
+.runtime-admin-boundary,
+.runtime-action-error,
 .runtime-refresh-error,
 .runtime-truncation-warning {
   display: flex;
@@ -585,6 +589,8 @@
   background: var(--canvas);
 }
 .runtime-interpretation-boundary > svg,
+.runtime-admin-boundary > svg,
+.runtime-action-error > svg,
 .runtime-refresh-error > svg,
 .runtime-truncation-warning > svg {
   flex: none;
@@ -592,12 +598,18 @@
   color: var(--accent);
 }
 .runtime-interpretation-boundary > div,
+.runtime-admin-boundary > span,
+.runtime-action-error > span,
 .runtime-refresh-error > span,
 .runtime-truncation-warning > span { min-width: 0; flex: 1; }
 .runtime-interpretation-boundary strong,
+.runtime-admin-boundary strong,
+.runtime-action-error strong,
 .runtime-refresh-error strong,
 .runtime-truncation-warning strong { display: block; font-weight: var(--font-weight-semibold); }
 .runtime-interpretation-boundary p,
+.runtime-admin-boundary,
+.runtime-action-error,
 .runtime-refresh-error,
 .runtime-truncation-warning {
   color: var(--muted);
@@ -605,6 +617,10 @@
   line-height: var(--body-xs-line-height);
 }
 .runtime-interpretation-boundary p { margin: var(--spacing-2xs) 0 0; }
+.runtime-admin-boundary { background: var(--color-role-surface-component-subtle); color: var(--muted); }
+.runtime-admin-boundary > svg { color: var(--muted); }
+.runtime-action-error { background: var(--color-role-status-critical-subtle); color: var(--color-role-status-critical-foreground); }
+.runtime-action-error > svg { color: currentColor; }
 .runtime-refresh-error { background: var(--amber-soft); color: var(--caution); }
 .runtime-refresh-error > svg { color: var(--caution); }
 .runtime-truncation-warning { background: var(--color-role-status-critical-subtle); color: var(--color-role-status-critical-foreground); }
@@ -705,7 +721,7 @@
 .runtime-pending-section > header > span { align-self: start; color: var(--caution); font-weight: var(--font-weight-semibold); }
 .runtime-pending-enrollment {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: var(--spacing-sm);
   padding: var(--spacing-sm) var(--spacing-md);
@@ -722,8 +738,95 @@
 }
 .runtime-pending-enrollment > span svg { width: var(--spacing-md); }
 .runtime-pending-enrollment > div { min-width: 0; display: grid; gap: var(--spacing-3xs); }
-.runtime-pending-enrollment > div:last-child { justify-items: end; }
+.runtime-pending-enrollment > div:nth-of-type(2) { justify-items: end; }
 .runtime-pending-enrollment small { color: var(--muted); font-size: var(--body-xs-font-size); overflow-wrap: anywhere; }
+.runtime-enrollment-revoke { min-height: var(--spacing-2xl); margin: 0; white-space: nowrap; }
+.runtime-enrollment-revoke svg { width: var(--spacing-md); height: var(--spacing-md); }
+
+.runtime-enrollment-admin {
+  margin: 0 var(--spacing-lg) var(--spacing-md);
+  overflow: hidden;
+  border: 1px solid var(--accent);
+  border-radius: var(--border-radius-sm);
+  background: var(--panel);
+}
+.runtime-enrollment-admin > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding: var(--spacing-md);
+  border-bottom: 1px solid var(--line);
+  background: var(--accent-soft);
+}
+.runtime-enrollment-admin > header > div { min-width: 0; }
+.runtime-enrollment-admin > header small { color: var(--accent); font-size: var(--body-xs-font-size); font-weight: var(--font-weight-semibold); letter-spacing: .06em; }
+.runtime-enrollment-admin h4 { margin: var(--spacing-2xs) 0; font-size: var(--heading-xs-font-size); line-height: var(--heading-xs-line-height); }
+.runtime-enrollment-admin > header p { max-width: 72ch; margin: 0; color: var(--muted); font-size: var(--body-xs-font-size); line-height: var(--body-xs-line-height); }
+.runtime-enrollment-admin > header .secondary-action { min-height: var(--spacing-2xl); margin: 0; white-space: nowrap; }
+.runtime-enrollment-admin > header svg { width: var(--spacing-md); height: var(--spacing-md); }
+.runtime-enrollment-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacing-md);
+  padding: var(--spacing-md);
+}
+.runtime-enrollment-form > label,
+.runtime-enrollment-result > label { min-width: 0; display: grid; gap: var(--spacing-xs); color: var(--muted); font-size: var(--body-xs-font-size); font-weight: var(--font-weight-medium); }
+.runtime-enrollment-form :is(input, select) {
+  width: 100%;
+  min-height: var(--spacing-2xl);
+  padding: 0 var(--spacing-sm);
+  border: 1px solid var(--line);
+  border-radius: var(--border-radius-xs);
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+.runtime-enrollment-form label small { color: var(--muted); font-weight: var(--font-weight-regular); line-height: var(--body-xs-line-height); }
+.runtime-enrollment-privacy,
+.runtime-enrollment-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-md);
+  border: 1px solid var(--line);
+  border-radius: var(--border-radius-xs);
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+.runtime-enrollment-privacy { grid-column: 1 / -1; }
+.runtime-enrollment-privacy svg,
+.runtime-enrollment-warning svg { flex: none; width: var(--spacing-lg); color: var(--accent); }
+.runtime-enrollment-privacy strong,
+.runtime-enrollment-warning strong { display: block; color: var(--ink); }
+.runtime-enrollment-form > footer { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: var(--spacing-xs); }
+.runtime-enrollment-form > footer button { min-height: var(--spacing-2xl); margin: 0; }
+.runtime-enrollment-form > footer svg { width: var(--spacing-md); height: var(--spacing-md); }
+.runtime-enrollment-result { display: grid; gap: var(--spacing-md); padding: var(--spacing-md); }
+.runtime-enrollment-warning { background: var(--amber-soft); color: var(--caution); }
+.runtime-enrollment-warning svg { color: currentColor; }
+.runtime-enrollment-result > label > div { display: flex; align-items: stretch; gap: var(--spacing-xs); }
+.runtime-enrollment-result code {
+  min-width: 0;
+  padding: var(--spacing-sm);
+  border: 1px solid var(--line);
+  border-radius: var(--border-radius-xs);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: var(--body-xs-font-size);
+  font-weight: var(--font-weight-regular);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.runtime-enrollment-result > label > div > code { flex: 1; }
+.runtime-enrollment-result > label > div > button { flex: none; min-height: var(--spacing-2xl); margin: 0; white-space: nowrap; }
+.runtime-enrollment-result > label > div > button svg { width: var(--spacing-md); height: var(--spacing-md); }
+.runtime-enrollment-facts { display: flex; flex-wrap: wrap; gap: var(--spacing-xs); }
+.runtime-enrollment-facts > span { padding: var(--spacing-xs) var(--spacing-sm); border-radius: var(--border-radius-round); background: var(--color-role-surface-component-subtle); color: var(--muted); font-size: var(--body-xs-font-size); }
+.runtime-enrollment-facts strong { margin-left: var(--spacing-2xs); color: var(--ink); }
 
 .runtime-sensor-filterbar { border-block: 1px solid var(--line); background: var(--canvas); }
 .runtime-sensor-filterbar .runtime-sensor-result-count {
@@ -755,6 +858,24 @@
 .runtime-sensor-card h4 { margin: var(--spacing-3xs) 0; font-size: var(--heading-xs-font-size); line-height: var(--heading-xs-line-height); }
 .runtime-sensor-card > header p { margin: 0; color: var(--muted); font-size: var(--body-xs-font-size); line-height: var(--body-xs-line-height); }
 .runtime-sensor-icon { background: var(--accent-soft); color: var(--accent); }
+.runtime-sensor-card-lifecycle { display: grid; justify-items: end; gap: var(--spacing-xs); }
+.runtime-sensor-card-lifecycle button { min-height: var(--spacing-2xl); margin: 0; white-space: nowrap; }
+.runtime-sensor-card-lifecycle button svg { width: var(--spacing-md); height: var(--spacing-md); }
+.runtime-sensor-card-lifecycle .danger-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-xs);
+  padding: 0 var(--spacing-sm);
+  border: 1px solid var(--color-role-status-critical-foreground);
+  border-radius: var(--border-radius-xs);
+  background: var(--color-role-status-critical-subtle);
+  color: var(--color-role-status-critical-foreground);
+  font-size: var(--body-xs-font-size);
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+}
+.runtime-sensor-card-lifecycle .danger-action:disabled { opacity: .55; cursor: wait; }
 .runtime-lifecycle.disabled,
 .runtime-lifecycle.deleted { color: var(--muted); }
 .runtime-lifecycle.active { background: var(--green-soft); color: var(--green); }
@@ -885,7 +1006,8 @@
 }
 @container runtime-coverage (max-width: 48rem) {
   .runtime-coverage-heading,
-  .runtime-interpretation-boundary { flex-direction: column; }
+  .runtime-interpretation-boundary,
+  .runtime-enrollment-admin > header { flex-direction: column; }
   .runtime-coverage-heading > div:last-child { justify-content: flex-start; }
   .runtime-sensor-states { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .runtime-sensor-state:nth-child(2) { border-right: 0; }
@@ -900,17 +1022,26 @@
   .runtime-health-metrics,
   .runtime-sensor-list { padding-inline: var(--spacing-md); }
   .runtime-interpretation-boundary,
+  .runtime-admin-boundary,
+  .runtime-action-error,
   .runtime-refresh-error,
   .runtime-truncation-warning,
   .runtime-coverage-breakdown,
   .runtime-pending-section,
+  .runtime-enrollment-admin,
   .runtime-sensor-empty.unknown { margin-inline: var(--spacing-md); }
   .runtime-health-metrics { grid-template-columns: minmax(0, 1fr); }
   .runtime-health-metric:last-child { grid-column: auto; }
   .runtime-pending-enrollment { grid-template-columns: auto minmax(0, 1fr); }
-  .runtime-pending-enrollment > div:last-child { grid-column: 2; justify-items: start; }
+  .runtime-pending-enrollment > div:nth-of-type(2) { grid-column: 2; justify-items: start; }
+  .runtime-enrollment-revoke { grid-column: 2; justify-self: start; }
+  .runtime-enrollment-form { grid-template-columns: minmax(0, 1fr); }
+  .runtime-enrollment-privacy,
+  .runtime-enrollment-form > footer { grid-column: auto; }
+  .runtime-enrollment-form > footer { flex-direction: column-reverse; }
+  .runtime-enrollment-result > label > div { flex-direction: column; }
   .runtime-sensor-card > header { grid-template-columns: auto minmax(0, 1fr); }
-  .runtime-lifecycle { grid-column: 2; justify-self: start; }
+  .runtime-sensor-card-lifecycle { grid-column: 2; justify-items: start; }
   .runtime-sensor-states { grid-template-columns: minmax(0, 1fr); }
   .runtime-sensor-state { border-right: 0; border-bottom: 1px solid var(--line); }
   .runtime-sensor-state:last-child { border-bottom: 0; }

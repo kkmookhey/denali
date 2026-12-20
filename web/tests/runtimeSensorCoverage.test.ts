@@ -130,9 +130,14 @@ function snapshot(items: RuntimeSensorHealthItem[], overrides: Partial<RuntimeSe
   };
 }
 
-function render(health: RuntimeSensorHealth) {
+function render(health: RuntimeSensorHealth, canWrite = false) {
   const markup = renderToStaticMarkup(createElement(View, {
     health,
+    canWrite,
+    onStartEnrollment() {},
+    onRevokeEnrollment() {},
+    onDisableSensor() {},
+    onDeleteSensor() {},
     onRetry() {},
     onViewDetections() {},
   }));
@@ -232,4 +237,37 @@ test("an empty estate is labeled unknown rather than safe", () => {
     assert.match(rendered.markup, /unknown coverage—not evidence that production is safe/);
     assert.doesNotMatch(rendered.document.querySelector(".runtime-sensor-empty.unknown")?.textContent ?? "", /complete|healthy/i);
   } finally { rendered.close(); }
+});
+
+test("member and administrator controls remain visibly separated", () => {
+  const pending: RuntimeSensorHealth["pending_enrollments"][number] = {
+    id: "55555555-5555-4555-8555-555555555555",
+    display_name: "Pending Eiger OpenShell",
+    environment: "denali-prod",
+    source_contract: "openshell",
+    workload_asset_id: null,
+    expected_cadence_seconds: 60,
+    state: "pending",
+    expected: true,
+    enrolled: false,
+    created_at: "2026-12-20T00:55:00Z",
+    expires_at: "2026-12-20T01:05:00Z",
+  };
+  const health = snapshot([sensor()], {
+    pending_enrollments: [pending],
+    summary: { ...snapshot([sensor()]).summary, expected: 2, pending_enrollment: 1 },
+  });
+  const member = render(health, false);
+  const admin = render(health, true);
+  try {
+    assert.match(member.markup, /Read-only runtime evidence/);
+    assert.doesNotMatch(member.markup, /Enroll sender|>Disable<|>Revoke</);
+    assert.doesNotMatch(admin.markup, /Read-only runtime evidence/);
+    assert.match(admin.markup, /Enroll sender/);
+    assert.match(admin.markup, />Disable</);
+    assert.match(admin.markup, />Revoke/);
+  } finally {
+    member.close();
+    admin.close();
+  }
 });

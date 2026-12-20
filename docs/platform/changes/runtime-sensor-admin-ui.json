@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Expose the already reviewed Clerk-protected runtime-evidence enrollment and lifecycle routes in the Denali Sources browser page. Organization administrators can create one-time contract-bound enrollments, optionally select an exact existing AI workload, revoke pending enrollment, and disable or delete sensors; members remain read-only. The browser never accepts a tenant or environment selector, never handles sender private keys, clears the one-time token when its result panel closes, and adds no receiver, persistence, provider, shared Platform or response authority.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "The browser presents existing package-local sender enrollment commands; no shared Transilience CLI operation, option, login scope or package contract changed."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "All mutations remain on existing same-origin Denali routes under Clerk Organization authorization. No generic capability, Platform adapter, MCP schema or gateway authorization changed."
+  }
+}
