@@ -122,11 +122,14 @@ export type CreatedOrganizationUser = {
   role: OrganizationRole;
 };
 
+export type RuntimeEvidenceSourceContract = "openshell" | "otlp_genai" | "runtime_sensor";
+export type RuntimeEvidenceEnrollmentSourceContract = "openshell" | "runtime_sensor";
+
 export type RuntimeEvidenceSensor = {
   id: string;
   display_name: string;
   environment: string;
-  source_contract: "openshell" | "runtime_sensor";
+  source_contract: RuntimeEvidenceSourceContract;
   workload_asset_id: string | null;
   expected_cadence_seconds: number;
   epoch: number;
@@ -173,7 +176,7 @@ export type RuntimeSensorHealthItem = {
   id: string;
   display_name: string;
   environment: string;
-  source_contract: "openshell" | "runtime_sensor";
+  source_contract: RuntimeEvidenceSourceContract;
   workload_asset_id: string | null;
   epoch: number;
   lifecycle_state: "active" | "disabled" | "deleted";
@@ -213,6 +216,22 @@ export type RuntimeSensorHealthItem = {
     last_rejection_at: string | null;
     last_unsupported_version: string | null;
   };
+  otlp?: {
+    applicable: boolean;
+    projection_present: boolean;
+    rejection_count: number;
+    last_rejection_at?: string | null;
+    last_rejection_code?: string | null;
+    profile_schema?: "denali.otlp_genai.metadata.v1" | null;
+    signal?: "traces" | "logs" | null;
+    record_count?: number | null;
+    redacted_attribute_count?: number | null;
+    redacted_families?: string[] | null;
+    unmapped_attribute_count?: number | null;
+    upstream_dropped_attributes_count?: number | null;
+    upstream_dropped_events_count?: number | null;
+    upstream_dropped_links_count?: number | null;
+  };
   authentication: {
     state: "healthy" | "failed";
     failure_count: number;
@@ -221,12 +240,13 @@ export type RuntimeSensorHealthItem = {
     tamper_suspected: boolean;
   };
   pipeline: {
-    state: "no_evidence" | "normalization_missing" | "normalization_queued" | "normalizing" | "normalization_failed" | "evaluation_missing" | "evaluation_queued" | "evaluating" | "evaluation_failed" | "behavior_queued" | "reasoning" | "behavior_failed" | "partial" | "complete";
+    state: "no_evidence" | "normalization_missing" | "normalization_queued" | "normalizing" | "normalization_failed" | "normalization_unsupported" | "normalization_coverage_unknown" | "otlp_projection_missing" | "evaluation_missing" | "evaluation_queued" | "evaluating" | "evaluation_failed" | "behavior_queued" | "reasoning" | "behavior_failed" | "partial" | "complete";
     latest_receipt_id: string | null;
     latest_evidence_accepted_at: string | null;
     normalization_job_id: string | null;
     normalization_state: string | null;
     normalization_error_code: string | null;
+    normalization_coverage_state?: string | null;
     normalization_completed_at: string | null;
     normalization_lag_seconds: number | null;
     evaluation_job_id: string | null;
@@ -245,7 +265,7 @@ export type RuntimeSensorExpectedEnrollment = {
   id: string;
   display_name: string;
   environment: string;
-  source_contract: "openshell" | "runtime_sensor";
+  source_contract: RuntimeEvidenceSourceContract;
   workload_asset_id: string | null;
   expected_cadence_seconds: number;
   state: "pending" | "expired";
@@ -259,7 +279,7 @@ export type RuntimeSensorEnrollment = {
   id: string;
   display_name: string;
   environment: string;
-  source_contract: "openshell" | "runtime_sensor";
+  source_contract: RuntimeEvidenceEnrollmentSourceContract;
   workload_asset_id: string | null;
   expected_cadence_seconds: number;
   state: "pending";
@@ -757,7 +777,7 @@ export const api = {
     request<RuntimeSensorHealth>("/v1/runtime-evidence/health"),
   createRuntimeSensorEnrollment: (input: {
     display_name: string;
-    source_contract: "openshell" | "runtime_sensor";
+    source_contract: RuntimeEvidenceEnrollmentSourceContract;
     expected_cadence_seconds: number;
     workload_asset_id?: string | null;
     expires_in_seconds?: number;

@@ -10,6 +10,7 @@ import {
   Plus,
   Power,
   RefreshCw,
+  RadioTower,
   ShieldCheck,
   Trash2,
   Waypoints,
@@ -62,6 +63,9 @@ const PIPELINE_TONES: Record<RuntimeSensorHealthItem["pipeline"]["state"], State
   normalization_queued: "working",
   normalizing: "working",
   normalization_failed: "critical",
+  normalization_unsupported: "critical",
+  normalization_coverage_unknown: "neutral",
+  otlp_projection_missing: "attention",
   evaluation_missing: "attention",
   evaluation_queued: "working",
   evaluating: "working",
@@ -88,6 +92,9 @@ const REASON_LABELS: Record<string, string> = {
   normalization_queued: "Normalization queued",
   normalizing: "Normalizing",
   normalization_failed: "Normalization failed",
+  normalization_unsupported: "Normalization unsupported",
+  normalization_coverage_unknown: "Normalization coverage unknown",
+  otlp_projection_missing: "OTLP projection missing",
   evaluation_missing: "Evaluation missing",
   evaluation_queued: "Evaluation queued",
   evaluating: "Evaluating",
@@ -211,15 +218,20 @@ function SensorCard({ item, canWrite = false, busyAction = null, onDisable, onDe
   onDisable?: (sensor: RuntimeSensorHealthItem) => void;
   onDelete?: (sensor: RuntimeSensorHealthItem) => void;
 }) {
-  const ContractIcon = item.source_contract === "openshell" ? ShieldCheck : Network;
+  const ContractIcon = item.source_contract === "openshell"
+    ? ShieldCheck
+    : item.source_contract === "otlp_genai"
+      ? RadioTower
+      : Network;
   const attention = runtimeSensorNeedsAttention(item);
+  const otlp = item.otlp;
   const disableAction = `disable:${item.id}`;
   const deleteAction = `delete:${item.id}`;
   return <article className="runtime-sensor-card" data-attention={attention}>
     <header>
       <span className="runtime-sensor-icon"><ContractIcon aria-hidden="true" /></span>
       <div>
-        <small>{item.source_contract === "openshell" ? "OpenShell evidence" : "Runtime sensor evidence"}</small>
+        <small>{item.source_contract === "openshell" ? "OpenShell evidence" : item.source_contract === "otlp_genai" ? "OTLP GenAI metadata" : "Runtime sensor evidence"}</small>
         <h4>{item.display_name}</h4>
         <p>{item.environment} · epoch {item.epoch} · {formatCadence(item.expected_cadence_seconds)}</p>
       </div>
@@ -266,6 +278,7 @@ function SensorCard({ item, canWrite = false, busyAction = null, onDisable, onDe
         <div><small>Normalization lag</small><strong>{formatDuration(item.pipeline.normalization_lag_seconds)}</strong><span>{item.pipeline.normalization_state ? titleCase(item.pipeline.normalization_state) : "No job state"}</span></div>
         <div><small>Evaluation lag</small><strong>{formatDuration(item.pipeline.evaluation_lag_seconds)}</strong><span>{item.pipeline.evaluation_coverage_state ? `${titleCase(item.pipeline.evaluation_coverage_state)} evaluation coverage` : "No coverage conclusion"}</span></div>
         <div><small>Behavior analysis</small><strong>{titleCase(item.pipeline.behavior_state)}</strong><span>Optional reasoning; separate from deterministic source health</span></div>
+        {otlp?.applicable && <div><small>OTLP projection</small><strong className={otlp.projection_present ? "good" : "critical"}>{otlp.projection_present ? `${otlp.record_count ?? 0} ${otlp.signal ?? "records"}` : "Missing"}</strong><span>{otlp.redacted_attribute_count ?? 0} content attributes redacted · {otlp.unmapped_attribute_count ?? 0} unmapped</span></div>}
       </div>
       <div className="runtime-trace-identifiers">
         <span>Sensor <code>{item.id}</code></span>
@@ -283,7 +296,11 @@ function PendingEnrollment({ enrollment, canWrite = false, busyAction = null, on
   busyAction?: string | null;
   onRevoke?: (enrollment: RuntimeSensorExpectedEnrollment) => void;
 }) {
-  const Icon = enrollment.source_contract === "openshell" ? ShieldCheck : Network;
+  const Icon = enrollment.source_contract === "openshell"
+    ? ShieldCheck
+    : enrollment.source_contract === "otlp_genai"
+      ? RadioTower
+      : Network;
   const revokeAction = `revoke:${enrollment.id}`;
   return <div className="runtime-pending-enrollment">
     <span><Icon aria-hidden="true" /></span>
