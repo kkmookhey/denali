@@ -2186,6 +2186,11 @@ def test_runtime_evidence_publication_is_atomic_and_links_exact_duplicates(
             "SELECT state FROM runtime_evidence_normalization_job WHERE id = %s::uuid",
             (job_id,),
         ).fetchone()[0] == "running"
+        assert connection.execute(
+            "SELECT count(*) FROM runtime_evidence_evaluation_job "
+            "WHERE normalization_job_id = %s::uuid",
+            (job_id,),
+        ).fetchone()[0] == 0
 
     monkeypatch.setattr(
         PostgresInventoryRepository,
@@ -2202,6 +2207,14 @@ def test_runtime_evidence_publication_is_atomic_and_links_exact_duplicates(
         result=result,
     )
     assert published["result"]["normalized_activities"] == 1
+    assert published["result"]["evaluation_state"] == "queued"
+    evaluation_job_id = published["result"]["evaluation_job_id"]
+    evaluation_status = repository.runtime_evidence_evaluation_job_status(
+        tenant_id, evaluation_job_id
+    )
+    assert evaluation_status is not None
+    assert evaluation_status["state"] == "queued"
+    assert str(evaluation_status["receipt_id"]) == receipt_id
 
     _, _, duplicate_receipt, duplicate_job = _reserve_and_accept(
         repository,
@@ -2231,6 +2244,8 @@ def test_runtime_evidence_publication_is_atomic_and_links_exact_duplicates(
         result=result,
     )
     assert duplicate_result["result"]["normalized_activities"] == 0
+    assert duplicate_result["result"]["evaluation_state"] == "queued"
+    assert duplicate_result["result"]["evaluation_job_id"] != evaluation_job_id
     with psycopg.connect(DSN) as connection:
         assert connection.execute(
             """
@@ -2238,6 +2253,11 @@ def test_runtime_evidence_publication_is_atomic_and_links_exact_duplicates(
             WHERE tenant_id = %s::uuid AND record_sha256 = %s
             """,
             (tenant_id, digest),
+        ).fetchone()[0] == 2
+        assert connection.execute(
+            "SELECT count(*) FROM runtime_evidence_evaluation_job "
+            "WHERE tenant_id = %s::uuid",
+            (tenant_id,),
         ).fetchone()[0] == 2
 
     _, _, conflict_receipt, conflict_job = _reserve_and_accept(
@@ -2271,6 +2291,373 @@ def test_runtime_evidence_publication_is_atomic_and_links_exact_duplicates(
             "SELECT count(*) FROM runtime_evidence_activity_link WHERE tenant_id = %s::uuid",
             (tenant_id,),
         ).fetchone()[0] == 2
+
+
+def test_runtime_evidence_evaluation_is_atomic_retryable_and_tenant_scoped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeEvaluation{uuid.uuid4().hex}")
+    other_tenant = repository.resolve_tenant(
+        f"org_RuntimeEvaluationOther{uuid.uuid4().hex}"
+    )
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+    _, _, receipt_id, normalization_job_id = _reserve_and_accept(
+        repository,
+        identity,
+        label="evaluation-atomic",
+        sequence_start=1,
+        sequence_end=1,
+        observed_at=observed_at,
+    )
+    normalization_claim = repository.claim_runtime_evidence_job(
+        normalization_job_id, lease_seconds=60
+    )
+    assert normalization_claim is not None
+    connection_id = f"runtime-evidence:{identity['sensor_id']}:epoch:1"
+    inventory, activity = _runtime_publish_batches(
+        connection_id,
+        f"runtime-evidence:{receipt_id}",
+        _digest("evaluation-atomic-record"),
+        claim=normalization_claim,
+    )
+    published = repository.publish_runtime_evidence_job(
+        normalization_job_id,
+        tenant_id,
+        attempt_count=int(normalization_claim["attempt_count"]),
+        inventory=inventory,
+        activity=activity,
+        findings=None,
+        result={
+            "normalized_activities": 1,
+            "normalized_assets": 0,
+            "normalized_findings": 0,
+            "normalized_issues": 0,
+            "normalized_detections": 0,
+            "evaluation_state": "not_requested",
+            "coverage_state": "complete",
+        },
+    )
+    evaluation_job_id = published["result"]["evaluation_job_id"]
+    assert repository.runtime_evidence_evaluation_job_status(
+        other_tenant, evaluation_job_id
+    ) is None
+    first = repository.claim_runtime_evidence_evaluation_job(
+        evaluation_job_id, lease_seconds=60
+    )
+    assert first is not None and int(first["attempt_count"]) == 1
+
+    original_evaluate_issues = repository.evaluate_issues
+
+    def fail_after_detections(_tenant_id: str, *, _connection=None):
+        raise RuntimeError("injected issue evaluation failure")
+
+    monkeypatch.setattr(repository, "evaluate_issues", fail_after_detections)
+    with pytest.raises(RuntimeError, match="injected issue"):
+        repository.publish_runtime_evidence_evaluation_job(
+            evaluation_job_id,
+            attempt_count=int(first["attempt_count"]),
+            behavior_reasoner_configured=False,
+        )
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM runtime_detection_rule_evaluation "
+            "WHERE tenant_id = %s::uuid",
+            (tenant_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT count(*) FROM issue_rule_evaluation WHERE tenant_id = %s::uuid",
+            (tenant_id,),
+        ).fetchone()[0] == 0
+    assert repository.record_runtime_evidence_evaluation_failure(
+        evaluation_job_id,
+        attempt_count=int(first["attempt_count"]),
+        error_code="worker_unavailable",
+    ) is True
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_evidence_evaluation_job "
+            "SET available_at = now() - interval '1 second' WHERE id = %s::uuid",
+            (evaluation_job_id,),
+        )
+    second = repository.claim_runtime_evidence_evaluation_job(
+        evaluation_job_id, lease_seconds=60
+    )
+    assert second is not None and int(second["attempt_count"]) == 2
+    with pytest.raises(RuntimeEvidenceClaimLost, match="no longer claimable"):
+        repository.publish_runtime_evidence_evaluation_job(
+            evaluation_job_id,
+            attempt_count=int(first["attempt_count"]),
+            behavior_reasoner_configured=False,
+        )
+
+    monkeypatch.setattr(repository, "evaluate_issues", original_evaluate_issues)
+    completed = repository.publish_runtime_evidence_evaluation_job(
+        evaluation_job_id,
+        attempt_count=int(second["attempt_count"]),
+        behavior_reasoner_configured=False,
+    )
+    assert completed["state"] == "succeeded"
+    assert completed["behavior_state"] == "unsupported"
+    assert completed["behavior_job_id"] is None
+    status = repository.runtime_evidence_evaluation_job_status(
+        tenant_id, evaluation_job_id
+    )
+    assert status is not None and status["state"] == "succeeded"
+    assert status["result"]["detection_rules_evaluated"] == 12
+    assert status["result"]["issue_rules_evaluated"] == 3
+    normalization_status = repository.runtime_evidence_job_status(
+        tenant_id, normalization_job_id
+    )
+    assert normalization_status is not None
+    assert normalization_status["result"]["evaluation_state"] == "partial"
+    assert normalization_status["result"]["evaluation_job_id"] == evaluation_job_id
+    assert repository.claim_runtime_evidence_evaluation_job(
+        evaluation_job_id, lease_seconds=60
+    ) is None
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM runtime_detection_rule_evaluation "
+            "WHERE tenant_id = %s::uuid",
+            (tenant_id,),
+        ).fetchone()[0] == 13
+        assert connection.execute(
+            "SELECT state FROM runtime_detection_rule_evaluation "
+            "WHERE tenant_id = %s::uuid AND rule_uid = %s",
+            (tenant_id, "DENALI-RUNTIME-BEHAVIORAL-001"),
+        ).fetchone()[0] == "not_supported"
+        assert connection.execute(
+            "SELECT count(*) FROM issue_rule_evaluation WHERE tenant_id = %s::uuid",
+            (tenant_id,),
+        ).fetchone()[0] == 3
+
+
+def test_runtime_evidence_evaluation_rejects_mismatched_normalization_receipt() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeEvalFk{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+    _, _, first_receipt, first_job = _reserve_and_accept(
+        repository,
+        identity,
+        label="evaluation-fk-first",
+        sequence_start=1,
+        sequence_end=1,
+        observed_at=observed_at,
+    )
+    _, _, second_receipt, _second_job = _reserve_and_accept(
+        repository,
+        identity,
+        label="evaluation-fk-second",
+        sequence_start=2,
+        sequence_end=2,
+        observed_at=observed_at + timedelta(seconds=10),
+    )
+    assert first_receipt != second_receipt
+    with psycopg.connect(DSN) as connection, pytest.raises(psycopg.Error):
+        connection.execute(
+            """
+            INSERT INTO runtime_evidence_evaluation_job
+              (tenant_id, normalization_job_id, receipt_id)
+            VALUES (%s::uuid, %s::uuid, %s::uuid)
+            """,
+            (tenant_id, first_job, second_receipt),
+        )
+
+
+def test_runtime_evidence_evaluation_reconciles_timeout_and_exhausted_lease() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeEvalLease{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    _, _, _, normalization_job_id = _reserve_and_accept(
+        repository,
+        identity,
+        label="evaluation-lease",
+        sequence_start=1,
+        sequence_end=1,
+        observed_at=datetime.now(UTC) - timedelta(minutes=1),
+    )
+    normalization = repository.claim_runtime_evidence_job(
+        normalization_job_id, lease_seconds=60
+    )
+    assert normalization is not None
+    completed = repository.complete_runtime_evidence_job(
+        normalization_job_id,
+        {"normalized_activities": 0, "coverage_state": "partial"},
+        attempt_count=int(normalization["attempt_count"]),
+    )
+    evaluation_job_id = str(completed["evaluation_job_id"])
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_evidence_evaluation_job SET max_attempts = 2 "
+            "WHERE id = %s::uuid",
+            (evaluation_job_id,),
+        )
+
+    first = repository.claim_runtime_evidence_evaluation_job(
+        evaluation_job_id, lease_seconds=60
+    )
+    assert first is not None and int(first["attempt_count"]) == 1
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_evidence_evaluation_job "
+            "SET lease_expires_at = now() - interval '1 second' WHERE id = %s::uuid",
+            (evaluation_job_id,),
+        )
+    assert repository.reconcile_runtime_evidence_evaluation_jobs(limit=10) == [
+        {"id": uuid.UUID(evaluation_job_id), "state": "queued"}
+    ]
+    status = repository.runtime_evidence_evaluation_job_status(
+        tenant_id, evaluation_job_id
+    )
+    assert status is not None
+    assert status["state"] == "queued"
+    assert status["error_code"] == "worker_timeout"
+    assert repository.claim_runtime_evidence_evaluation_job(
+        evaluation_job_id, lease_seconds=60
+    ) is None
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_evidence_evaluation_job "
+            "SET available_at = now() - interval '1 second' WHERE id = %s::uuid",
+            (evaluation_job_id,),
+        )
+    second = repository.claim_runtime_evidence_evaluation_job(
+        evaluation_job_id, lease_seconds=60
+    )
+    assert second is not None and int(second["attempt_count"]) == 2
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_evidence_evaluation_job "
+            "SET lease_expires_at = now() - interval '1 second' WHERE id = %s::uuid",
+            (evaluation_job_id,),
+        )
+    assert repository.reconcile_runtime_evidence_evaluation_jobs(limit=10) == [
+        {"id": uuid.UUID(evaluation_job_id), "state": "failed"}
+    ]
+    failed = repository.runtime_evidence_evaluation_job_status(
+        tenant_id, evaluation_job_id
+    )
+    assert failed is not None
+    assert failed["state"] == "failed"
+    assert failed["coverage_state"] == "failed"
+    assert failed["error_code"] == "lease_exhausted"
+    normalization_status = repository.runtime_evidence_job_status(
+        tenant_id, normalization_job_id
+    )
+    assert normalization_status is not None
+    assert normalization_status["result"]["evaluation_state"] == "failed"
+
+
+def test_behavior_jobs_preserve_each_evaluation_trigger_and_pending_successor() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeEvalBehavior{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+    connection_id = f"runtime-evidence:{identity['sensor_id']}:epoch:1"
+
+    def publish_and_evaluate(label: str, sequence: int) -> tuple[str, dict[str, object]]:
+        _, _, receipt_id, normalization_job_id = _reserve_and_accept(
+            repository,
+            identity,
+            label=label,
+            sequence_start=sequence,
+            sequence_end=sequence,
+            observed_at=observed_at + timedelta(seconds=sequence),
+        )
+        normalization = repository.claim_runtime_evidence_job(
+            normalization_job_id, lease_seconds=60
+        )
+        assert normalization is not None
+        inventory, activity = _runtime_publish_batches(
+            connection_id,
+            f"runtime-evidence:{receipt_id}",
+            _digest("behavior-record:stable"),
+            claim=normalization,
+        )
+        published = repository.publish_runtime_evidence_job(
+            normalization_job_id,
+            tenant_id,
+            attempt_count=int(normalization["attempt_count"]),
+            inventory=inventory,
+            activity=activity,
+            findings=None,
+            result={
+                "normalized_activities": 1,
+                "normalized_assets": 0,
+                "normalized_findings": 0,
+                "normalized_issues": 0,
+                "normalized_detections": 0,
+                "evaluation_state": "not_requested",
+                "coverage_state": "complete",
+            },
+        )
+        evaluation_job_id = str(published["result"]["evaluation_job_id"])
+        evaluation = repository.claim_runtime_evidence_evaluation_job(
+            evaluation_job_id, lease_seconds=60
+        )
+        assert evaluation is not None
+        completed = repository.publish_runtime_evidence_evaluation_job(
+            evaluation_job_id,
+            attempt_count=int(evaluation["attempt_count"]),
+            behavior_reasoner_configured=True,
+        )
+        return evaluation_job_id, completed
+
+    first_evaluation_id, first = publish_and_evaluate("behavior-first", 1)
+    assert first["behavior_state"] == "queued"
+    first_behavior_job_id = str(first["behavior_job_id"])
+    second_evaluation_id, second = publish_and_evaluate("behavior-second", 2)
+    assert second["behavior_state"] == "pending"
+    assert second["behavior_job_id"] is None
+    assert repository.materialize_pending_runtime_behavior_jobs(limit=10) == []
+
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_behavior_job SET max_attempts = 1 WHERE id = %s::uuid",
+            (first_behavior_job_id,),
+        )
+    behavior_claim = repository.claim_runtime_behavior_job(
+        first_behavior_job_id, lease_seconds=60
+    )
+    assert behavior_claim is not None
+    assert repository.record_runtime_behavior_job_failure(
+        first_behavior_job_id,
+        attempt_count=int(behavior_claim["attempt_count"]),
+        error_code="worker_unavailable",
+    ) is False
+    first_status = repository.runtime_evidence_evaluation_job_status(
+        tenant_id, first_evaluation_id
+    )
+    assert first_status is not None and first_status["behavior_state"] == "failed"
+
+    materialized = repository.materialize_pending_runtime_behavior_jobs(limit=10)
+    assert len(materialized) == 1
+    second_status = repository.runtime_evidence_evaluation_job_status(
+        tenant_id, second_evaluation_id
+    )
+    assert second_status is not None and second_status["behavior_state"] == "queued"
+    with psycopg.connect(DSN) as connection:
+        source_evaluation_id = connection.execute(
+            "SELECT source_evaluation_job_id FROM runtime_behavior_job WHERE id = %s::uuid",
+            (materialized[0],),
+        ).fetchone()[0]
+        behavioral_coverage = connection.execute(
+            "SELECT state FROM runtime_detection_rule_evaluation "
+            "WHERE tenant_id = %s::uuid AND rule_uid = %s",
+            (tenant_id, "DENALI-RUNTIME-BEHAVIORAL-001"),
+        ).fetchone()[0]
+    assert str(source_evaluation_id) == second_evaluation_id
+    assert behavioral_coverage == "failed"
 
 
 def test_runtime_evidence_finding_identity_preserves_lifecycle_observations() -> None:

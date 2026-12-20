@@ -36,6 +36,32 @@ class ViolationReasoner:
         )
 
 
+class UnavailableReasoner:
+    model_name = "openai/gpt-oss-safeguard-20b"
+    model_revision = "test-pinned-revision"
+
+    def classify(self, _canonical_input):
+        return ReasonerDecision(
+            ReasonerVerdict.INCONCLUSIVE,
+            ("reasoner_unavailable",),
+            ("valid_policy_reasoner_result",),
+            "The configured policy reasoner was unavailable.",
+        )
+
+
+class InconclusiveReasoner:
+    model_name = "openai/gpt-oss-safeguard-20b"
+    model_revision = "test-pinned-revision"
+
+    def classify(self, _canonical_input):
+        return ReasonerDecision(
+            ReasonerVerdict.INCONCLUSIVE,
+            ("insufficient_evidence",),
+            ("declared_tool_policy",),
+            "The bounded metadata did not support a reviewed verdict.",
+        )
+
+
 def _seed_attack(dsn: str, tenant_id: str) -> tuple[str, list[str]]:
     now = datetime.now(UTC)
     asset_id = str(uuid.uuid4())
@@ -197,6 +223,51 @@ def test_behavioral_job_persists_provenance_candidate_and_tenant_boundary() -> N
         )
 
 
+@pytest.mark.parametrize(
+    ("reasoner", "expected_rule_state", "expected_reasoner_status"),
+    [
+        (UnavailableReasoner(), "not_supported", "unavailable"),
+        (InconclusiveReasoner(), "partial", "inconclusive"),
+    ],
+)
+def test_behavioral_incomplete_reasoning_is_visible_and_never_a_candidate(
+    reasoner, expected_rule_state: str, expected_reasoner_status: str
+) -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_BehaviorGap{uuid.uuid4().hex}")
+    _seed_attack(DSN, tenant_id)
+    job, _ = repository.create_runtime_behavior_job(
+        tenant_id, window_hours=24, requested_by="user_admin"
+    )
+    job_id = str(job["id"])
+    claimed = repository.claim_runtime_behavior_job(job_id, lease_seconds=60)
+    assert claimed is not None
+    result = evaluate_behavioral_snapshot(
+        repository.load_behavioral_detection_snapshot(tenant_id, window_hours=24),
+        reasoner,
+    )
+    repository.complete_runtime_behavior_job(
+        job_id, result, attempt_count=int(claimed["attempt_count"])
+    )
+    assert repository.list_runtime_behavior_evaluations(tenant_id)[0][
+        "disposition"
+    ] == "inconclusive"
+    assert repository.list_runtime_detections(tenant_id) == []
+    evaluations = {
+        row["rule_uid"]: row
+        for row in repository.latest_runtime_detection_evaluations(tenant_id)
+    }
+    assert evaluations[BEHAVIORAL_RULE_UID]["state"] == expected_rule_state
+    with psycopg.connect(DSN) as connection:
+        stored_status = connection.execute(
+            "SELECT reasoner_status FROM runtime_behavior_job WHERE id = %s::uuid",
+            (job_id,),
+        ).fetchone()[0]
+    assert stored_status == expected_reasoner_status
+
+
 def test_expired_worker_lease_is_reclaimed_and_attempts_are_bounded() -> None:
     assert DSN
     migrate(DSN)
@@ -211,7 +282,18 @@ def test_expired_worker_lease_is_reclaimed_and_attempts_are_bounded() -> None:
     assert repository.claim_runtime_behavior_job(job_id, lease_seconds=60) is None
     with psycopg.connect(DSN) as connection:
         connection.execute(
-            "UPDATE runtime_behavior_job SET lease_expires_at = now() - interval '1 second' "
+            "UPDATE runtime_behavior_job SET lease_expires_at = now() - interval '1 second', "
+            "max_attempts = 2 "
+            "WHERE id = %s::uuid",
+            (job_id,),
+        )
+    assert repository.reconcile_runtime_behavior_jobs(limit=10) == [
+        {"id": uuid.UUID(job_id), "state": "queued"}
+    ]
+    assert repository.claim_runtime_behavior_job(job_id, lease_seconds=60) is None
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_behavior_job SET available_at = now() - interval '1 second' "
             "WHERE id = %s::uuid",
             (job_id,),
         )
@@ -229,22 +311,20 @@ def test_expired_worker_lease_is_reclaimed_and_attempts_are_bounded() -> None:
         )
     assert repository.runtime_behavior_job_status(tenant_id, job_id)["state"] == "running"
     assert (
-        repository.record_runtime_behavior_job_failure(
-            job_id,
-            "stale worker failure",
-            attempt_count=int(first["attempt_count"]),
-            max_attempts=2,
-        )
-        is False
+            repository.record_runtime_behavior_job_failure(
+                job_id,
+                attempt_count=int(first["attempt_count"]),
+                error_code="worker_unavailable",
+            )
+            is None
     )
     assert repository.runtime_behavior_job_status(tenant_id, job_id)["state"] == "running"
     assert (
-        repository.record_runtime_behavior_job_failure(
-            job_id,
-            "retry",
-            attempt_count=int(reclaimed["attempt_count"]),
-            max_attempts=2,
-        )
+            repository.record_runtime_behavior_job_failure(
+                job_id,
+                attempt_count=int(reclaimed["attempt_count"]),
+                error_code="worker_unavailable",
+            )
         is False
     )
     assert repository.runtime_behavior_job_status(tenant_id, job_id)["state"] == "failed"
@@ -276,3 +356,44 @@ def test_empty_behavioral_snapshot_is_unknown_not_complete() -> None:
         row["rule_uid"]: row for row in repository.latest_runtime_detection_evaluations(tenant_id)
     }
     assert evaluations[BEHAVIORAL_RULE_UID]["state"] == "unknown"
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT reasoner_status FROM runtime_behavior_job WHERE id = %s::uuid",
+            (job_id,),
+        ).fetchone()[0] == "abstained"
+
+
+def test_behavioral_reconciler_terminalizes_exhausted_lease_as_failed_coverage() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_BehaviorReconcile{uuid.uuid4().hex}")
+    job, _ = repository.create_runtime_behavior_job(
+        tenant_id, window_hours=24, requested_by="user_admin"
+    )
+    job_id = str(job["id"])
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_behavior_job SET max_attempts = 1 WHERE id = %s::uuid",
+            (job_id,),
+        )
+    claimed = repository.claim_runtime_behavior_job(job_id, lease_seconds=60)
+    assert claimed is not None
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            "UPDATE runtime_behavior_job "
+            "SET lease_expires_at = now() - interval '1 second' WHERE id = %s::uuid",
+            (job_id,),
+        )
+    assert repository.reconcile_runtime_behavior_jobs(limit=10) == [
+        {"id": uuid.UUID(job_id), "state": "failed"}
+    ]
+    status = repository.runtime_behavior_job_status(tenant_id, job_id)
+    assert status is not None
+    assert status["state"] == "failed"
+    assert status["error_code"] == "lease_exhausted"
+    evaluations = {
+        row["rule_uid"]: row
+        for row in repository.latest_runtime_detection_evaluations(tenant_id)
+    }
+    assert evaluations[BEHAVIORAL_RULE_UID]["state"] == "failed"

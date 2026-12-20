@@ -127,6 +127,15 @@ def snapshot(connection: Any, *, database_fingerprint: str) -> dict:
     imports = _jobs(connection, "vulnerability_import_job")
     behavior = _jobs(connection, "runtime_behavior_job") \
         if _exists(connection, "runtime_behavior_job") else []
+    runtime_evidence_normalization = _jobs(
+        connection, "runtime_evidence_normalization_job"
+    ) if _exists(connection, "runtime_evidence_normalization_job") else []
+    runtime_evidence_evaluation = _jobs(
+        connection, "runtime_evidence_evaluation_job"
+    ) if _exists(connection, "runtime_evidence_evaluation_job") else []
+    runtime_evidence_cleanup = _jobs(
+        connection, "runtime_evidence_object_cleanup_job"
+    ) if _exists(connection, "runtime_evidence_object_cleanup_job") else []
     writes = []
     if _exists(connection, "resource_write_request"):
         writes = connection.execute(
@@ -136,7 +145,15 @@ def snapshot(connection: Any, *, database_fingerprint: str) -> dict:
         ).fetchall()
         if len(writes) > MAX_ACTIVE_JOBS:
             raise ReadinessFailure("resource write metadata exceeds the migration budget")
-    durable_jobs = validation + collection + imports + behavior
+    durable_jobs = (
+        validation
+        + collection
+        + imports
+        + behavior
+        + runtime_evidence_normalization
+        + runtime_evidence_evaluation
+        + runtime_evidence_cleanup
+    )
     running = [row for row in durable_jobs if row["state"] == "running"]
     queued_non_github = [row for row in durable_jobs
                          if row["state"] == "queued"

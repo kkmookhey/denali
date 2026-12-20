@@ -143,11 +143,21 @@ paced durable retries, a separately leased idempotent object-cleanup worker, and
 redispatch reconciler. The operational contract and failure states are documented in
 [runtime evidence normalization and cleanup](../development/runtime-evidence-normalization.md).
 
-REG-004 deliberately ends successful normalization with `evaluation_state=not_requested`; REG-005
-will durably schedule issue and deterministic detection evaluation exactly once. The reviewed
-behavioral reasoner remains optional and may create a review candidate only. Failure, timeout,
-retry, stale lease, and worker replacement use one attempt per invocation, durable exponential
-backoff, and fenced atomic publication. The authenticated server sensor UUID replaces the
+REG-005 atomically creates one exact evaluation intent when REG-004 publishes normalized evidence.
+The evaluation worker resolves the tenant and receipt from its durable UUID, evaluates deterministic
+detections before dependent issues, and commits their conclusions, evidence links, coverage, job
+completion, and normalization-result projection in one fenced PostgreSQL transaction. Dispatch is
+at least once; unique work-item identity and idempotent correlation keys provide effectively-once
+committed conclusions. Failure, timeout, retry, stale lease, and worker replacement use one attempt
+per invocation, durable exponential backoff, and fenced publication.
+
+The reviewed behavioral reasoner remains optional and may create a review candidate only.
+Unconfigured, unavailable, inconclusive, abstained, and failed outcomes remain explicit incomplete
+coverage. Each automatic behavior job is linked to its exact source evaluation; if an older job
+occupies the rolling-deployment-compatible tenant slot, the new evaluation remains durably pending
+until the reconciler creates its successor. Deterministic publication never waits for inference,
+and model-only output cannot establish evidence or authorize response. The authenticated server
+sensor UUID replaces the
 sender-declared manifest sensor identity in every canonical scope, asset, and activity entity.
 Publication verifies the receipt-derived run and provenance before writing, and current snapshots
 advance monotonically by server receipt time plus receipt ID, so reverse worker completion cannot
@@ -165,7 +175,11 @@ introduces tenant-scoped records for:
 - replay nonce, upload intent, immutable receipt, digest, sequence interval, and source/server
   time;
 - contiguous checkpoint, gaps, loss receipts, contradictions, duplicates, and clock state; and
-- normalization job, attempt, fenced lease, bounded result/error metadata, and evaluation state.
+- normalization job, attempt, fenced lease, bounded result/error metadata, and evaluation state;
+- one evaluation job bound to the exact tenant/normalization/receipt triple, with a separate lease,
+  due time, semantic coverage, behavioral state, and bounded result/error metadata; and
+- optional behavioral jobs bound back to their exact source evaluation, with paced retries and
+  explicit reasoner outcome state.
 
 Composite tenant foreign keys defend every tenant-owned relationship. Runtime queries support
 pooled connections; the migration runs explicitly with the direct DSN under the repository's

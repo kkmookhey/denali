@@ -91,7 +91,7 @@ def test_unconfigured_reasoner_cannot_create_job_and_status_is_explicit() -> Non
     assert repository.job is None
 
 
-def test_dispatch_failure_terminalizes_committed_job_without_exposing_details() -> None:
+def test_dispatch_failure_leaves_committed_job_for_durable_reconciler() -> None:
     repository = BehaviorRepository()
 
     def unavailable(_job):
@@ -100,12 +100,13 @@ def test_dispatch_failure_terminalizes_committed_job_without_exposing_details() 
     with client(repository, dispatcher=unavailable) as api:
         response = api.post("/v1/detections/behavior/evaluations", json={})
 
-    assert response.status_code == 503
-    assert response.json() == {"detail": "behavioral runtime worker unavailable"}
-    assert repository.failed == (
-        "00000000-0000-4000-8000-000000000700",
-        "Unable to dispatch behavioral runtime worker.",
-    )
+    assert response.status_code == 202
+    assert response.json() == {
+        "id": "00000000-0000-4000-8000-000000000700",
+        "state": "queued",
+        "created": True,
+    }
+    assert repository.failed is None
 
 
 def test_job_status_is_uuid_bounded_and_not_found_outside_repository_scope() -> None:

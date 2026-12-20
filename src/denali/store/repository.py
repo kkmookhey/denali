@@ -7,6 +7,7 @@ import json
 import math
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -148,6 +149,25 @@ _RUNTIME_EVIDENCE_ERROR_SUMMARIES = {
     "worker_unavailable": "The evidence worker was unavailable.",
     "workload_binding_mismatch": "The bundle did not match its enrollment workload binding.",
 }
+_RUNTIME_EVIDENCE_EVALUATION_RESULT_FIELDS = {
+    "confirmed_detections",
+    "confirmed_issues",
+    "detection_rules_evaluated",
+    "issue_rules_evaluated",
+    "issue_evaluation_state",
+}
+_RUNTIME_EVIDENCE_EVALUATION_ERROR_SUMMARIES = {
+    "evaluation_failed": "Runtime evidence evaluation could not be completed.",
+    "lease_exhausted": "Runtime evidence evaluation exhausted its bounded retry attempts.",
+    "worker_timeout": "Runtime evidence evaluation exceeded its bounded execution window.",
+    "worker_unavailable": "The runtime evidence evaluation worker was unavailable.",
+}
+_RUNTIME_BEHAVIOR_ERROR_SUMMARIES = {
+    "evaluation_failed": "Behavioral runtime evaluation could not be completed.",
+    "lease_exhausted": "Behavioral runtime evaluation exhausted its bounded retry attempts.",
+    "worker_timeout": "Behavioral runtime evaluation exceeded its bounded execution window.",
+    "worker_unavailable": "The behavioral runtime evaluation worker was unavailable.",
+}
 _RUNTIME_RESPONSE_TARGET_KINDS = {
     "disable_agent_runtime": "ai_agent",
     "revoke_tool_access": "ai_tool",
@@ -281,6 +301,69 @@ def _runtime_evidence_error_summary(error_code: str) -> str:
         return _RUNTIME_EVIDENCE_ERROR_SUMMARIES[error_code]
     except KeyError:
         raise ValueError("runtime evidence error code is unsupported") from None
+
+
+def _runtime_evidence_evaluation_error_summary(error_code: str) -> str:
+    try:
+        return _RUNTIME_EVIDENCE_EVALUATION_ERROR_SUMMARIES[error_code]
+    except KeyError:
+        raise ValueError("runtime evidence evaluation error code is unsupported") from None
+
+
+def _runtime_behavior_error_summary(error_code: str) -> str:
+    try:
+        return _RUNTIME_BEHAVIOR_ERROR_SUMMARIES[error_code]
+    except KeyError:
+        raise ValueError("behavioral runtime error code is unsupported") from None
+
+
+def _runtime_evidence_evaluation_result_json(value: dict[str, Any]) -> str:
+    if not isinstance(value, dict):
+        raise ValueError("runtime evidence evaluation result must be an object")
+    if set(value) != _RUNTIME_EVIDENCE_EVALUATION_RESULT_FIELDS:
+        raise ValueError("runtime evidence evaluation result fields are invalid")
+    for field in (
+        "confirmed_detections",
+        "confirmed_issues",
+        "detection_rules_evaluated",
+        "issue_rules_evaluated",
+    ):
+        count = value.get(field)
+        if type(count) is not int or not 0 <= count <= 1_000_000:
+            raise ValueError(f"runtime evidence evaluation {field} is invalid")
+    if value.get("issue_evaluation_state") not in {
+        "complete",
+        "partial",
+        "unknown",
+        "failed",
+        "not_supported",
+    }:
+        raise ValueError("runtime evidence issue evaluation state is invalid")
+    try:
+        encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raise ValueError("runtime evidence evaluation result must contain JSON metadata") from None
+    if len(encoded.encode()) > _MAX_RUNTIME_EVIDENCE_RESULT_BYTES:
+        raise ValueError("runtime evidence evaluation result exceeds its safety limit")
+    return encoded
+
+
+def _runtime_evidence_evaluation_coverage(
+    detection_result: dict[str, Any], issue_result: dict[str, Any]
+) -> str:
+    states = {
+        str(item.get("state", "unknown"))
+        for item in detection_result.get("evaluations", ())
+        if isinstance(item, dict)
+    }
+    states.add(str(issue_result.get("evaluation_state", "unknown")))
+    if states == {CoverageState.COMPLETE.value}:
+        return CoverageState.COMPLETE.value
+    if states == {CoverageState.NOT_SUPPORTED.value}:
+        return CoverageState.NOT_SUPPORTED.value
+    if states <= {CoverageState.UNKNOWN.value, CoverageState.NOT_SUPPORTED.value}:
+        return CoverageState.UNKNOWN.value
+    return CoverageState.PARTIAL.value
 
 
 def _github_incomplete_retry_seed(
@@ -1534,10 +1617,20 @@ class PostgresInventoryRepository:
                         ELSE 'unknown' END = %s::text)
         """
 
-    def evaluate_runtime_detections(self, tenant_id: str) -> dict[str, Any]:
+    def evaluate_runtime_detections(
+        self,
+        tenant_id: str,
+        *,
+        _connection: psycopg.Connection[Any] | None = None,
+    ) -> dict[str, Any]:
         """Evaluate explainable detections without mutating their source observations."""
 
-        with self._connect(row_factory=dict_row) as connection:
+        connection_context = (
+            self._connect(row_factory=dict_row)
+            if _connection is None
+            else nullcontext(_connection)
+        )
+        with connection_context as connection:
             with connection.transaction():
                 _lock_tenant_evidence_mutation(connection, tenant_id)
                 snapshot = self._load_detection_snapshot(connection, tenant_id)
@@ -1764,23 +1857,11 @@ class PostgresInventoryRepository:
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"denali-runtime-behavior-job:{tenant_id}",),
                 )
-                connection.execute(
-                    """
-                    UPDATE runtime_behavior_job
-                    SET state = 'failed', completed_at = now(), lease_expires_at = NULL,
-                        error_summary = CASE WHEN state = 'queued'
-                          THEN 'Behavioral evaluation dispatch timed out.'
-                          ELSE 'Behavioral evaluation worker lease expired.' END
-                    WHERE tenant_id = %s::uuid
-                      AND ((state = 'running' AND lease_expires_at < now())
-                        OR (state = 'queued' AND created_at < now() - interval '30 minutes'))
-                    """,
-                    (tenant_id,),
-                )
                 row = connection.execute(
                     """
-                    INSERT INTO runtime_behavior_job (tenant_id, window_hours, requested_by)
-                    VALUES (%s::uuid, %s, %s)
+                    INSERT INTO runtime_behavior_job
+                      (tenant_id, window_hours, requested_by, reasoner_status)
+                    VALUES (%s::uuid, %s, %s, 'pending')
                     ON CONFLICT (tenant_id) WHERE state IN ('queued', 'running') DO NOTHING
                     RETURNING *
                     """,
@@ -1803,30 +1884,49 @@ class PostgresInventoryRepository:
     def claim_runtime_behavior_job(
         self, job_id: str, *, lease_seconds: int
     ) -> dict[str, Any] | None:
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86_400:
+            raise ValueError("behavioral runtime lease is invalid")
         with self._connect(row_factory=dict_row) as connection:
-            row = connection.execute(
-                """
-                UPDATE runtime_behavior_job
-                SET state = 'running', started_at = COALESCE(started_at, now()),
-                    attempt_count = attempt_count + 1,
-                    lease_expires_at = now() + make_interval(secs => %s)
-                WHERE id = %s::uuid AND attempt_count < 5
-                  AND (state = 'queued' OR (state = 'running' AND lease_expires_at < now()))
-                RETURNING *
-                """,
-                (lease_seconds, job_id),
-            ).fetchone()
+            with connection.transaction():
+                row = connection.execute(
+                    """
+                    UPDATE runtime_behavior_job
+                    SET state = 'running', started_at = COALESCE(started_at, now()),
+                        attempt_count = attempt_count + 1,
+                        lease_expires_at = now() + make_interval(secs => %s),
+                        error_code = NULL, error_summary = NULL,
+                        reasoner_status = 'running'
+                    WHERE id = %s::uuid AND state = 'queued'
+                      AND available_at <= now() AND attempt_count < max_attempts
+                    RETURNING *
+                    """,
+                    (lease_seconds, job_id),
+                ).fetchone()
+                if row is not None and row["source_evaluation_job_id"] is not None:
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_evaluation_job
+                        SET behavior_state = 'running'
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                          AND state = 'succeeded'
+                        """,
+                        (row["tenant_id"], row["source_evaluation_job_id"]),
+                    )
         return None if row is None else dict(row)
 
-    def set_runtime_behavior_call_id(self, job_id: str, call_id: str) -> None:
+    def set_runtime_behavior_call_id(self, job_id: str, call_id: str) -> bool:
+        if not 1 <= len(call_id) <= 256:
+            raise ValueError("behavioral runtime call identifier is invalid")
         with self._connect() as connection:
-            connection.execute(
+            row = connection.execute(
                 """
                 UPDATE runtime_behavior_job SET modal_call_id = %s
                 WHERE id = %s::uuid AND state IN ('queued', 'running')
+                RETURNING id
                 """,
-                (call_id[:500], job_id),
-            )
+                (call_id, job_id),
+            ).fetchone()
+        return row is not None
 
     def load_behavioral_detection_snapshot(
         self, tenant_id: str, *, window_hours: int
@@ -1984,6 +2084,15 @@ class PostgresInventoryRepository:
                     else "Model-assisted candidates require analyst confirmation; "
                     "model-only output cannot trigger containment."
                 )
+                reasoner_status = (
+                    "abstained"
+                    if result.windows_considered == 0
+                    else "unavailable"
+                    if reasoner_unavailable and result.windows_reasoned > 0
+                    else "inconclusive"
+                    if inconclusive_count or result.windows_truncated
+                    else "complete"
+                )
                 connection.execute(
                     """
                     INSERT INTO runtime_detection_rule_evaluation
@@ -2017,13 +2126,30 @@ class PostgresInventoryRepository:
                 updated = connection.execute(
                     """
                     UPDATE runtime_behavior_job
-                    SET state = 'succeeded', result = %s::jsonb, error_summary = NULL,
+                    SET state = 'succeeded', result = %s::jsonb,
+                        error_code = NULL, error_summary = NULL,
+                        reasoner_status = %s,
                         lease_expires_at = NULL, completed_at = now()
                     WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
-                    RETURNING id, state, result, created_at, started_at, completed_at
+                    RETURNING id, tenant_id, source_evaluation_job_id, state,
+                              reasoner_status, result, created_at, started_at, completed_at
                     """,
-                    (json.dumps(summary), job_id, attempt_count),
+                    (json.dumps(summary), reasoner_status, job_id, attempt_count),
                 ).fetchone()
+                if updated is not None and updated["source_evaluation_job_id"] is not None:
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_evaluation_job
+                        SET behavior_state = %s
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                          AND state = 'succeeded'
+                        """,
+                        (
+                            reasoner_status,
+                            updated["tenant_id"],
+                            updated["source_evaluation_job_id"],
+                        ),
+                    )
         if updated is None:
             raise RuntimeError("behavioral runtime job completion was not recorded")
         return dict(updated)
@@ -2031,37 +2157,88 @@ class PostgresInventoryRepository:
     def record_runtime_behavior_job_failure(
         self,
         job_id: str,
-        summary: str,
         *,
         attempt_count: int,
-        max_attempts: int,
-    ) -> bool:
+        error_code: str,
+        retryable: bool = True,
+    ) -> bool | None:
         if not 1 <= attempt_count <= 5:
             raise ValueError("behavioral reasoning attempt is invalid")
-        if not 1 <= max_attempts <= 5:
-            raise ValueError("behavioral reasoning attempts must be between 1 and 5")
+        summary = _runtime_behavior_error_summary(error_code)
         with self._connect(row_factory=dict_row) as connection:
-            row = connection.execute(
-                """
-                UPDATE runtime_behavior_job
-                SET state = CASE WHEN attempt_count < %s THEN 'queued' ELSE 'failed' END,
-                    modal_call_id = CASE WHEN attempt_count < %s THEN NULL ELSE modal_call_id END,
-                    lease_expires_at = NULL,
-                    completed_at = CASE WHEN attempt_count < %s THEN NULL ELSE now() END,
-                    error_summary = %s
-                WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
-                RETURNING state
-                """,
-                (
-                    max_attempts,
-                    max_attempts,
-                    max_attempts,
-                    summary[:500],
-                    job_id,
-                    attempt_count,
-                ),
-            ).fetchone()
-        return row is not None and row["state"] == "queued"
+            with connection.transaction():
+                row = connection.execute(
+                    """
+                    UPDATE runtime_behavior_job
+                    SET state = CASE
+                          WHEN %s AND attempt_count < max_attempts THEN 'queued'
+                          ELSE 'failed' END,
+                        modal_call_id = CASE
+                          WHEN %s AND attempt_count < max_attempts THEN NULL
+                          ELSE modal_call_id END,
+                        lease_expires_at = NULL,
+                        completed_at = CASE
+                          WHEN %s AND attempt_count < max_attempts THEN NULL
+                          ELSE now() END,
+                        available_at = CASE
+                          WHEN %s AND attempt_count < max_attempts
+                            THEN now() + make_interval(secs => %s)
+                          ELSE available_at END,
+                        error_code = %s, error_summary = %s,
+                        reasoner_status = CASE
+                          WHEN %s AND attempt_count < max_attempts THEN 'pending'
+                          ELSE 'failed' END
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND attempt_count = %s AND lease_expires_at > now()
+                    RETURNING tenant_id, source_evaluation_job_id, state
+                    """,
+                    (
+                        retryable,
+                        retryable,
+                        retryable,
+                        retryable,
+                        _runtime_evidence_retry_seconds(attempt_count),
+                        error_code,
+                        summary,
+                        retryable,
+                        job_id,
+                        attempt_count,
+                    ),
+                ).fetchone()
+                if row is None:
+                    return None
+                behavior_state = "queued" if row["state"] == "queued" else "failed"
+                if row["source_evaluation_job_id"] is not None:
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_evaluation_job
+                        SET behavior_state = %s
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                          AND state = 'succeeded'
+                        """,
+                        (
+                            behavior_state,
+                            row["tenant_id"],
+                            row["source_evaluation_job_id"],
+                        ),
+                    )
+                if row["state"] == "failed":
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_detection_rule_evaluation
+                          (tenant_id, rule_uid, state, confirmed_detections,
+                           incomplete_candidates, detail, evaluated_at)
+                        VALUES (%s::uuid, %s, 'failed', 0, 0, %s, now())
+                        ON CONFLICT (tenant_id, rule_uid)
+                        DO UPDATE SET state = EXCLUDED.state,
+                                      confirmed_detections = 0,
+                                      incomplete_candidates = 0,
+                                      detail = EXCLUDED.detail,
+                                      evaluated_at = EXCLUDED.evaluated_at
+                        """,
+                        (row["tenant_id"], BEHAVIORAL_RULE_UID, summary),
+                    )
+        return row["state"] == "queued"
 
     def fail_runtime_behavior_job(self, job_id: str, summary: str) -> None:
         with self._connect() as connection:
@@ -2075,12 +2252,113 @@ class PostgresInventoryRepository:
                 (summary[:500], job_id),
             )
 
+    def reconcile_runtime_behavior_jobs(
+        self, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Recover expired behavioral leases and expose terminal coverage gaps."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("behavioral runtime reconciliation limit is invalid")
+        reconciled: list[dict[str, Any]] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                rows = connection.execute(
+                    """
+                    SELECT id, tenant_id, source_evaluation_job_id,
+                           attempt_count, max_attempts
+                    FROM runtime_behavior_job
+                    WHERE state = 'running' AND lease_expires_at <= now()
+                    ORDER BY lease_expires_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for job in rows:
+                    exhausted = int(job["attempt_count"]) >= int(job["max_attempts"])
+                    state = "failed" if exhausted else "queued"
+                    error_code = "lease_exhausted" if exhausted else "worker_timeout"
+                    connection.execute(
+                        """
+                        UPDATE runtime_behavior_job
+                        SET state = %s,
+                            completed_at = CASE WHEN %s THEN now() ELSE NULL END,
+                            lease_expires_at = NULL, modal_call_id = NULL,
+                            error_code = %s, error_summary = %s,
+                            reasoner_status = CASE WHEN %s THEN 'failed' ELSE 'pending' END,
+                            available_at = CASE WHEN %s THEN available_at
+                              ELSE now() + make_interval(secs => %s) END
+                        WHERE id = %s::uuid AND state = 'running'
+                        """,
+                        (
+                            state,
+                            exhausted,
+                            error_code,
+                            _runtime_behavior_error_summary(error_code),
+                            exhausted,
+                            exhausted,
+                            _runtime_evidence_retry_seconds(int(job["attempt_count"])),
+                            job["id"],
+                        ),
+                    )
+                    if job["source_evaluation_job_id"] is not None:
+                        connection.execute(
+                            """
+                            UPDATE runtime_evidence_evaluation_job
+                            SET behavior_state = %s
+                            WHERE tenant_id = %s::uuid AND id = %s::uuid
+                              AND state = 'succeeded'
+                            """,
+                            (
+                                state,
+                                job["tenant_id"],
+                                job["source_evaluation_job_id"],
+                            ),
+                        )
+                    if exhausted:
+                        connection.execute(
+                            """
+                            INSERT INTO runtime_detection_rule_evaluation
+                              (tenant_id, rule_uid, state, confirmed_detections,
+                               incomplete_candidates, detail, evaluated_at)
+                            VALUES (%s::uuid, %s, 'failed', 0, 0, %s, now())
+                            ON CONFLICT (tenant_id, rule_uid)
+                            DO UPDATE SET state = EXCLUDED.state,
+                                          confirmed_detections = 0,
+                                          incomplete_candidates = 0,
+                                          detail = EXCLUDED.detail,
+                                          evaluated_at = EXCLUDED.evaluated_at
+                            """,
+                            (
+                                job["tenant_id"],
+                                BEHAVIORAL_RULE_UID,
+                                _runtime_behavior_error_summary(error_code),
+                            ),
+                        )
+                    reconciled.append({"id": job["id"], "state": state})
+        return reconciled
+
+    def list_due_runtime_behavior_jobs(self, *, limit: int = 100) -> list[str]:
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("behavioral runtime dispatch limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id FROM runtime_behavior_job
+                WHERE state = 'queued' AND available_at <= now()
+                  AND attempt_count < max_attempts
+                ORDER BY available_at, created_at, id
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
     def runtime_behavior_job_status(self, tenant_id: str, job_id: str) -> dict[str, Any] | None:
         with self._connect(row_factory=dict_row) as connection:
             row = connection.execute(
                 """
-                SELECT id, state, window_hours, attempt_count, result,
-                       CASE WHEN state = 'failed' THEN 'evaluation_failed' END AS error_code,
+                SELECT id, state, window_hours, attempt_count, result, error_code,
                        created_at, started_at, completed_at
                 FROM runtime_behavior_job
                 WHERE tenant_id = %s::uuid AND id = %s::uuid
@@ -2093,8 +2371,7 @@ class PostgresInventoryRepository:
         with self._connect(row_factory=dict_row) as connection:
             row = connection.execute(
                 """
-                SELECT id, state, window_hours, attempt_count, result,
-                       CASE WHEN state = 'failed' THEN 'evaluation_failed' END AS error_code,
+                SELECT id, state, window_hours, attempt_count, result, error_code,
                        created_at, started_at, completed_at
                 FROM runtime_behavior_job
                 WHERE tenant_id = %s::uuid
@@ -3412,10 +3689,20 @@ class PostgresInventoryRepository:
             "open_by_severity": {row["severity"]: row["count"] for row in open_by_severity},
         }
 
-    def evaluate_issues(self, tenant_id: str) -> dict[str, Any]:
+    def evaluate_issues(
+        self,
+        tenant_id: str,
+        *,
+        _connection: psycopg.Connection[Any] | None = None,
+    ) -> dict[str, Any]:
         """Recompute deterministic issues from currently active evidence."""
 
-        with self._connect(row_factory=dict_row) as connection:
+        connection_context = (
+            self._connect(row_factory=dict_row)
+            if _connection is None
+            else nullcontext(_connection)
+        )
+        with connection_context as connection:
             with connection.transaction():
                 _lock_tenant_evidence_mutation(connection, tenant_id)
                 snapshot = self._load_correlation_snapshot(connection, tenant_id)
@@ -8296,7 +8583,50 @@ class PostgresInventoryRepository:
         *,
         attempt_count: int,
     ) -> dict[str, Any]:
-        encoded = _runtime_evidence_result_json(result)
+        active = connection.execute(
+            """
+            SELECT tenant_id, receipt_id
+            FROM runtime_evidence_normalization_job
+            WHERE id = %s::uuid AND state = 'running' AND attempt_count = %s
+              AND lease_expires_at > now()
+            FOR UPDATE
+            """,
+            (job_id, attempt_count),
+        ).fetchone()
+        if active is None:
+            raise RuntimeEvidenceClaimLost("runtime evidence job is no longer claimable")
+        evaluation = connection.execute(
+            """
+            INSERT INTO runtime_evidence_evaluation_job
+              (tenant_id, normalization_job_id, receipt_id)
+            VALUES (%s::uuid, %s::uuid, %s::uuid)
+            ON CONFLICT (tenant_id, normalization_job_id) DO NOTHING
+            RETURNING id
+            """,
+            (active["tenant_id"], job_id, active["receipt_id"]),
+        ).fetchone()
+        if evaluation is None:
+            evaluation = connection.execute(
+                """
+                SELECT id, receipt_id
+                FROM runtime_evidence_evaluation_job
+                WHERE tenant_id = %s::uuid AND normalization_job_id = %s::uuid
+                """,
+                (active["tenant_id"], job_id),
+            ).fetchone()
+            if evaluation is None or str(evaluation["receipt_id"]) != str(active["receipt_id"]):
+                raise RuntimeEvidenceProvenanceMismatch(
+                    "runtime evidence evaluation does not match the active receipt"
+                )
+        evaluation_job_id = str(evaluation["id"])
+        persisted_result = {
+            **result,
+            "evaluation_job_id": evaluation_job_id,
+            "evaluation_state": "queued",
+            "normalized_issues": 0,
+            "normalized_detections": 0,
+        }
+        encoded = _runtime_evidence_result_json(persisted_result)
         row = connection.execute(
             """
             UPDATE runtime_evidence_normalization_job
@@ -8338,7 +8668,8 @@ class PostgresInventoryRepository:
             "state": row["state"],
             "completed_at": row["completed_at"],
             "cleanup_job_id": cleanup_job_id,
-            "result": result,
+            "evaluation_job_id": evaluation_job_id,
+            "result": persisted_result,
         }
 
     def record_runtime_evidence_job_failure(
@@ -8497,6 +8828,458 @@ class PostgresInventoryRepository:
                 (limit,),
             ).fetchall()
         return [str(row[0]) for row in rows]
+
+    def claim_runtime_evidence_evaluation_job(
+        self, job_id: str, *, lease_seconds: int
+    ) -> dict[str, Any] | None:
+        """Claim one identifier-only evaluation attempt and project its running state."""
+
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 86_400:
+            raise ValueError("runtime evidence evaluation lease is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                row = connection.execute(
+                    """
+                    UPDATE runtime_evidence_evaluation_job
+                    SET state = 'running', started_at = COALESCE(started_at, now()),
+                        attempt_count = attempt_count + 1,
+                        lease_expires_at = now() + make_interval(secs => %s),
+                        error_code = NULL, error_summary = NULL,
+                        coverage_state = NULL
+                    WHERE id = %s::uuid AND state = 'queued'
+                      AND available_at <= now() AND attempt_count < max_attempts
+                    RETURNING *
+                    """,
+                    (lease_seconds, job_id),
+                ).fetchone()
+                if row is not None:
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_normalization_job
+                        SET result = jsonb_set(result, '{evaluation_state}', '"running"')
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                          AND state = 'succeeded'
+                        """,
+                        (row["tenant_id"], row["normalization_job_id"]),
+                    )
+        return None if row is None else dict(row)
+
+    def set_runtime_evidence_evaluation_call_id(
+        self, job_id: str, call_id: str
+    ) -> bool:
+        if not 1 <= len(call_id) <= 256:
+            raise ValueError("runtime evidence evaluation call identifier is invalid")
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                UPDATE runtime_evidence_evaluation_job
+                SET modal_call_id = %s
+                WHERE id = %s::uuid AND state IN ('queued', 'running')
+                RETURNING id
+                """,
+                (call_id, job_id),
+            ).fetchone()
+        return row is not None
+
+    def publish_runtime_evidence_evaluation_job(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        behavior_reasoner_configured: bool,
+    ) -> dict[str, Any]:
+        """Atomically derive detections then issues and fence the evaluation result."""
+
+        if type(attempt_count) is not int or not 1 <= attempt_count <= 5:
+            raise ValueError("runtime evidence evaluation attempt is invalid")
+        if type(behavior_reasoner_configured) is not bool:
+            raise ValueError("behavioral reasoner configuration state is invalid")
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                job = connection.execute(
+                    """
+                    SELECT * FROM runtime_evidence_evaluation_job
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND attempt_count = %s AND lease_expires_at > now()
+                    FOR UPDATE
+                    """,
+                    (job_id, attempt_count),
+                ).fetchone()
+                if job is None:
+                    raise RuntimeEvidenceClaimLost(
+                        "runtime evidence evaluation is no longer claimable"
+                    )
+                tenant_id = str(job["tenant_id"])
+                _lock_tenant_evidence_mutation(connection, tenant_id)
+                detection_result = self.evaluate_runtime_detections(
+                    tenant_id, _connection=connection
+                )
+                issue_result = self.evaluate_issues(tenant_id, _connection=connection)
+                coverage_state = _runtime_evidence_evaluation_coverage(
+                    detection_result, issue_result
+                )
+                result = {
+                    "confirmed_detections": int(
+                        detection_result.get("confirmed_detections", 0)
+                    ),
+                    "confirmed_issues": int(issue_result.get("confirmed_issues", 0)),
+                    "detection_rules_evaluated": len(
+                        detection_result.get("evaluations", ())
+                    ),
+                    "issue_rules_evaluated": 3,
+                    "issue_evaluation_state": str(
+                        issue_result.get("evaluation_state", "unknown")
+                    ),
+                }
+                encoded_result = _runtime_evidence_evaluation_result_json(result)
+                behavior_job_id: str | None = None
+                if behavior_reasoner_configured:
+                    behavior_job = connection.execute(
+                        """
+                        INSERT INTO runtime_behavior_job
+                          (tenant_id, window_hours, requested_by,
+                           source_evaluation_job_id, reasoner_status)
+                        VALUES (%s::uuid, 24, %s, %s::uuid, 'pending')
+                        ON CONFLICT DO NOTHING
+                        RETURNING id
+                        """,
+                        (tenant_id, f"system:runtime-evidence:{job_id}", job_id),
+                    ).fetchone()
+                    if behavior_job is not None:
+                        behavior_job_id = str(behavior_job["id"])
+                        behavior_state = "queued"
+                    else:
+                        behavior_state = "pending"
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_detection_rule_evaluation
+                          (tenant_id, rule_uid, state, confirmed_detections,
+                           incomplete_candidates, detail, evaluated_at)
+                        VALUES (%s::uuid, %s, 'unknown', 0, 0, %s, now())
+                        ON CONFLICT (tenant_id, rule_uid)
+                        DO UPDATE SET state = EXCLUDED.state,
+                                      confirmed_detections = 0,
+                                      incomplete_candidates = 0,
+                                      detail = EXCLUDED.detail,
+                                      evaluated_at = EXCLUDED.evaluated_at
+                        """,
+                        (
+                            tenant_id,
+                            BEHAVIORAL_RULE_UID,
+                            "Behavioral policy reasoning is durably queued; no model-only "
+                            "conclusion may authorize response.",
+                        ),
+                    )
+                else:
+                    behavior_state = "unsupported"
+                    evaluated_at = datetime.now(UTC)
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_detection_rule_evaluation
+                          (tenant_id, rule_uid, state, confirmed_detections,
+                           incomplete_candidates, detail, evaluated_at)
+                        VALUES (%s::uuid, %s, 'not_supported', 0, 0, %s, %s)
+                        ON CONFLICT (tenant_id, rule_uid)
+                        DO UPDATE SET state = EXCLUDED.state,
+                                      confirmed_detections = 0,
+                                      incomplete_candidates = 0,
+                                      detail = EXCLUDED.detail,
+                                      evaluated_at = EXCLUDED.evaluated_at
+                        """,
+                        (
+                            tenant_id,
+                            BEHAVIORAL_RULE_UID,
+                            "The reviewed behavioral policy reasoner is not configured; "
+                            "deterministic evaluation completed independently.",
+                            evaluated_at,
+                        ),
+                    )
+                updated = connection.execute(
+                    """
+                    UPDATE runtime_evidence_evaluation_job
+                    SET state = 'succeeded', coverage_state = %s,
+                        behavior_state = %s, result = %s::jsonb,
+                        error_code = NULL, error_summary = NULL,
+                        completed_at = now(), lease_expires_at = NULL
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND attempt_count = %s AND lease_expires_at > now()
+                    RETURNING id, tenant_id, normalization_job_id, receipt_id,
+                              state, coverage_state, behavior_state,
+                              result, created_at, started_at, completed_at
+                    """,
+                    (
+                        coverage_state,
+                        behavior_state,
+                        encoded_result,
+                        job_id,
+                        attempt_count,
+                    ),
+                ).fetchone()
+                if updated is None:
+                    raise RuntimeEvidenceClaimLost(
+                        "runtime evidence evaluation completion lost its claim"
+                    )
+                normalization = connection.execute(
+                    """
+                    SELECT result FROM runtime_evidence_normalization_job
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                      AND receipt_id = %s::uuid AND state = 'succeeded'
+                    FOR UPDATE
+                    """,
+                    (
+                        tenant_id,
+                        job["normalization_job_id"],
+                        job["receipt_id"],
+                    ),
+                ).fetchone()
+                if normalization is None:
+                    raise RuntimeEvidenceProvenanceMismatch(
+                        "runtime evidence evaluation lost its normalization provenance"
+                    )
+                normalization_result = dict(normalization["result"])
+                normalization_result.update(
+                    {
+                        "evaluation_job_id": job_id,
+                        "evaluation_state": (
+                            "complete" if coverage_state == "complete" else "partial"
+                        ),
+                        "normalized_detections": result["confirmed_detections"],
+                        "normalized_issues": result["confirmed_issues"],
+                    }
+                )
+                connection.execute(
+                    """
+                    UPDATE runtime_evidence_normalization_job SET result = %s::jsonb
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                    """,
+                    (
+                        _runtime_evidence_result_json(normalization_result),
+                        tenant_id,
+                        job["normalization_job_id"],
+                    ),
+                )
+        response = dict(updated)
+        response["behavior_job_id"] = behavior_job_id
+        return response
+
+    def record_runtime_evidence_evaluation_failure(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        error_code: str,
+        retryable: bool = True,
+    ) -> bool | None:
+        """Requeue or terminally fail the current fenced evaluation attempt."""
+
+        summary = _runtime_evidence_evaluation_error_summary(error_code)
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                row = connection.execute(
+                    """
+                    UPDATE runtime_evidence_evaluation_job
+                    SET state = CASE
+                          WHEN %s AND attempt_count < max_attempts THEN 'queued'
+                          ELSE 'failed' END,
+                        coverage_state = CASE
+                          WHEN %s AND attempt_count < max_attempts THEN NULL
+                          ELSE 'failed' END,
+                        completed_at = CASE
+                          WHEN %s AND attempt_count < max_attempts THEN NULL
+                          ELSE now() END,
+                        lease_expires_at = NULL,
+                        modal_call_id = CASE
+                          WHEN %s AND attempt_count < max_attempts THEN NULL
+                          ELSE modal_call_id END,
+                        error_code = %s, error_summary = %s,
+                        available_at = CASE
+                          WHEN %s AND attempt_count < max_attempts
+                            THEN now() + make_interval(secs => %s)
+                          ELSE available_at END
+                    WHERE id = %s::uuid AND state = 'running'
+                      AND attempt_count = %s AND lease_expires_at > now()
+                    RETURNING tenant_id, normalization_job_id, state
+                    """,
+                    (
+                        retryable,
+                        retryable,
+                        retryable,
+                        retryable,
+                        error_code,
+                        summary,
+                        retryable,
+                        _runtime_evidence_retry_seconds(attempt_count),
+                        job_id,
+                        attempt_count,
+                    ),
+                ).fetchone()
+                if row is None:
+                    return None
+                projected_state = "queued" if row["state"] == "queued" else "failed"
+                connection.execute(
+                    """
+                    UPDATE runtime_evidence_normalization_job
+                    SET result = jsonb_set(result, '{evaluation_state}', %s::jsonb)
+                    WHERE tenant_id = %s::uuid AND id = %s::uuid
+                      AND state = 'succeeded'
+                    """,
+                    (
+                        json.dumps(projected_state),
+                        row["tenant_id"],
+                        row["normalization_job_id"],
+                    ),
+                )
+        return row["state"] == "queued"
+
+    def reconcile_runtime_evidence_evaluation_jobs(
+        self, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Recover expired evaluation leases without trusting process-local state."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence evaluation reconciliation limit is invalid")
+        reconciled: list[dict[str, Any]] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                rows = connection.execute(
+                    """
+                    SELECT id, tenant_id, normalization_job_id,
+                           attempt_count, max_attempts
+                    FROM runtime_evidence_evaluation_job
+                    WHERE state = 'running' AND lease_expires_at <= now()
+                    ORDER BY lease_expires_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for job in rows:
+                    exhausted = int(job["attempt_count"]) >= int(job["max_attempts"])
+                    state = "failed" if exhausted else "queued"
+                    error_code = "lease_exhausted" if exhausted else "worker_timeout"
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_evaluation_job
+                        SET state = %s,
+                            coverage_state = CASE WHEN %s THEN 'failed' ELSE NULL END,
+                            completed_at = CASE WHEN %s THEN now() ELSE NULL END,
+                            lease_expires_at = NULL, modal_call_id = NULL,
+                            error_code = %s, error_summary = %s,
+                            available_at = CASE WHEN %s THEN available_at
+                              ELSE now() + make_interval(secs => %s) END
+                        WHERE id = %s::uuid AND state = 'running'
+                        """,
+                        (
+                            state,
+                            exhausted,
+                            exhausted,
+                            error_code,
+                            _runtime_evidence_evaluation_error_summary(error_code),
+                            exhausted,
+                            _runtime_evidence_retry_seconds(int(job["attempt_count"])),
+                            job["id"],
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_normalization_job
+                        SET result = jsonb_set(result, '{evaluation_state}', %s::jsonb)
+                        WHERE tenant_id = %s::uuid AND id = %s::uuid
+                          AND state = 'succeeded'
+                        """,
+                        (
+                            json.dumps(state),
+                            job["tenant_id"],
+                            job["normalization_job_id"],
+                        ),
+                    )
+                    reconciled.append({"id": job["id"], "state": state})
+        return reconciled
+
+    def list_due_runtime_evidence_evaluation_jobs(
+        self, *, limit: int = 100
+    ) -> list[str]:
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("runtime evidence evaluation dispatch limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id FROM runtime_evidence_evaluation_job
+                WHERE state = 'queued' AND available_at <= now()
+                  AND attempt_count < max_attempts
+                ORDER BY available_at, created_at, id
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def runtime_evidence_evaluation_job_status(
+        self, tenant_id: str, job_id: str
+    ) -> dict[str, Any] | None:
+        with self._connect(row_factory=dict_row) as connection:
+            row = connection.execute(
+                """
+                SELECT id, normalization_job_id, receipt_id, state,
+                       coverage_state, behavior_state, attempt_count,
+                       max_attempts, result, error_code, error_summary,
+                       created_at, started_at, completed_at
+                FROM runtime_evidence_evaluation_job
+                WHERE tenant_id = %s::uuid AND id = %s::uuid
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def materialize_pending_runtime_behavior_jobs(
+        self, *, limit: int = 100
+    ) -> list[str]:
+        """Create exact source-bound child jobs when the legacy active slot is free."""
+
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("behavioral runtime materialization limit is invalid")
+        created: list[str] = []
+        with self._connect(row_factory=dict_row) as connection:
+            with connection.transaction():
+                rows = connection.execute(
+                    """
+                    SELECT id, tenant_id
+                    FROM runtime_evidence_evaluation_job
+                    WHERE state = 'succeeded' AND behavior_state = 'pending'
+                    ORDER BY completed_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+                for evaluation in rows:
+                    child = connection.execute(
+                        """
+                        INSERT INTO runtime_behavior_job
+                          (tenant_id, window_hours, requested_by,
+                           source_evaluation_job_id, reasoner_status)
+                        VALUES (%s::uuid, 24, %s, %s::uuid, 'pending')
+                        ON CONFLICT DO NOTHING
+                        RETURNING id
+                        """,
+                        (
+                            evaluation["tenant_id"],
+                            f"system:runtime-evidence:{evaluation['id']}",
+                            evaluation["id"],
+                        ),
+                    ).fetchone()
+                    if child is None:
+                        continue
+                    connection.execute(
+                        """
+                        UPDATE runtime_evidence_evaluation_job
+                        SET behavior_state = 'queued'
+                        WHERE id = %s::uuid AND behavior_state = 'pending'
+                        """,
+                        (evaluation["id"],),
+                    )
+                    created.append(str(child["id"]))
+        return created
 
     def expire_runtime_evidence_uploads(self, *, limit: int = 100) -> list[str]:
         """Expire bounded abandoned uploads and durably schedule their object cleanup."""

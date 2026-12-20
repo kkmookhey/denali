@@ -50,6 +50,7 @@ from denali.store.repository import (
 )
 from denali.worker_limits import (
     RUNTIME_EVIDENCE_CLEANUP_WORKER_LEASE_SECONDS,
+    RUNTIME_EVIDENCE_EVALUATION_WORKER_LEASE_SECONDS,
     RUNTIME_EVIDENCE_WORKER_LEASE_SECONDS,
 )
 
@@ -104,6 +105,33 @@ class RuntimeEvidenceWorkerRepository(Protocol):
         retryable: bool = True,
     ) -> bool | None: ...
 
+    def claim_runtime_evidence_evaluation_job(
+        self, job_id: str, *, lease_seconds: int
+    ) -> dict[str, Any] | None: ...
+
+    def publish_runtime_evidence_evaluation_job(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        behavior_reasoner_configured: bool,
+    ) -> dict[str, Any]: ...
+
+    def record_runtime_evidence_evaluation_failure(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        error_code: str,
+        retryable: bool = True,
+    ) -> bool | None: ...
+
+    def set_runtime_evidence_evaluation_call_id(
+        self, job_id: str, call_id: str
+    ) -> bool: ...
+
+    def set_runtime_behavior_call_id(self, job_id: str, call_id: str) -> bool: ...
+
     def claim_runtime_evidence_cleanup_job(
         self, job_id: str, *, lease_seconds: int
     ) -> dict[str, Any] | None: ...
@@ -123,6 +151,10 @@ class RuntimeEvidenceWorkerRepository(Protocol):
 
     def reconcile_runtime_evidence_jobs(self, *, limit: int) -> list[dict[str, Any]]: ...
 
+    def reconcile_runtime_evidence_evaluation_jobs(
+        self, *, limit: int
+    ) -> list[dict[str, Any]]: ...
+
     def reconcile_runtime_evidence_cleanup_jobs(
         self, *, limit: int
     ) -> list[dict[str, Any]]: ...
@@ -130,6 +162,14 @@ class RuntimeEvidenceWorkerRepository(Protocol):
     def expire_runtime_evidence_uploads(self, *, limit: int) -> list[str]: ...
 
     def list_due_runtime_evidence_jobs(self, *, limit: int) -> list[str]: ...
+
+    def list_due_runtime_evidence_evaluation_jobs(self, *, limit: int) -> list[str]: ...
+
+    def materialize_pending_runtime_behavior_jobs(self, *, limit: int) -> list[str]: ...
+
+    def reconcile_runtime_behavior_jobs(self, *, limit: int) -> list[dict[str, Any]]: ...
+
+    def list_due_runtime_behavior_jobs(self, *, limit: int) -> list[str]: ...
 
     def list_due_runtime_evidence_cleanup_jobs(self, *, limit: int) -> list[str]: ...
 
@@ -153,6 +193,8 @@ class _PrivacyBoundaryError(ValueError):
 def reconcile_and_dispatch_runtime_evidence(
     repository: RuntimeEvidenceWorkerRepository,
     normalization_dispatcher: Callable[[str], str | None],
+    evaluation_dispatcher: Callable[[str], str | None],
+    behavior_dispatcher: Callable[[str], str | None],
     cleanup_dispatcher: Callable[[str], str | None],
     *,
     limit: int = 100,
@@ -162,11 +204,18 @@ def reconcile_and_dispatch_runtime_evidence(
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError("runtime evidence reconciliation limit is invalid")
     normalization_reconciled = repository.reconcile_runtime_evidence_jobs(limit=limit)
+    evaluation_reconciled = repository.reconcile_runtime_evidence_evaluation_jobs(limit=limit)
+    behavior_reconciled = repository.reconcile_runtime_behavior_jobs(limit=limit)
     cleanup_reconciled = repository.reconcile_runtime_evidence_cleanup_jobs(limit=limit)
     expired = repository.expire_runtime_evidence_uploads(limit=limit)
+    behavior_materialized = repository.materialize_pending_runtime_behavior_jobs(limit=limit)
     normalization_ids = repository.list_due_runtime_evidence_jobs(limit=limit)
+    evaluation_ids = repository.list_due_runtime_evidence_evaluation_jobs(limit=limit)
+    behavior_ids = repository.list_due_runtime_behavior_jobs(limit=limit)
     cleanup_ids = repository.list_due_runtime_evidence_cleanup_jobs(limit=limit)
     normalization_dispatched = 0
+    evaluation_dispatched = 0
+    behavior_dispatched = 0
     cleanup_dispatched = 0
     dispatch_failed = 0
     for job_id in normalization_ids:
@@ -177,6 +226,34 @@ def reconcile_and_dispatch_runtime_evidence(
             dispatch_failed += 1
             logger.error(
                 "runtime evidence normalization redispatch deferred (%s)",
+                type(error).__name__,
+                extra={"job_id": job_id},
+                exc_info=False,
+            )
+    for job_id in evaluation_ids:
+        try:
+            call_id = evaluation_dispatcher(job_id)
+            if call_id is not None:
+                repository.set_runtime_evidence_evaluation_call_id(job_id, call_id)
+                evaluation_dispatched += 1
+        except Exception as error:
+            dispatch_failed += 1
+            logger.error(
+                "runtime evidence evaluation redispatch deferred (%s)",
+                type(error).__name__,
+                extra={"job_id": job_id},
+                exc_info=False,
+            )
+    for job_id in behavior_ids:
+        try:
+            call_id = behavior_dispatcher(job_id)
+            if call_id is not None:
+                repository.set_runtime_behavior_call_id(job_id, call_id)
+                behavior_dispatched += 1
+        except Exception as error:
+            dispatch_failed += 1
+            logger.error(
+                "behavioral runtime redispatch deferred (%s)",
                 type(error).__name__,
                 extra={"job_id": job_id},
                 exc_info=False,
@@ -195,8 +272,13 @@ def reconcile_and_dispatch_runtime_evidence(
             )
     return {
         "normalization_dispatched": normalization_dispatched,
+        "evaluation_dispatched": evaluation_dispatched,
+        "behavior_dispatched": behavior_dispatched,
         "cleanup_dispatched": cleanup_dispatched,
         "normalization_reconciled": len(normalization_reconciled),
+        "evaluation_reconciled": len(evaluation_reconciled),
+        "behavior_reconciled": len(behavior_reconciled),
+        "behavior_materialized": len(behavior_materialized),
         "cleanup_reconciled": len(cleanup_reconciled),
         "uploads_expired": len(expired),
         "dispatch_failed": dispatch_failed,
@@ -266,6 +348,53 @@ def run_durable_runtime_evidence_job(
         retryable=error_code not in _PERMANENT_FAILURE_CODES,
     )
     return None
+
+
+def run_durable_runtime_evidence_evaluation_job(
+    repository: RuntimeEvidenceWorkerRepository,
+    job_id: str,
+    *,
+    behavior_reasoner_configured: bool,
+    lease_seconds: int = RUNTIME_EVIDENCE_EVALUATION_WORKER_LEASE_SECONDS,
+) -> None:
+    """Make one fenced deterministic evaluation attempt from a durable UUID."""
+
+    if type(behavior_reasoner_configured) is not bool:
+        raise ValueError("behavioral reasoner configuration state is invalid")
+    job = repository.claim_runtime_evidence_evaluation_job(
+        job_id, lease_seconds=lease_seconds
+    )
+    if job is None:
+        return
+    tenant_id = str(job["tenant_id"])
+    receipt_id = str(job["receipt_id"])
+    attempt_count = int(job["attempt_count"])
+    try:
+        repository.publish_runtime_evidence_evaluation_job(
+            job_id,
+            attempt_count=attempt_count,
+            behavior_reasoner_configured=behavior_reasoner_configured,
+        )
+    except RuntimeEvidenceClaimLost:
+        return
+    except Exception as error:
+        error_type = type(error).__name__
+        logger.warning(
+            "runtime evidence evaluation attempt failed (%s)",
+            error_type,
+            extra={
+                "tenant_id": tenant_id,
+                "job_id": job_id,
+                "receipt_id": receipt_id,
+                "error_code": "worker_unavailable",
+                "error_type": error_type,
+            },
+        )
+        repository.record_runtime_evidence_evaluation_failure(
+            job_id,
+            attempt_count=attempt_count,
+            error_code="worker_unavailable",
+        )
 
 
 def run_durable_runtime_evidence_cleanup_job(

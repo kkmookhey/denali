@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Implement the internal REG-005 durable evaluation chain for already authenticated and normalized runtime-evidence receipts. Migration 037 adds tenant- and receipt-bound evaluation jobs, atomic deterministic detection and issue publication, paced worker recovery, and exact source-bound behavioral jobs with explicit incomplete coverage. Existing browser and sensor requests, response schemas, authentication scopes, provider permissions, generic capabilities, and approval-gated response authority are unchanged.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "Evaluation and optional behavioral reasoning are internal durable workers. No CLI contract, typed command, scope, or release changes."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No Platform receiver or adapter changes. Evaluation controls and model execution remain deliberately outside generic gateway exposure."
+  }
+}

@@ -7468,14 +7468,12 @@ def create_app(
                 call_id = dispatcher(job_id)
                 if call_id:
                     repo.set_runtime_behavior_call_id(job_id, call_id)
-            except Exception as error:
-                repo.fail_runtime_behavior_job(
-                    job_id, "Unable to dispatch behavioral runtime worker."
+            except Exception:
+                logger.error(
+                    "behavioral runtime dispatch deferred",
+                    extra={"job_id": job_id},
+                    exc_info=False,
                 )
-                raise HTTPException(
-                    status_code=503,
-                    detail="behavioral runtime worker unavailable",
-                ) from error
         return {
             "id": str(job["id"]),
             "state": str(job["state"]),

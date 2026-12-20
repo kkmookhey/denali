@@ -14,6 +14,7 @@ from denali.worker_limits import (
     BEHAVIOR_WORKER_TIMEOUT_SECONDS,
     COLLECTION_WORKER_TIMEOUT_SECONDS,
     RUNTIME_EVIDENCE_CLEANUP_WORKER_TIMEOUT_SECONDS,
+    RUNTIME_EVIDENCE_EVALUATION_WORKER_TIMEOUT_SECONDS,
     RUNTIME_EVIDENCE_WORKER_TIMEOUT_SECONDS,
     VALIDATION_WORKER_TIMEOUT_SECONDS,
     VULNERABILITY_IMPORT_WORKER_TIMEOUT_SECONDS,
@@ -687,11 +688,11 @@ def _after_collection_succeeded(
                 call = behavioral_runtime_worker.spawn(behavior_job_id)
                 repository.set_runtime_behavior_call_id(behavior_job_id, call.object_id)
             except Exception:
-                repository.fail_runtime_behavior_job(
-                    behavior_job_id,
-                    "Unable to dispatch behavioral runtime worker.",
+                logger.error(
+                    "behavioral runtime dispatch deferred",
+                    extra={"job_id": behavior_job_id},
+                    exc_info=False,
                 )
-                raise
 
 
 def _dispatch_collection(job_id: str) -> str | None:
@@ -924,6 +925,37 @@ def _dispatch_runtime_evidence(job_id: str) -> str | None:
 @app.function(
     image=image,
     secrets=runtime_secrets,
+    timeout=RUNTIME_EVIDENCE_EVALUATION_WORKER_TIMEOUT_SECONDS,
+    retries=0,
+    **_region_options(),
+)
+def runtime_evidence_evaluation_worker(job_id: str) -> None:
+    """Evaluate canonical evidence from one durable identifier-only work item."""
+
+    if not execution.allows_existing_jobs:
+        return
+    execution.verify_database(os.environ)
+    from denali.api.runtime_evidence_worker import (
+        run_durable_runtime_evidence_evaluation_job,
+    )
+    from denali.store.repository import PostgresInventoryRepository
+
+    run_durable_runtime_evidence_evaluation_job(
+        PostgresInventoryRepository(os.environ["DENALI_DSN"]),
+        job_id,
+        behavior_reasoner_configured=execution.is_active,
+    )
+
+
+def _dispatch_runtime_evidence_evaluation(job_id: str) -> str | None:
+    if not execution.allows_existing_jobs:
+        return None
+    return runtime_evidence_evaluation_worker.spawn(job_id).object_id
+
+
+@app.function(
+    image=image,
+    secrets=runtime_secrets,
     schedule=modal.Period(minutes=1) if execution.is_active else None,
     timeout=300,
     retries=0,
@@ -935,8 +967,13 @@ def reconcile_runtime_evidence() -> dict[str, int]:
     if not execution.is_active:
         return {
             "normalization_dispatched": 0,
+            "evaluation_dispatched": 0,
+            "behavior_dispatched": 0,
             "cleanup_dispatched": 0,
             "normalization_reconciled": 0,
+            "evaluation_reconciled": 0,
+            "behavior_reconciled": 0,
+            "behavior_materialized": 0,
             "cleanup_reconciled": 0,
             "uploads_expired": 0,
             "dispatch_failed": 0,
@@ -949,6 +986,8 @@ def reconcile_runtime_evidence() -> dict[str, int]:
     return reconcile_and_dispatch_runtime_evidence(
         repository,
         _dispatch_runtime_evidence,
+        _dispatch_runtime_evidence_evaluation,
+        _dispatch_behavioral_runtime,
         _dispatch_runtime_evidence_cleanup,
         limit=100,
     )
