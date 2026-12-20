@@ -170,6 +170,13 @@ OpenShell and runtime-sensor reference senders. Source-specific modules rebuild 
 reviewed metadata profiles before bytes enter that spool. These reference utilities do not deploy
 a kernel sensor or establish hosted acceptance by themselves.
 
+`src/denali/otlp_genai_profile.py` is the executable MESH-001 privacy boundary for future generic
+OTLP GenAI/OpenInference ingestion. It pins reviewed upstream schema revisions, retains only
+bounded identity/execution/model/tool/status/destination metadata, redacts recognized content,
+discards unknown fields, and rejects credential-shaped fields before persistence. It is not an
+OTLP receiver and does not add a new hosted route or production source by itself; ADR 0046 defines
+the separate MESH-002 obligations.
+
 ## Connector and importer inventory
 
 All connectors return one or more immutable domain batches with connector ID, connection ID,
