@@ -39,7 +39,8 @@ from denali.runtime_evidence_protocol import (
 
 STATE_VERSION = 1
 IDENTITY_VERSION = 1
-SOURCE_CONTRACTS = frozenset({"openshell", "runtime_sensor"})
+SOURCE_CONTRACTS = frozenset({"openshell", "runtime_sensor", "otlp_genai"})
+ARCHIVE_SOURCE_CONTRACTS = frozenset({"openshell", "runtime_sensor"})
 MAX_PENDING_LOSS_RANGES = 1_024
 MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024
 MAX_CONTROL_RESPONSE_BYTES = 256 * 1024
@@ -337,6 +338,8 @@ class RuntimeEvidenceSensorClient:
         client: httpx.Client | None = None,
         now: Any | None = None,
     ):
+        if identity.source_contract not in ARCHIVE_SOURCE_CONTRACTS:
+            raise SenderStateError("runtime evidence archive sender contract is invalid")
         self.identity = identity
         self.private_key = private_key
         self._now = now or (lambda: datetime.now(UTC))
@@ -571,6 +574,11 @@ class RuntimeEvidenceSpool:
         self.max_batches = max_batches
         self.max_bytes = max_bytes
 
+    @staticmethod
+    def _require_archive_identity(identity: SenderIdentity) -> None:
+        if identity.source_contract not in ARCHIVE_SOURCE_CONTRACTS:
+            raise SenderStateError("runtime evidence archive sender contract is invalid")
+
     def enqueue(self, prepared: PreparedEvidenceArchive) -> EnqueueResult:
         if prepared.path.parent.resolve() != self.store.preparing_path.resolve():
             raise SenderStateError("prepared runtime evidence archive is outside the spool")
@@ -580,6 +588,7 @@ class RuntimeEvidenceSpool:
             raise SenderStateError("prepared runtime evidence metadata is invalid")
         with self.store.locked():
             identity, _private_key = self.store.load_identity()
+            self._require_archive_identity(identity)
             checkpoint = self.store.load_checkpoint(identity)
             sequence = checkpoint["next_sequence"]
             checkpoint["next_sequence"] += 1
@@ -629,6 +638,7 @@ class RuntimeEvidenceSpool:
 
         with self.store.locked():
             identity, _private_key = self.store.load_identity()
+            self._require_archive_identity(identity)
             checkpoint = self.store.load_checkpoint(identity)
             if sequence_start != checkpoint["next_sequence"] or sequence_end < sequence_start:
                 raise SenderStateError("runtime evidence loss interval is not the next sequence")
@@ -659,6 +669,7 @@ class RuntimeEvidenceSpool:
         current_time = (now or datetime.now(UTC)).astimezone(UTC)
         with self.store.locked():
             identity, private_key = self.store.load_identity()
+            self._require_archive_identity(identity)
             checkpoint = self.store.load_checkpoint(identity)
             self._remove_orphan_archives(checkpoint)
             sensor = RuntimeEvidenceSensorClient(
@@ -746,6 +757,7 @@ class RuntimeEvidenceSpool:
     def status(self) -> dict[str, Any]:
         with self.store.locked():
             identity, _private_key = self.store.load_identity()
+            self._require_archive_identity(identity)
             checkpoint = self.store.load_checkpoint(identity)
             return {
                 "sensor_id": identity.sensor_id,

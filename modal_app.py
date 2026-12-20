@@ -13,6 +13,10 @@ from denali.native_connection_settings_config import native_enrollment
 from denali.worker_limits import (
     BEHAVIOR_WORKER_TIMEOUT_SECONDS,
     COLLECTION_WORKER_TIMEOUT_SECONDS,
+    RUNTIME_EVIDENCE_API_MAX_CONTAINERS,
+    RUNTIME_EVIDENCE_API_MAX_INPUTS_PER_CONTAINER,
+    RUNTIME_EVIDENCE_API_TARGET_INPUTS_PER_CONTAINER,
+    RUNTIME_EVIDENCE_API_TIMEOUT_SECONDS,
     RUNTIME_EVIDENCE_CLEANUP_WORKER_TIMEOUT_SECONDS,
     RUNTIME_EVIDENCE_EVALUATION_WORKER_TIMEOUT_SECONDS,
     RUNTIME_EVIDENCE_WORKER_TIMEOUT_SECONDS,
@@ -976,6 +980,8 @@ def reconcile_runtime_evidence() -> dict[str, int]:
             "behavior_materialized": 0,
             "cleanup_reconciled": 0,
             "uploads_expired": 0,
+            "sensor_nonces_purged": 0,
+            "sensor_rate_windows_purged": 0,
             "otlp_attempts_purged": 0,
             "dispatch_failed": 0,
         }
@@ -1022,12 +1028,17 @@ def _dispatch_resource_write(request_id: str) -> str | None:
     image=image,
     secrets=shared_connections_secrets,
     min_containers=1,
+    max_containers=RUNTIME_EVIDENCE_API_MAX_CONTAINERS,
     # Keep one API container warm, but let previous rolling revisions drain
     # within the release smoke-check window instead of remaining eligible for
     # traffic for ten minutes after a successful deployment.
     scaledown_window=60,
-    timeout=300,
+    timeout=RUNTIME_EVIDENCE_API_TIMEOUT_SECONDS,
     **_region_options(),
+)
+@modal.concurrent(
+    max_inputs=RUNTIME_EVIDENCE_API_MAX_INPUTS_PER_CONTAINER,
+    target_inputs=RUNTIME_EVIDENCE_API_TARGET_INPUTS_PER_CONTAINER,
 )
 @modal.asgi_app(requires_proxy_auth=True)
 def api():

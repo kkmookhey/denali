@@ -20,6 +20,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   api,
+  type RuntimeEvidenceEnrollmentSourceContract,
   type RuntimeSensorEnrollment,
   type RuntimeSensorExpectedEnrollment,
   type RuntimeSensorHealth,
@@ -85,8 +86,6 @@ const REASON_LABELS: Record<string, string> = {
   sequence_contradiction: "Sequence contradiction",
   source_clock_skew: "Source clock skew",
   unsupported_schema: "Unsupported schema",
-  authentication_failure: "Authentication failure",
-  tamper_suspected: "Tamper suspected",
   no_evidence: "No accepted evidence",
   normalization_missing: "Normalization missing",
   normalization_queued: "Normalization queued",
@@ -173,8 +172,7 @@ export function runtimeSensorNeedsAttention(item: RuntimeSensorHealthItem) {
   return item.source_health_state !== "healthy"
     || item.pipeline.state !== "complete"
     || item.coverage_state !== "complete"
-    || item.continuity.state !== "complete"
-    || item.authentication.tamper_suspected;
+    || item.continuity.state !== "complete";
 }
 
 function filterSensor(item: RuntimeSensorHealthItem, filter: SensorFilter, query: string) {
@@ -274,7 +272,7 @@ function SensorCard({ item, canWrite = false, busyAction = null, onDisable, onDe
       </div>
       <div className="runtime-pipeline-properties">
         <div><small>Schema</small><strong className={item.schema.state === "supported" ? "good" : "critical"}>{titleCase(item.schema.state)}</strong><span>{item.schema.resolved_version ? `Resolved ${item.schema.resolved_version}` : "No resolved version"}{item.schema.rejection_count > 0 ? ` · ${item.schema.rejection_count} rejected` : ""}</span></div>
-        <div><small>Authentication</small><strong className={item.authentication.state === "healthy" ? "good" : "critical"}>{titleCase(item.authentication.state)}</strong><span>{item.authentication.tamper_suspected ? "Tamper suspected" : `${item.authentication.failure_count} retained failures`}</span></div>
+        <div><small>Rejected ingress</small><strong className={item.authentication.state === "healthy" ? "good" : "neutral"}>{titleCase(item.authentication.state)}</strong><span>{item.authentication.failure_count} sampled rejected requests{item.authentication.tamper_suspected ? " · signed content mismatch observed" : ""}; informational only</span></div>
         <div><small>Normalization lag</small><strong>{formatDuration(item.pipeline.normalization_lag_seconds)}</strong><span>{item.pipeline.normalization_state ? titleCase(item.pipeline.normalization_state) : "No job state"}</span></div>
         <div><small>Evaluation lag</small><strong>{formatDuration(item.pipeline.evaluation_lag_seconds)}</strong><span>{item.pipeline.evaluation_coverage_state ? `${titleCase(item.pipeline.evaluation_coverage_state)} evaluation coverage` : "No coverage conclusion"}</span></div>
         <div><small>Behavior analysis</small><strong>{titleCase(item.pipeline.behavior_state)}</strong><span>Optional reasoning; separate from deterministic source health</span></div>
@@ -358,7 +356,7 @@ export function RuntimeSensorCoverageView({ health, refreshing = false, refreshE
       <Metric Icon={Waypoints} label="Expected sources" value={health.summary.expected} detail={`${health.summary.pending_enrollment} not yet enrolled`} tone={health.summary.pending_enrollment > 0 ? "attention" : "neutral"} />
       <Metric Icon={Fingerprint} label="Enrolled sensors" value={health.summary.enrolled} detail={`${health.summary.disabled} disabled · ${health.summary.deleted} deleted`} />
       <Metric Icon={Network} label="Reporting now" value={health.summary.reporting} detail={`${health.summary.stale} stale · ${health.summary.silent} silent`} tone={health.summary.stale + health.summary.silent > 0 ? "attention" : health.summary.reporting > 0 ? "good" : "neutral"} />
-      <Metric Icon={CircleAlert} label="Source degradation" value={health.summary.source_degraded} detail="Integrity, authentication or schema limitations" tone={health.summary.source_degraded > 0 ? "critical" : "good"} />
+      <Metric Icon={CircleAlert} label="Source degradation" value={health.summary.source_degraded} detail="Continuity, integrity or schema limitations" tone={health.summary.source_degraded > 0 ? "critical" : "good"} />
       <Metric Icon={Gauge} label="Pipeline incomplete" value={health.summary.pipeline_incomplete} detail="Accepted evidence not fully evaluated" tone={health.summary.pipeline_incomplete > 0 ? "attention" : "good"} />
     </div>
 
@@ -392,7 +390,7 @@ export function RuntimeSensorCoverageView({ health, refreshing = false, refreshE
 
 type EnrollmentDraft = {
   display_name: string;
-  source_contract: "openshell" | "runtime_sensor";
+  source_contract: RuntimeEvidenceEnrollmentSourceContract;
   expected_cadence_seconds: number;
   workload_asset_id: string;
 };
@@ -411,6 +409,7 @@ function EnrollmentAdministration({ assets, created, busy, onCreate, onClose }: 
     workload_asset_id: "",
   });
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
   const workloads = useMemo(
     () => assets.filter((asset) => asset.kind === "ai_workload" && asset.lifecycle_state !== "deleted")
       .sort((left, right) => (left.display_name ?? left.natural_key).localeCompare(right.display_name ?? right.natural_key)),
@@ -418,7 +417,12 @@ function EnrollmentAdministration({ assets, created, busy, onCreate, onClose }: 
   );
   const senderCommand = created?.source_contract === "openshell"
     ? `denali-openshell-sender --state-dir /var/lib/denali/openshell-sender enroll --origin ${window.location.origin}`
-    : `denali-runtime-sensor-sender --state-dir /var/lib/denali/runtime-sensor-sender enroll --origin ${window.location.origin}`;
+    : created?.source_contract === "otlp_genai"
+      ? `denali-otlp-genai-sender --state-dir /var/lib/denali/otlp-genai-sender enroll --origin ${window.location.origin}`
+      : `denali-runtime-sensor-sender --state-dir /var/lib/denali/runtime-sensor-sender enroll --origin ${window.location.origin}`;
+  const privacyBoundary = draft.source_contract === "otlp_genai"
+    ? "The package-local sender accepts only a closed metadata recipe and validates generated trace or log Protobuf against Denali's reviewed profile. Denali projects it again in memory. Raw OTLP, prompts, responses, span names, log bodies, tool arguments/results, credentials, and unknown attributes are not retained."
+    : "The sender contract excludes prompts, responses, tool arguments/results, credentials, headers, bodies, command arguments, and environment values.";
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -430,8 +434,10 @@ function EnrollmentAdministration({ assets, created, busy, onCreate, onClose }: 
     try {
       await navigator.clipboard.writeText(created.enrollment_token);
       setCopied(true);
+      setCopyError(false);
     } catch {
       setCopied(false);
+      setCopyError(true);
     }
   }
 
@@ -439,15 +445,16 @@ function EnrollmentAdministration({ assets, created, busy, onCreate, onClose }: 
     <header><div><small>ADMINISTRATOR CONTROL</small><h4 id="runtime-enrollment-admin-heading">{created ? "Enroll the sender now" : "Create a one-time sender enrollment"}</h4><p>{created ? "This token cannot be recovered after this panel closes. The sender generates and retains its own private key." : "The active Organization and hosted environment are resolved by the server. No tenant identifier or credential is entered here."}</p></div><button type="button" className="secondary-action" disabled={busy} onClick={onClose}><X aria-hidden="true" />Close</button></header>
     {created ? <div className="runtime-enrollment-result" role="status">
       <div className="runtime-enrollment-warning"><CircleAlert aria-hidden="true" /><span><strong>Copy the token once</strong>Keep it only long enough to complete enrollment. Do not place it in a command line, ticket, log, screenshot, or repository.</span></div>
-      <label><span>One-time enrollment token</span><div><code data-sensitive="true">{created.enrollment_token}</code><button type="button" className="secondary-action" onClick={() => void copyToken()}><Copy aria-hidden="true" />{copied ? "Copied" : "Copy token"}</button></div></label>
-      <label><span>Run on the isolated sender host</span><code>{senderCommand}</code></label>
+      <label><span>One-time enrollment token</span><div><code data-sensitive="true">{created.enrollment_token}</code><button type="button" className="secondary-action" onClick={() => void copyToken()}><Copy aria-hidden="true" />{copied ? "Copied" : "Copy token"}</button></div>{copyError ? <small role="alert">Clipboard access failed. Select and copy the token manually; do not save it after enrollment.</small> : null}</label>
+      {created.source_contract === "otlp_genai" ? <div className="runtime-enrollment-setup"><label><span>Install the package-local sender</span><code>python -m pip install 'denali-ai-security[otlp-sender]'</code></label><label><span>Prepare owner-only state</span><code>install -d -m 0700 /var/lib/denali/otlp-genai-sender</code><small>Run installation, directory preparation, enrollment, enqueue and flush as the dedicated sender service account.</small></label></div> : null}
+      <label><span>Run the package-local sender on the isolated host</span><code>{senderCommand}</code><small>The sender creates and retains its Ed25519 private key in this state directory. Denali receives only the public key.</small></label>
       <div className="runtime-enrollment-facts"><span>Contract <strong>{titleCase(created.source_contract)}</strong></span><span>Expires <strong>{formatTimestamp(created.expires_at)}</strong></span><span>Workload binding <strong>{created.workload_asset_id ?? "Unresolved"}</strong></span></div>
-    </div> : <form className="runtime-enrollment-form" onSubmit={(event) => void submit(event)}>
-      <label><span>Sender name</span><input required autoComplete="off" maxLength={120} value={draft.display_name} onChange={(event) => setDraft((current) => ({ ...current, display_name: event.target.value }))} placeholder="Eiger runtime sensor" /></label>
-      <label><span>Evidence contract</span><select value={draft.source_contract} onChange={(event) => setDraft((current) => ({ ...current, source_contract: event.target.value as EnrollmentDraft["source_contract"] }))}><option value="runtime_sensor">Runtime sensor · process and network metadata</option><option value="openshell">OpenShell · policy, prover and OCSF metadata</option></select></label>
-      <label><span>Expected reporting cadence</span><select value={draft.expected_cadence_seconds} onChange={(event) => setDraft((current) => ({ ...current, expected_cadence_seconds: Number(event.target.value) }))}><option value={30}>Every 30 seconds</option><option value={60}>Every minute</option><option value={300}>Every 5 minutes</option><option value={900}>Every 15 minutes</option><option value={3600}>Every hour</option></select></label>
-      <label><span>Exact workload binding (optional)</span><select value={draft.workload_asset_id} onChange={(event) => setDraft((current) => ({ ...current, workload_asset_id: event.target.value }))}><option value="">Unresolved until evidence links an exact workload</option>{workloads.map((asset) => <option value={asset.id} key={asset.id}>{asset.display_name ?? asset.natural_key} · {asset.natural_key}</option>)}</select><small>Only exact existing AI workloads are offered. Leaving this unresolved does not manufacture an identity edge.</small></label>
-      <div className="runtime-enrollment-privacy"><ShieldCheck aria-hidden="true" /><span><strong>Metadata-only boundary</strong>The sender contract excludes prompts, responses, tool arguments/results, credentials, headers, bodies, command arguments, and environment values.</span></div>
+    </div> : <form className="runtime-enrollment-form" aria-busy={busy} onSubmit={(event) => void submit(event)}>
+      <label><span>Sender name</span><input required disabled={busy} autoComplete="off" maxLength={120} value={draft.display_name} onChange={(event) => setDraft((current) => ({ ...current, display_name: event.target.value }))} placeholder="Eiger runtime sensor" /></label>
+      <label><span>Evidence contract</span><select disabled={busy} value={draft.source_contract} onChange={(event) => setDraft((current) => ({ ...current, source_contract: event.target.value as EnrollmentDraft["source_contract"] }))}><option value="runtime_sensor">Runtime sensor · process and network metadata</option><option value="openshell">OpenShell · policy, prover and OCSF metadata</option><option value="otlp_genai">OTLP GenAI · OpenTelemetry and OpenInference metadata</option></select></label>
+      <label><span>Expected reporting cadence</span><select disabled={busy} value={draft.expected_cadence_seconds} onChange={(event) => setDraft((current) => ({ ...current, expected_cadence_seconds: Number(event.target.value) }))}><option value={30}>Every 30 seconds</option><option value={60}>Every minute</option><option value={300}>Every 5 minutes</option><option value={900}>Every 15 minutes</option><option value={3600}>Every hour</option></select></label>
+      <label><span>Exact workload binding (optional)</span><select disabled={busy} value={draft.workload_asset_id} onChange={(event) => setDraft((current) => ({ ...current, workload_asset_id: event.target.value }))}><option value="">Unresolved until evidence links an exact workload</option>{workloads.map((asset) => <option value={asset.id} key={asset.id}>{asset.display_name ?? asset.natural_key} · {asset.natural_key}</option>)}</select><small>Only exact existing AI workloads are offered. Leaving this unresolved does not manufacture an identity edge.</small></label>
+      <div className="runtime-enrollment-privacy"><ShieldCheck aria-hidden="true" /><span><strong>Metadata-only boundary</strong>{privacyBoundary}</span></div>
       <footer><button type="button" className="secondary-action" disabled={busy} onClick={onClose}>Cancel</button><button type="submit" className="primary-action" disabled={busy || !draft.display_name.trim()}>{busy ? <RefreshCw className="spin" aria-hidden="true" /> : <Plus aria-hidden="true" />}{busy ? "Creating…" : "Create one-time enrollment"}</button></footer>
     </form>}
   </section>;

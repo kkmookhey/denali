@@ -301,12 +301,17 @@ def test_sensor_auth_health_and_bounded_enrollment_expiry_are_durable() -> None:
     repository = PostgresInventoryRepository(DSN)
     tenant_id = repository.resolve_tenant(f"org_RuntimeAuthHealth{uuid.uuid4().hex}")
     identity = _enroll_sensor(repository, tenant_id)
-    assert repository.record_runtime_sensor_auth_failure(
+    assert not repository.record_runtime_sensor_auth_failure(
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         error_code="invalid_signature",
     )
     assert repository.record_runtime_sensor_auth_failure(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        error_code="body_digest_mismatch",
+    )
+    assert not repository.record_runtime_sensor_auth_failure(
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         error_code="timestamp_window",
@@ -323,9 +328,27 @@ def test_sensor_auth_health_and_bounded_enrollment_expiry_are_durable() -> None:
             error_code="raw-attacker-controlled-value",
         )
     sensor = repository.list_runtime_sensors(tenant_id)[0]
+    assert sensor["auth_failure_count"] == 1
+    assert sensor["last_auth_failure_code"] == "body_digest_mismatch"
+    assert sensor["last_auth_failure_at"] is not None
+
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            """
+            UPDATE runtime_sensor
+            SET last_auth_failure_at = now() - interval '2 minutes'
+            WHERE tenant_id = %s::uuid AND id = %s::uuid
+            """,
+            (tenant_id, identity["sensor_id"]),
+        )
+    assert repository.record_runtime_sensor_auth_failure(
+        sensor_id=identity["sensor_id"],
+        key_id=identity["key_id"],
+        error_code="timestamp_window",
+    )
+    sensor = repository.list_runtime_sensors(tenant_id)[0]
     assert sensor["auth_failure_count"] == 2
     assert sensor["last_auth_failure_code"] == "timestamp_window"
-    assert sensor["last_auth_failure_at"] is not None
 
     expired_ids: list[str] = []
     for label in ("first", "second"):
@@ -364,6 +387,35 @@ def test_sensor_auth_health_and_bounded_enrollment_expiry_are_durable() -> None:
             (expired_ids,),
         ).fetchall()
     assert {row[0] for row in states} == {"expired"}
+
+
+def test_signed_auth_failure_sampling_is_exact_under_concurrency() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeAuthRace{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+
+    def record(error_code: str) -> bool:
+        return repository.record_runtime_sensor_auth_failure(
+            sensor_id=identity["sensor_id"],
+            key_id=identity["key_id"],
+            error_code=error_code,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        signed_results = list(
+            executor.map(lambda _index: record("body_digest_mismatch"), range(8))
+        )
+        unsigned_results = list(
+            executor.map(lambda _index: record("invalid_signature"), range(8))
+        )
+
+    assert signed_results.count(True) == 1
+    assert unsigned_results == [False] * 8
+    sensor = repository.list_runtime_sensors(tenant_id)[0]
+    assert sensor["auth_failure_count"] == 1
+    assert sensor["last_auth_failure_code"] == "body_digest_mismatch"
 
 
 def test_admin_key_rotation_is_idempotent_and_tenant_scoped() -> None:

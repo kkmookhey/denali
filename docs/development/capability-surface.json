@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "baseline_revision": "a7c74e5915b5d079500788192e69d821fa900f4d",
-  "public_operation_count": 159,
-  "explicit_public_operation_count": 155,
+  "public_operation_count": 161,
+  "explicit_public_operation_count": 157,
   "existing_named_read_count": 28,
   "existing_named_write_count": 3,
   "release_named_read_count": 43,
@@ -27,7 +27,7 @@
     "shared_jira_reads": "Five default-off read-only gateway capabilities use the existing Platform-owned Jira connection and Denali outbound machine identity. They do not add Denali-local Jira connections, Jira findings or scans, Jira setup/disconnect, permission reads, provider writes, or credentials.",
     "shared_google_workspace_pilot": "Default-off shared Workspace admission, external domain-wide delegation instructions, validation and attachment are authenticated browser workflows. Existing named connection validation, google_workspace_ai collection, durable job polling and results reuse the attached reference; no new CLI command, OAuth scope or MCP onboarding tool is added.",
     "behavioral_runtime_review": "Metadata-only behavioral reasoning is an authenticated Denali analyst workflow over tenant-scoped evidence. Its model output is an append-only review candidate, never source evidence, a confirmed incident, or autonomous response authority. External CLI/MCP exposure requires a separate bounded projection and capability review.",
-    "runtime_evidence_ingestion": "Runtime sensor enrollment and archive receipt use a separate tenant-bound Ed25519 machine protocol with one-time enrollment, replay nonces, checksum-bound private uploads and durable receipts. Sensor routes cannot select a tenant and are intentionally excluded from human CLI/MCP capability exposure. Human sensor roster, health and lifecycle operations remain Clerk organization-scoped browser workflows; tokens and public-key material are never projected through generic tools."
+    "runtime_evidence_ingestion": "Runtime sensor enrollment, archive receipt, and bounded OTLP GenAI trace/log intake use a separate tenant-bound Ed25519 machine protocol with one-time enrollment, replay nonces, server-resolved source and epoch, checksum-bound private sanitized projections, and durable receipts. OTLP raw bytes and content-bearing fields are discarded before persistence. Sensor routes cannot select a tenant and are intentionally excluded from human CLI/MCP capability exposure. Human sensor roster, health and lifecycle operations remain Clerk organization-scoped browser workflows; tokens, public-key material, raw telemetry, object keys, and signing material are never projected through generic tools."
   },
   "operations": [
     {"method":"GET","path":"/v1/runtime-evidence/sensors","handler":"list_sensors","browser_methods":["runtimeEvidenceSensors"],"class":"runtime_evidence_control","disposition":"excluded_authenticated_browser_handoff","capability":null},
@@ -38,6 +38,8 @@
     {"method":"POST","path":"/v1/runtime-evidence/sensors/{sensor_id}/disable","handler":"disable_sensor","browser_methods":["disableRuntimeSensor"],"class":"runtime_evidence_control","disposition":"excluded_authenticated_browser_handoff","capability":null},
     {"method":"DELETE","path":"/v1/runtime-evidence/sensors/{sensor_id}","handler":"delete_sensor","browser_methods":["deleteRuntimeSensor"],"class":"runtime_evidence_control","disposition":"excluded_authenticated_browser_handoff","capability":null},
     {"method":"POST","path":"/v1/runtime-evidence/sensors/enroll","handler":"enroll_sensor","browser_methods":[],"class":"runtime_evidence_machine_protocol","disposition":"excluded_machine_ingestion_trust_boundary","capability":null},
+    {"method":"POST","path":"/v1/runtime-evidence/otlp/v1/traces","handler":"receive_otlp_traces","browser_methods":[],"class":"runtime_evidence_machine_protocol","disposition":"excluded_machine_ingestion_trust_boundary","capability":null},
+    {"method":"POST","path":"/v1/runtime-evidence/otlp/v1/logs","handler":"receive_otlp_logs","browser_methods":[],"class":"runtime_evidence_machine_protocol","disposition":"excluded_machine_ingestion_trust_boundary","capability":null},
     {"method":"POST","path":"/v1/runtime-evidence/uploads","handler":"initiate_upload","browser_methods":[],"class":"runtime_evidence_machine_protocol","disposition":"excluded_machine_ingestion_trust_boundary","capability":null},
     {"method":"POST","path":"/v1/runtime-evidence/uploads/{intent_id}/complete","handler":"complete_upload","browser_methods":[],"class":"runtime_evidence_machine_protocol","disposition":"excluded_machine_ingestion_trust_boundary","capability":null},
     {"method":"POST","path":"/v1/runtime-evidence/losses","handler":"record_loss","browser_methods":[],"class":"runtime_evidence_machine_protocol","disposition":"excluded_machine_ingestion_trust_boundary","capability":null},

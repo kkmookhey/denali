@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 _TAMPER_CODES = {
-    "invalid_signature",
     "body_digest_mismatch",
     "request_binding_mismatch",
 }
@@ -167,7 +166,7 @@ def _sensor_health(row: object, *, as_of: datetime) -> dict[str, Any]:
     }
     last_auth_failure = _timestamp(row, "last_auth_failure_at")
     auth_is_current = _newer_than(last_auth_failure, last_accepted)
-    auth_state = "failed" if auth_is_current else "healthy"
+    auth_state = "informational" if auth_is_current else "healthy"
     last_auth_code = _optional_text(row.get("last_auth_failure_code"))
     tamper_suspected = auth_is_current and last_auth_code in _TAMPER_CODES
 
@@ -207,10 +206,6 @@ def _sensor_health(row: object, *, as_of: datetime) -> dict[str, Any]:
         reasons.append("unsupported_schema")
     if otlp_rejection_is_current:
         reasons.append(last_otlp_rejection_code or "otlp_request_rejected")
-    if auth_is_current:
-        reasons.append("authentication_failure")
-    if tamper_suspected:
-        reasons.append("tamper_suspected")
     if pipeline["state"] != "complete":
         reasons.append(pipeline["state"])
     behavior_state = pipeline["behavior_state"]
@@ -229,7 +224,6 @@ def _sensor_health(row: object, *, as_of: datetime) -> dict[str, Any]:
             current_loss,
             current_contradiction,
             current_clock_skew,
-            auth_is_current,
             otlp_rejection_is_current,
         )
     )

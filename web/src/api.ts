@@ -123,7 +123,7 @@ export type CreatedOrganizationUser = {
 };
 
 export type RuntimeEvidenceSourceContract = "openshell" | "otlp_genai" | "runtime_sensor";
-export type RuntimeEvidenceEnrollmentSourceContract = "openshell" | "runtime_sensor";
+export type RuntimeEvidenceEnrollmentSourceContract = RuntimeEvidenceSourceContract;
 
 export type RuntimeEvidenceSensor = {
   id: string;
@@ -134,7 +134,6 @@ export type RuntimeEvidenceSensor = {
   expected_cadence_seconds: number;
   epoch: number;
   lifecycle_state: "active" | "disabled" | "deleted";
-  active_key_id: string | null;
   key_version: number | null;
   public_key_fingerprint: string | null;
   auth_failure_count: number;
@@ -233,7 +232,7 @@ export type RuntimeSensorHealthItem = {
     upstream_dropped_links_count?: number | null;
   };
   authentication: {
-    state: "healthy" | "failed";
+    state: "healthy" | "informational" | "failed";
     failure_count: number;
     last_failure_at: string | null;
     last_failure_code: string | null;

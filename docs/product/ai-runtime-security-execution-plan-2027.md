@@ -252,7 +252,7 @@ Current delivery ledger:
 | ID | State | Evidence and remaining gate |
 | --- | --- | --- |
 | MESH-001 | `deployed` | PR 181; production SHA `91d5e142876dc00252de4d1f7fc4f3bb7cbe3f37`; profile only, not a hosted source |
-| MESH-002 | `in_progress` | ADR 0047 Release A implements dark compatibility, bounded projection, worker/read support and migration 038; Release B authenticated intake plus hosted Eiger acceptance remains required |
+| MESH-002 | `in_progress` | ADR 0047 Release A is merged. This revision implements Release B authenticated trace/log intake, durable bounded receiver state, sanitized server projection, migration 039, and the package-local metadata-recipe sender. Review, merge, protected deployment, a real isolated Eiger instrumentation bridge, and hosted positive/negative acceptance through a separate signed harness remain required; no production-source claim is made. |
 
 Tetragon is the first reference sensor. Falco follows only when a customer profile or coverage gap
 justifies a second adapter. Denali does not build a kernel driver.

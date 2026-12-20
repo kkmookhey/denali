@@ -176,10 +176,50 @@ def test_silence_unsupported_schema_and_tamper_are_never_complete() -> None:
     assert set(item["coverage_reasons"]) >= {
         "never_reported",
         "unsupported_schema",
-        "authentication_failure",
-        "tamper_suspected",
         "no_evidence",
     }
+    assert item["authentication"]["state"] == "informational"
+
+
+@pytest.mark.parametrize(
+    ("code", "tamper_suspected"),
+    [
+        ("invalid_signature", False),
+        ("body_digest_mismatch", True),
+        ("request_binding_mismatch", True),
+        ("timestamp_window", False),
+        ("nonce_replay_or_window", False),
+    ],
+)
+def test_rejected_ingress_is_informational_not_a_coverage_conclusion(
+    code: str, tamper_suspected: bool
+) -> None:
+    result = build_runtime_sensor_health(
+        {
+            "sensors": [
+                _row(
+                    auth_failure_count=7,
+                    last_auth_failure_at=NOW - timedelta(seconds=5),
+                    last_auth_failure_code=code,
+                )
+            ],
+            "enrollments": [],
+        },
+        as_of=NOW,
+    )
+
+    item = result["items"][0]
+    assert item["authentication"] == {
+        "state": "informational",
+        "failure_count": 7,
+        "last_failure_at": NOW - timedelta(seconds=5),
+        "last_failure_code": code,
+        "tamper_suspected": tamper_suspected,
+    }
+    assert item["source_health_state"] == "healthy"
+    assert item["coverage_state"] == "complete"
+    assert item["coverage_reasons"] == []
+    assert result["summary"]["source_degraded"] == 0
 
 
 def test_unresolved_gap_and_current_clock_skew_degrade_fresh_reporting() -> None:

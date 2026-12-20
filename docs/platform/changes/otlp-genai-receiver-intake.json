@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "add",
+  "reason": "Add the MESH-002 authenticated OTLP GenAI receive boundary and package-local metadata-recipe sender: an Organization administrator may create one-time OTLP sensor enrollment and the enrolled sensor may send bounded Ed25519-authenticated trace or log Protobuf to tenant-implicit routes. Admission is durably capped per sensor, tenant and deployment; malformed signatures cannot mutate tenant state; post-proof rejection observations are sampled and informational. Raw OTLP, prompt or tool content, credentials, object keys, enrollment tokens and signing material are not exposed through generic capabilities.",
+  "capabilities": [
+    {
+      "name": "otlp_genai_sensor_enrollment",
+      "kind": "not_externally_exposed",
+      "scopes": []
+    },
+    {
+      "name": "otlp_genai_machine_ingestion",
+      "kind": "not_externally_exposed",
+      "scopes": []
+    }
+  ],
+  "contract_files": [
+    "docs/development/capability-surface.json"
+  ],
+  "documentation_files": [
+    "docs/architecture/runtime-evidence-sensor-protocol-v1.md",
+    "docs/development/otlp-genai-hosted-sender.md"
+  ],
+  "test_files": [
+    "tests/test_runtime_evidence_api.py",
+    "tests/test_otlp_genai_receiver_postgres.py",
+    "tests/test_eiger_otlp_sender.py",
+    "tests/test_runtime_evidence_workers.py",
+    "tests/test_runtime_sensor_health.py"
+  ],
+  "cli": {
+    "impact": "none",
+    "reason": "The dedicated OTLP machine receiver is not a shared Transilience CLI operation, typed verb or new login scope; the implemented reference metadata-recipe sender remains a package-local sensor utility."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "The machine protocol and one-time browser enrollment remain excluded from Platform REST and MCP adapters; no generic capability, MCP schema or gateway authorization is added."
+  }
+}

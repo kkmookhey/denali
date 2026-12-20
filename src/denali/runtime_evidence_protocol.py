@@ -11,6 +11,11 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
+
+class RuntimeEvidenceCapacityError(RuntimeError):
+    """A server-owned runtime-evidence capacity boundary rejected new work."""
+
+
 RUNTIME_EVIDENCE_LOSS_REASONS = frozenset(
     {
         "buffer_overflow",
@@ -42,6 +47,7 @@ class CanonicalBinding:
     sequence_start: str = "-"
     sequence_end: str = "-"
     object_sha256: str = "-"
+    content_type: str = "application/json"
 
 
 def canonical_sensor_request(
@@ -68,7 +74,7 @@ def canonical_sensor_request(
         "schema_version": binding.schema_version,
         "sequence_start": binding.sequence_start,
         "sequence_end": binding.sequence_end,
-        "content_type": "application/json",
+        "content_type": binding.content_type,
         "body_sha256": body_sha256,
         "object_sha256": binding.object_sha256,
     }

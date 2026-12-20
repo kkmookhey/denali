@@ -68,6 +68,7 @@ MAX_ARCHIVE_DEPTH = 32
 MAX_EXPANDED_ARCHIVE_BYTES = 300 * 1024 * 1024
 MAX_EXPANDED_MEMBER_BYTES = 250 * 1024 * 1024
 MAX_CENTRAL_DIRECTORY_BYTES = 16 * 1024 * 1024
+RUNTIME_OTLP_ATTEMPT_PURGE_LIMIT = 10_000
 _COPY_CHUNK_BYTES = 1024 * 1024
 _SUPPORTED_COMPRESSION = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 _PERMANENT_FAILURE_CODES = frozenset(
@@ -144,7 +145,7 @@ class RuntimeEvidenceWorkerRepository(Protocol):
 
     def complete_runtime_evidence_cleanup_job(
         self, job_id: str, *, generation: int, attempt_count: int
-    ) -> bool: ...
+    ) -> str | None: ...
 
     def record_runtime_evidence_cleanup_failure(
         self,
@@ -166,6 +167,12 @@ class RuntimeEvidenceWorkerRepository(Protocol):
     ) -> list[dict[str, Any]]: ...
 
     def expire_runtime_evidence_uploads(self, *, limit: int) -> list[str]: ...
+
+    def purge_runtime_sensor_nonces(self, *, limit: int) -> int: ...
+
+    def purge_runtime_sensor_rate_windows(
+        self, *, retention_hours: int, limit: int
+    ) -> int: ...
 
     def purge_runtime_otlp_ingress_attempts(self, *, limit: int) -> int: ...
 
@@ -216,7 +223,17 @@ def reconcile_and_dispatch_runtime_evidence(
     behavior_reconciled = repository.reconcile_runtime_behavior_jobs(limit=limit)
     cleanup_reconciled = repository.reconcile_runtime_evidence_cleanup_jobs(limit=limit)
     expired = repository.expire_runtime_evidence_uploads(limit=limit)
-    otlp_attempts_purged = repository.purge_runtime_otlp_ingress_attempts(limit=limit)
+    sensor_nonces_purged = repository.purge_runtime_sensor_nonces(limit=10_000)
+    sensor_rate_windows_purged = repository.purge_runtime_sensor_rate_windows(
+        retention_hours=24,
+        limit=10_000,
+    )
+    # Attempt intake is independently bounded at a much higher rate than queue
+    # dispatch. A dedicated budget prevents seven-day retention from accumulating
+    # a permanent backlog even when a sensor continuously reaches its wire limit.
+    otlp_attempts_purged = repository.purge_runtime_otlp_ingress_attempts(
+        limit=RUNTIME_OTLP_ATTEMPT_PURGE_LIMIT
+    )
     behavior_materialized = repository.materialize_pending_runtime_behavior_jobs(limit=limit)
     normalization_ids = repository.list_due_runtime_evidence_jobs(limit=limit)
     evaluation_ids = repository.list_due_runtime_evidence_evaluation_jobs(limit=limit)
@@ -290,6 +307,8 @@ def reconcile_and_dispatch_runtime_evidence(
         "behavior_materialized": len(behavior_materialized),
         "cleanup_reconciled": len(cleanup_reconciled),
         "uploads_expired": len(expired),
+        "sensor_nonces_purged": sensor_nonces_purged,
+        "sensor_rate_windows_purged": sensor_rate_windows_purged,
         "otlp_attempts_purged": otlp_attempts_purged,
         "dispatch_failed": dispatch_failed,
     }

@@ -14,10 +14,10 @@ The snapshot is operational truth, not a safety score. It keeps four questions s
    liveness only. Freshness is two expected reporting periods with a five-minute minimum. A stale
    or silent source is never displayed as complete coverage.
 3. **Continuity and integrity:** sequence high-watermarks, unresolved gap spans, explicit loss,
-   exact duplicates, contradictions, source clock skew, bounded authentication failures, and
-   unsupported schema are reported independently. Exact duplicate delivery is retained but is not
-   itself a coverage failure. A source timestamp more than five minutes ahead of server receipt
-   time records an immutable `clock_skew` order event.
+   exact duplicates, contradictions, source clock skew, sampled signed-ingress rejections, and
+   unsupported schema are reported independently. Exact duplicate delivery and ingress rejection
+   observations are retained but are not themselves coverage failures. A source timestamp more
+   than five minutes ahead of server receipt time records an immutable `clock_skew` order event.
 4. **Processing coverage:** the latest exact receipt is linked to its normalization and evaluation
    jobs. Queued, running, missing, failed, partial, and complete states remain distinct. Optional
    behavioral reasoning reports `unsupported`, `unavailable`, `inconclusive`, `abstained`, or
@@ -35,8 +35,10 @@ prevent a partial page from being presented as complete tenant coverage. Sensor 
 - current reporting, source-health, and aggregate coverage states with closed reason codes;
 - continuity counters and unresolved gap/sequence totals for the current epoch;
 - requested/resolved schema plus bounded rejection metadata;
-- authentication failure count, last closed error code, and a conservative tamper indicator for
-  invalid signature, body-digest, or request-binding failures; and
+- sampled signed-ingress rejection count, last closed error code, and a signed-content-mismatch
+  observation for body-digest or request-binding failures. Malformed or invalid signatures cannot
+  mutate tenant state, and these observations are informational rather than health conclusions;
+  and
 - exact receipt, normalization-job, and evaluation-job identifiers with bounded states, error
   codes, completion timestamps, lag, evaluation coverage, and behavioral status.
 
@@ -55,13 +57,14 @@ no-store` prevents browser or intermediary retention.
 | Normalization or evaluation terminal failure | `failed` |
 | Latest schema rejection is newer than the latest accepted receipt | `not_supported` |
 | Disabled/deleted, silent/stale, missing job, or queued/running work | `unknown` |
-| Fresh source with a continuity/auth integrity gap or incomplete reasoner coverage | `partial` |
+| Fresh source with a continuity gap or incomplete reasoner coverage | `partial` |
 | Fresh, continuous source and complete evaluation/reasoner chain | `complete` |
 
 Cumulative counters preserve history, while a later successfully accepted receipt can restore the
-current schema/auth/reporting state. Unresolved sequence gaps remain incomplete until exact gap
-resolution evidence exists. Contradictions remain in immutable history even when a later clean
-receipt restores current reporting health.
+current schema/reporting state. Sampled authentication observations do not degrade source health
+or coverage. Unresolved sequence gaps remain incomplete until exact gap resolution evidence
+exists. Contradictions remain in immutable history even when a later clean receipt restores
+current reporting health.
 
 ## Authorization and delivery
 
@@ -72,8 +75,8 @@ this contract without adding another database read path.
 
 Verification covers unauthenticated rejection, member read/admin mutation separation,
 Organization switching, cross-tenant isolation, expected-but-unenrolled sources, silence,
-freshness, stale/disabled states, unresolved gaps, clock skew, unsupported schema, tamper signals,
-normalization/evaluation lag, and incomplete reasoner coverage.
+freshness, stale/disabled states, unresolved gaps, clock skew, unsupported schema, informational
+signed-ingress observations, normalization/evaluation lag, and incomplete reasoner coverage.
 
 ## Browser presentation
 
@@ -83,7 +86,8 @@ four independent labels for every enrolled sensor:
 
 - **Reporting** is only the cadence-derived `fresh`, `stale`, `silent`, `disabled`, or `deleted`
   state.
-- **Source health** identifies current liveness, integrity, schema, and authentication limits.
+- **Source health** identifies current liveness, continuity, and schema limits. Authentication
+  rejection observations remain a separate informational field.
 - **Processing** shows the exact normalization, deterministic evaluation, and optional reasoner
   state for the latest accepted receipt.
 - **Coverage** is the bounded conclusion from those facts; it is not a safety score.
@@ -92,8 +96,11 @@ The page states explicitly that fresh reporting does not prove an agent is safe,
 applicable, or establish that no detection exists. Rule applicability remains on the Detections
 page, and detections remain conclusions over retained evidence. The page also exposes expected but
 unenrolled sources, unresolved sequence gaps, explicit loss, contradictions, duplicates, clock
-skew, unsupported schema, tamper indication, normalization and evaluation lag, workload binding,
-and exact receipt/job identifiers without exposing sensor credentials or source payloads.
+skew, unsupported schema, sampled signed-ingress observations, normalization and evaluation lag,
+workload binding,
+and exact receipt/job identifiers without exposing sensor credentials or source payloads. A
+signed content-binding mismatch is labeled as an observed rejected request, not as proven tamper,
+and does not place an otherwise complete sensor in the attention queue.
 
 The runtime-health request has an isolated loading and failure boundary. A failure does not hide
 provider collection coverage or turn missing health into zero. When a refresh fails after a

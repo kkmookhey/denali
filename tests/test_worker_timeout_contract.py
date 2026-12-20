@@ -8,15 +8,18 @@ from pathlib import Path
 import pytest
 
 from denali import worker_limits
+from denali.api import runtime_evidence
 from denali.api.behavioral_runtime import run_durable_behavioral_runtime_job
 from denali.api.collection import run_durable_collection_job
 from denali.api.evidence_import import run_durable_vulnerability_import_job
 from denali.api.runtime_evidence_worker import (
+    RUNTIME_OTLP_ATTEMPT_PURGE_LIMIT,
     run_durable_runtime_evidence_cleanup_job,
     run_durable_runtime_evidence_evaluation_job,
     run_durable_runtime_evidence_job,
 )
 from denali.api.validation import run_durable_validation_job
+from denali.store import repository as repository_module
 
 
 class LeaseRecorder:
@@ -162,3 +165,80 @@ def test_validation_retains_longer_native_soft_deadline_lease():
     repository = LeaseRecorder()
     run_durable_validation_job(repository, {}, "job", timeout_seconds=3600, retry_seconds=0)
     assert repository.lease_seconds == 3600 + worker_limits.WORKER_LEASE_GRACE_SECONDS
+
+
+def test_modal_api_and_object_writer_are_bounded_below_otlp_expiry() -> None:
+    source = Path(__file__).resolve().parents[1] / "modal_app.py"
+    module = ast.parse(source.read_text())
+    function = next(
+        node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "api"
+    )
+    decorator = next(
+        node
+        for node in function.decorator_list
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "app"
+        and node.func.attr == "function"
+    )
+    timeout = next(keyword.value for keyword in decorator.keywords if keyword.arg == "timeout")
+    assert isinstance(timeout, ast.Name)
+    assert timeout.id == "RUNTIME_EVIDENCE_API_TIMEOUT_SECONDS"
+    max_containers = next(
+        keyword.value for keyword in decorator.keywords if keyword.arg == "max_containers"
+    )
+    assert isinstance(max_containers, ast.Name)
+    assert max_containers.id == "RUNTIME_EVIDENCE_API_MAX_CONTAINERS"
+    concurrency = next(
+        node
+        for node in function.decorator_list
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "modal"
+        and node.func.attr == "concurrent"
+    )
+    concurrent_values = {keyword.arg: keyword.value for keyword in concurrency.keywords}
+    assert isinstance(concurrent_values["max_inputs"], ast.Name)
+    assert concurrent_values["max_inputs"].id == (
+        "RUNTIME_EVIDENCE_API_MAX_INPUTS_PER_CONTAINER"
+    )
+    assert isinstance(concurrent_values["target_inputs"], ast.Name)
+    assert concurrent_values["target_inputs"].id == (
+        "RUNTIME_EVIDENCE_API_TARGET_INPUTS_PER_CONTAINER"
+    )
+    assert worker_limits.RUNTIME_EVIDENCE_API_MAX_CONTAINERS == 20
+    assert worker_limits.RUNTIME_EVIDENCE_API_MAX_INPUTS_PER_CONTAINER == 10
+    assert worker_limits.RUNTIME_EVIDENCE_API_TARGET_INPUTS_PER_CONTAINER == 8
+    assert (
+        worker_limits.RUNTIME_EVIDENCE_API_TARGET_INPUTS_PER_CONTAINER
+        <= worker_limits.RUNTIME_EVIDENCE_API_MAX_INPUTS_PER_CONTAINER
+    )
+    assert (
+        worker_limits.RUNTIME_EVIDENCE_API_MAX_CONTAINERS
+        * worker_limits.RUNTIME_EVIDENCE_API_MAX_INPUTS_PER_CONTAINER
+        == 200
+    )
+    bounded_writer_lifetime = (
+        worker_limits.RUNTIME_EVIDENCE_API_TIMEOUT_SECONDS
+        + worker_limits.RUNTIME_EVIDENCE_S3_CONNECT_TIMEOUT_SECONDS
+        + worker_limits.RUNTIME_EVIDENCE_S3_READ_TIMEOUT_SECONDS
+        + worker_limits.RUNTIME_EVIDENCE_WRITER_QUIESCENCE_MARGIN_SECONDS
+    )
+    assert worker_limits.RUNTIME_EVIDENCE_S3_TOTAL_MAX_ATTEMPTS == 1
+    assert runtime_evidence.OTLP_ATTEMPT_TTL_SECONDS > bounded_writer_lifetime
+
+
+def test_otlp_terminal_reconciliation_capacity_exceeds_peak_admission() -> None:
+    """One reconcile pass can retire every request admitted in a peak minute."""
+
+    assert (
+        repository_module._MAX_RUNTIME_OTLP_DEPLOYMENT_REQUESTS_PER_MINUTE
+        == 8_000
+    )
+    assert RUNTIME_OTLP_ATTEMPT_PURGE_LIMIT == 10_000
+    assert (
+        RUNTIME_OTLP_ATTEMPT_PURGE_LIMIT
+        > repository_module._MAX_RUNTIME_OTLP_DEPLOYMENT_REQUESTS_PER_MINUTE
+    )
