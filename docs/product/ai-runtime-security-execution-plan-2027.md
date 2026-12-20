@@ -294,9 +294,10 @@ independently:
 7. `codex/runtime-evidence-gateway-adr` — REG-001 only.
 8. `codex/runtime-evidence-receipts` — REG-002 repositories/migration.
 9. `codex/runtime-evidence-receiver` — REG-003 API/auth/enrollment.
-10. `codex/runtime-evidence-worker` — REG-004 and REG-005.
-11. Separate OpenShell, runtime-sensor, health API, and UI PRs.
-12. Separate OTLP profile, OTLP adapter, Beacon adapter, Tetragon bridge, and workload-binding PRs.
+10. `codex/runtime-evidence-worker` — REG-004.
+11. `codex/runtime-evaluation-chain` — REG-005.
+12. Separate OpenShell, runtime-sensor, health API, and UI PRs.
+13. Separate OTLP profile, OTLP adapter, Beacon adapter, Tetragon bridge, and workload-binding PRs.
 
 No PR should mix a schema migration, unrelated UI redesign, provider onboarding, and deployment
 change merely to shorten the calendar.

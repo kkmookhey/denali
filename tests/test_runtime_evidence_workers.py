@@ -18,6 +18,7 @@ from denali.api.runtime_evidence_worker import (
     extract_runtime_evidence_archive,
     reconcile_and_dispatch_runtime_evidence,
     run_durable_runtime_evidence_cleanup_job,
+    run_durable_runtime_evidence_evaluation_job,
     run_durable_runtime_evidence_job,
 )
 from denali.store.repository import (
@@ -343,6 +344,10 @@ class MemoryRepository:
         self.findings: list[Any] = []
         self.failures: list[tuple[str, bool]] = []
         self.result: dict[str, Any] | None = None
+        self.evaluation_due: list[str] = []
+        self.behavior_due: list[str] = []
+        self.evaluation_call_id: tuple[str, str] | None = None
+        self.behavior_call_id: tuple[str, str] | None = None
 
     def claim_runtime_evidence_job(self, job_id: str, *, lease_seconds: int):
         assert job_id == "job-1"
@@ -462,6 +467,14 @@ class MemoryRepository:
         assert limit > 0
         return []
 
+    def reconcile_runtime_evidence_evaluation_jobs(self, *, limit: int):
+        assert limit > 0
+        return []
+
+    def reconcile_runtime_behavior_jobs(self, *, limit: int):
+        assert limit > 0
+        return []
+
     def reconcile_runtime_evidence_cleanup_jobs(self, *, limit: int):
         assert limit > 0
         return []
@@ -474,9 +487,88 @@ class MemoryRepository:
         assert limit > 0
         return ["job-1"] if self.job["state"] == "queued" else []
 
+    def list_due_runtime_evidence_evaluation_jobs(self, *, limit: int):
+        assert limit > 0
+        return list(self.evaluation_due)
+
+    def materialize_pending_runtime_behavior_jobs(self, *, limit: int):
+        assert limit > 0
+        return []
+
+    def list_due_runtime_behavior_jobs(self, *, limit: int):
+        assert limit > 0
+        return list(self.behavior_due)
+
+    def set_runtime_evidence_evaluation_call_id(self, job_id: str, call_id: str):
+        self.evaluation_call_id = (job_id, call_id)
+        return True
+
+    def set_runtime_behavior_call_id(self, job_id: str, call_id: str):
+        self.behavior_call_id = (job_id, call_id)
+        return True
+
     def list_due_runtime_evidence_cleanup_jobs(self, *, limit: int):
         assert limit > 0
         return ["cleanup-1"] if self.cleanup["state"] == "queued" else []
+
+
+class MemoryEvaluationRepository:
+    def __init__(self, *, failures: int = 0, max_attempts: int = 5):
+        self.state = "queued"
+        self.failures = failures
+        self.max_attempts = max_attempts
+        self.attempt_count = 0
+        self.completed = 0
+        self.failure_codes: list[str] = []
+        self.reasoner_states: list[bool] = []
+
+    def claim_runtime_evidence_evaluation_job(self, job_id: str, *, lease_seconds: int):
+        assert job_id == "evaluation-1"
+        assert lease_seconds > 1200
+        if self.state != "queued" or self.attempt_count >= self.max_attempts:
+            return None
+        self.state = "running"
+        self.attempt_count += 1
+        return {
+            "id": job_id,
+            "tenant_id": TENANT_ID,
+            "receipt_id": RECEIPT_ID,
+            "attempt_count": self.attempt_count,
+        }
+
+    def publish_runtime_evidence_evaluation_job(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        behavior_reasoner_configured: bool,
+    ):
+        assert job_id == "evaluation-1"
+        assert attempt_count == self.attempt_count
+        self.reasoner_states.append(behavior_reasoner_configured)
+        if self.failures:
+            self.failures -= 1
+            raise ConnectionError("simulated evaluation container replacement")
+        self.state = "succeeded"
+        self.completed += 1
+        return {"id": job_id, "state": "succeeded"}
+
+    def record_runtime_evidence_evaluation_failure(
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        error_code: str,
+        retryable: bool = True,
+    ):
+        assert job_id == "evaluation-1"
+        assert attempt_count == self.attempt_count
+        self.failure_codes.append(error_code)
+        if retryable and self.attempt_count < self.max_attempts:
+            self.state = "queued"
+            return True
+        self.state = "failed"
+        return False
 
 
 def test_normalization_is_durable_deterministic_and_preserves_receipt_provenance() -> None:
@@ -776,25 +868,78 @@ def test_reconciler_recovers_api_replacement_with_identifier_only_dispatch() -> 
     body = _runtime_sensor_archive()
     repository = MemoryRepository(body)
     repository.cleanup["state"] = "queued"
+    repository.evaluation_due = ["evaluation-1"]
+    repository.behavior_due = ["behavior-1"]
     normalization: list[str] = []
     cleanup: list[str] = []
+    evaluations: list[str] = []
+    behavior: list[str] = []
 
     result = reconcile_and_dispatch_runtime_evidence(
         repository,
         lambda job_id: normalization.append(job_id) or "normalization-call",
+        lambda job_id: evaluations.append(job_id) or "evaluation-call",
+        lambda job_id: behavior.append(job_id) or "behavior-call",
         lambda job_id: cleanup.append(job_id) or "cleanup-call",
     )
 
     assert normalization == ["job-1"]
     assert cleanup == ["cleanup-1"]
+    assert evaluations == ["evaluation-1"]
+    assert behavior == ["behavior-1"]
+    assert repository.evaluation_call_id == ("evaluation-1", "evaluation-call")
+    assert repository.behavior_call_id == ("behavior-1", "behavior-call")
     assert result == {
         "normalization_dispatched": 1,
+        "evaluation_dispatched": 1,
+        "behavior_dispatched": 1,
         "cleanup_dispatched": 1,
         "normalization_reconciled": 0,
+        "evaluation_reconciled": 0,
+        "behavior_reconciled": 0,
+        "behavior_materialized": 0,
         "cleanup_reconciled": 0,
         "uploads_expired": 0,
         "dispatch_failed": 0,
     }
+
+
+def test_evaluation_worker_retries_across_invocations_without_duplicate_completion() -> None:
+    repository = MemoryEvaluationRepository(failures=1)
+
+    run_durable_runtime_evidence_evaluation_job(
+        repository, "evaluation-1", behavior_reasoner_configured=True
+    )
+    assert repository.state == "queued"
+    assert repository.attempt_count == 1
+    assert repository.completed == 0
+    assert repository.failure_codes == ["worker_unavailable"]
+
+    run_durable_runtime_evidence_evaluation_job(
+        repository, "evaluation-1", behavior_reasoner_configured=True
+    )
+    run_durable_runtime_evidence_evaluation_job(
+        repository, "evaluation-1", behavior_reasoner_configured=True
+    )
+    assert repository.state == "succeeded"
+    assert repository.attempt_count == 2
+    assert repository.completed == 1
+    assert repository.reasoner_states == [True, True]
+
+
+def test_evaluation_worker_terminalizes_only_after_durable_attempt_limit() -> None:
+    repository = MemoryEvaluationRepository(failures=3, max_attempts=2)
+
+    run_durable_runtime_evidence_evaluation_job(
+        repository, "evaluation-1", behavior_reasoner_configured=False
+    )
+    assert repository.state == "queued"
+    run_durable_runtime_evidence_evaluation_job(
+        repository, "evaluation-1", behavior_reasoner_configured=False
+    )
+    assert repository.state == "failed"
+    assert repository.attempt_count == 2
+    assert repository.failure_codes == ["worker_unavailable", "worker_unavailable"]
 
 
 def test_undeclared_file_is_terminal_privacy_failure_and_cleanup_is_durable() -> None:

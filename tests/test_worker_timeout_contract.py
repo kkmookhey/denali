@@ -13,6 +13,7 @@ from denali.api.collection import run_durable_collection_job
 from denali.api.evidence_import import run_durable_vulnerability_import_job
 from denali.api.runtime_evidence_worker import (
     run_durable_runtime_evidence_cleanup_job,
+    run_durable_runtime_evidence_evaluation_job,
     run_durable_runtime_evidence_job,
 )
 from denali.api.validation import run_durable_validation_job
@@ -29,6 +30,7 @@ class LeaseRecorder:
     claim_vulnerability_import_job = claim_connection_validation_job
     claim_runtime_behavior_job = claim_connection_validation_job
     claim_runtime_evidence_job = claim_connection_validation_job
+    claim_runtime_evidence_evaluation_job = claim_connection_validation_job
     claim_runtime_evidence_cleanup_job = claim_connection_validation_job
 
 
@@ -67,6 +69,13 @@ class LeaseRecorder:
             "runtime_evidence_worker",
             "RUNTIME_EVIDENCE_WORKER_TIMEOUT_SECONDS",
             "RUNTIME_EVIDENCE_WORKER_LEASE_SECONDS",
+            1200,
+            1500,
+        ),
+        (
+            "runtime_evidence_evaluation_worker",
+            "RUNTIME_EVIDENCE_EVALUATION_WORKER_TIMEOUT_SECONDS",
+            "RUNTIME_EVIDENCE_EVALUATION_WORKER_LEASE_SECONDS",
             1200,
             1500,
         ),
@@ -110,6 +119,9 @@ def test_modal_hard_timeout_and_actual_default_claim_share_aligned_limits(
         "vulnerability_import_worker": "run_durable_vulnerability_import_job",
         "behavioral_runtime_worker": "run_durable_behavioral_runtime_job",
         "runtime_evidence_worker": "run_durable_runtime_evidence_job",
+        "runtime_evidence_evaluation_worker": (
+            "run_durable_runtime_evidence_evaluation_job"
+        ),
         "runtime_evidence_cleanup_worker": "run_durable_runtime_evidence_cleanup_job",
     }[worker]
     invocation = next(
@@ -137,6 +149,10 @@ def test_modal_hard_timeout_and_actual_default_claim_share_aligned_limits(
         run_durable_behavioral_runtime_job(repository, None, "job")
     elif worker == "runtime_evidence_worker":
         run_durable_runtime_evidence_job(repository, None, "job")
+    elif worker == "runtime_evidence_evaluation_worker":
+        run_durable_runtime_evidence_evaluation_job(
+            repository, "job", behavior_reasoner_configured=False
+        )
     else:
         run_durable_runtime_evidence_cleanup_job(repository, None, "job")
     assert repository.lease_seconds == lease

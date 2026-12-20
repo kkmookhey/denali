@@ -16,11 +16,12 @@ class NoopReasoner:
 
 
 class MemoryRepository:
-    def __init__(self, *, load_failures: int = 0):
+    def __init__(self, *, load_failures: int = 0, max_attempts: int = 5):
         self.state = "queued"
         self.attempt_count = 0
         self.claimed_leases: list[int] = []
         self.load_failures = load_failures
+        self.max_attempts = max_attempts
         self.completed = 0
         self.failure_summaries: list[str] = []
         self.result = None
@@ -37,6 +38,7 @@ class MemoryRepository:
             "tenant_id": "00000000-0000-4000-8000-000000000001",
             "window_hours": 24,
             "attempt_count": self.attempt_count,
+            "max_attempts": self.max_attempts,
         }
 
     def load_behavioral_detection_snapshot(self, tenant_id: str, *, window_hours: int):
@@ -57,12 +59,17 @@ class MemoryRepository:
         return {"id": job_id, "state": self.state}
 
     def record_runtime_behavior_job_failure(
-        self, job_id: str, summary: str, *, attempt_count: int, max_attempts: int
+        self,
+        job_id: str,
+        *,
+        attempt_count: int,
+        error_code: str,
+        retryable: bool = True,
     ) -> bool:
         assert job_id == "job-1"
         assert attempt_count == self.attempt_count
-        self.failure_summaries.append(summary)
-        if self.attempt_count < max_attempts:
+        self.failure_summaries.append(error_code)
+        if retryable and self.attempt_count < self.max_attempts:
             self.state = "queued"
             return True
         self.state = "failed"
@@ -84,19 +91,15 @@ def test_job_survives_retry_duplicate_delivery_and_api_replacement() -> None:
 
 
 def test_job_terminalizes_after_bounded_worker_failures() -> None:
-    repository = MemoryRepository(load_failures=5)
+    repository = MemoryRepository(load_failures=5, max_attempts=3)
 
-    run_durable_behavioral_runtime_job(
-        repository,
-        NoopReasoner(),
-        "job-1",
-        max_attempts=3,
-    )
+    for _attempt in range(3):
+        run_durable_behavioral_runtime_job(repository, NoopReasoner(), "job-1")
 
     assert repository.state == "failed"
     assert repository.attempt_count == 3
     assert repository.completed == 0
-    assert all("ConnectionError" in summary for summary in repository.failure_summaries)
+    assert repository.failure_summaries == ["worker_unavailable"] * 3
 
 
 def test_empty_snapshot_is_a_successful_bounded_evaluation() -> None:

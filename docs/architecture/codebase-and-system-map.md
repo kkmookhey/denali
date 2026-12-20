@@ -236,6 +236,8 @@ The migration sequence is append-only:
 | `031` | Azure Foundry project-scoped model references. |
 | `032` | Persistent runtime investigation cases, detection links, comments, and append-only history. |
 | `033` | Durable behavioral-runtime reasoning jobs, append-only evaluations, and exact activity/asset provenance. |
+| `034`–`036` | Hosted runtime sensor enrollment, immutable receipts, durable normalization/cleanup, ordering/loss evidence, paced retries, and exact receipt-to-activity provenance. |
+| `037` | Durable receipt-bound evaluation jobs, atomic detection/issue publication, and exact source-bound behavioral retry state. |
 
 Never edit an applied migration. Add a new numbered migration. `src/denali/store/db.py` runs each
 migration once under a transaction-scoped PostgreSQL advisory lock. Hosted API startup never
@@ -256,6 +258,13 @@ results:
 Evaluations retain coverage, incomplete candidates, ambiguous references, correlation keys,
 evidence links, first/last seen times, and resolution state. An expiring observation window alone
 does not prove remediation.
+
+Successful hosted normalization commits one durable evaluation intent in the same transaction as
+canonical evidence. A separately leased worker evaluates detections before dependent issues on one
+connection under the tenant evidence lock; all derived rows and job completion commit or roll back
+together. The optional behavioral reasoner is a later, source-bound durable stage, so inference
+unavailability cannot block deterministic conclusions or silently consume a newer receipt under an
+older tenant job.
 
 ## Code-to-cloud path
 

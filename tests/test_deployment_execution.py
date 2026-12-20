@@ -160,12 +160,16 @@ def test_standby_manual_and_duplicate_workers_never_claim_or_initialize_provider
         for name in (
             "validation_worker", "collection_worker", "vulnerability_import_worker",
             "behavioral_runtime_worker",
+            "runtime_evidence_worker", "runtime_evidence_evaluation_worker",
+            "runtime_evidence_cleanup_worker",
             "resource_write_worker",
         ):
             assert graph[name](JOB) is None
         for name in (
             "_dispatch_validation", "_dispatch_collection", "_dispatch_vulnerability_import",
             "_dispatch_behavioral_runtime",
+            "_dispatch_runtime_evidence", "_dispatch_runtime_evidence_evaluation",
+            "_dispatch_runtime_evidence_cleanup",
             "_dispatch_resource_write",
         ):
             assert graph[name](JOB) is None
@@ -508,10 +512,14 @@ def test_hosted_api_honors_source_database_pin_before_any_database_access(monkey
 @pytest.mark.parametrize("name,arguments", [
     ("validation_worker", [JOB]), ("collection_worker", [JOB]),
     ("vulnerability_import_worker", [JOB]), ("behavioral_runtime_worker", [JOB]),
+    ("runtime_evidence_worker", [JOB]),
+    ("runtime_evidence_evaluation_worker", [JOB]),
+    ("runtime_evidence_cleanup_worker", [JOB]),
     ("resource_write_worker", [JOB]),
     ("resume_github_source_collections", []), ("schedule_aws_agent_runtime_collection", []),
     ("schedule_azure_agent_runtime_collection", []), ("native_connection_settings_tick", []),
     ("migration_runtime_safety", []), ("api", []),
+    ("reconcile_runtime_evidence", []),
 ])
 def test_wrong_source_database_cannot_initialize_provider_claim_or_produce_jobs(
     monkeypatch, name, arguments,
