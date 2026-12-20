@@ -9,7 +9,6 @@ import logging
 import os
 import re
 import secrets
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -23,6 +22,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from denali.runtime_evidence_protocol import (
+    CanonicalBinding,
+    SensorAuthorization,
+    b64url_decode,
+    b64url_encode,
+    canonical_sensor_request,
+)
 from denali.runtime_sensor_health import build_runtime_sensor_health
 
 logger = logging.getLogger(__name__)
@@ -36,7 +42,6 @@ SENSOR_AUTH_MAX_CLOCK_SKEW_SECONDS = 300
 SENSOR_AUTH_MAX_TTL_SECONDS = 600
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _AUTH_RE = re.compile(
     r"^Denali-Sensor-V1 "
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\."
@@ -47,16 +52,6 @@ _ENROLLMENT_AUTH_RE = re.compile(r"^Denali-Enrollment-V1 ([A-Za-z0-9_-]{43})$")
 _OBJECT_KEY_RE = re.compile(
     r"^runtime-evidence/v1/[0-9a-f-]{36}/[0-9a-f-]{36}/[1-9][0-9]*/"
     r"[0-9a-f-]{36}\.zip$"
-)
-RUNTIME_EVIDENCE_LOSS_REASONS = frozenset(
-    {
-        "buffer_overflow",
-        "local_storage_unavailable",
-        "policy_filtered",
-        "sender_shutdown",
-        "source_unavailable",
-        "telemetry_interrupted",
-    }
 )
 _LOSS_REASONS = Literal[
     "buffer_overflow",
@@ -334,61 +329,6 @@ class SensorRotationBody(PublicKeyBody):
     rotation_id: UUID
 
 
-@dataclass(frozen=True)
-class SensorAuthorization:
-    sensor_id: str
-    key_id: str
-    signed_at: datetime
-    expires_at: datetime
-    nonce: str
-    signature: bytes
-
-
-@dataclass(frozen=True)
-class CanonicalBinding:
-    source_contract: str
-    schema_version: str = "-"
-    sequence_start: str = "-"
-    sequence_end: str = "-"
-    object_sha256: str = "-"
-
-
-def canonical_sensor_request(
-    *,
-    method: str,
-    path: str,
-    authorization: SensorAuthorization,
-    environment: str,
-    body_sha256: str,
-    binding: CanonicalBinding,
-) -> bytes:
-    """Return the exact version-1 LF-delimited Ed25519 signing envelope."""
-
-    values = {
-        "method": method,
-        "path": path,
-        "sensor_id": authorization.sensor_id,
-        "key_id": authorization.key_id,
-        "environment": environment,
-        "signed_at": str(int(authorization.signed_at.timestamp())),
-        "expires_at": str(int(authorization.expires_at.timestamp())),
-        "nonce": authorization.nonce,
-        "source_contract": binding.source_contract,
-        "schema_version": binding.schema_version,
-        "sequence_start": binding.sequence_start,
-        "sequence_end": binding.sequence_end,
-        "content_type": "application/json",
-        "body_sha256": body_sha256,
-        "object_sha256": binding.object_sha256,
-    }
-    if method != method.upper() or not path.startswith("/v1/") or "?" in path:
-        raise ValueError("runtime sensor canonical target is invalid")
-    if any("\n" in value or "\r" in value for value in values.values()):
-        raise ValueError("runtime sensor canonical value is invalid")
-    lines = ["DENALI-SENSOR-REQUEST-V1", *(f"{key}={value}" for key, value in values.items())]
-    return ("\n".join(lines) + "\n").encode("ascii")
-
-
 def register_runtime_evidence_routes(app: FastAPI) -> None:
     @app.get("/v1/runtime-evidence/sensors")
     async def list_sensors(request: Request) -> dict[str, Any]:
@@ -410,7 +350,7 @@ def register_runtime_evidence_routes(app: FastAPI) -> None:
         identity = getattr(request.state, "denali_auth", None)
         created_by = identity.user_id if identity is not None else "local-admin"
         environment = str(request.app.state.deployment_execution.environment)
-        token = _b64url_encode(secrets.token_bytes(32))
+        token = b64url_encode(secrets.token_bytes(32))
         token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
         expires_at = datetime.now(UTC) + timedelta(seconds=body.expires_in_seconds)
         try:
@@ -890,8 +830,8 @@ def _parse_sensor_authorization(value: str) -> SensorAuthorization | None:
     try:
         if str(UUID(sensor_id)) != sensor_id or str(UUID(key_id)) != key_id:
             return None
-        nonce_bytes = _b64url_decode(nonce)
-        signature_bytes = _b64url_decode(signature)
+        nonce_bytes = b64url_decode(nonce)
+        signature_bytes = b64url_decode(signature)
         if len(nonce_bytes) != 32 or len(signature_bytes) != 64:
             return None
         return SensorAuthorization(
@@ -912,7 +852,7 @@ def _enrollment_token_digest(request: Request) -> str:
         raise _SensorAuthFailure
     token = match.group(1)
     try:
-        if len(_b64url_decode(token)) != 32:
+        if len(b64url_decode(token)) != 32:
             raise _SensorAuthFailure
     except ValueError:
         raise _SensorAuthFailure from None
@@ -1100,7 +1040,7 @@ def _json_response(status_code: int, value: Any) -> JSONResponse:
 
 def _decode_public_key(value: str) -> bytes:
     try:
-        decoded = _b64url_decode(value)
+        decoded = b64url_decode(value)
     except ValueError as error:
         raise HTTPException(status_code=422, detail="invalid runtime sensor public key") from error
     if len(decoded) != 32:
@@ -1108,21 +1048,6 @@ def _decode_public_key(value: str) -> bytes:
     return decoded
 
 
-def _b64url_encode(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
-def _b64url_decode(value: str) -> bytes:
-    if _B64URL_RE.fullmatch(value) is None or "=" in value:
-        raise ValueError("invalid base64url")
-    padding = "=" * (-len(value) % 4)
-    try:
-        decoded = base64.b64decode(value + padding, altchars=b"-_", validate=True)
-    except (ValueError, TypeError) as error:
-        raise ValueError("invalid base64url") from error
-    if _b64url_encode(decoded) != value:
-        raise ValueError("non-canonical base64url")
-    return decoded
 
 
 def _validate_object_key(object_key: str) -> None:

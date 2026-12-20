@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted design; implementation is delivered in the REG-002 through REG-009 increments of the
+Accepted design. The receiver, workers, evaluation chain, health surface and OpenShell reference
+sender are implemented incrementally under REG-002 through REG-008; runtime-sensor sender and
+hosted end-to-end acceptance remain separately gated by the
 [AI runtime security execution plan](../product/ai-runtime-security-execution-plan-2027.md).
 
 ## Context
