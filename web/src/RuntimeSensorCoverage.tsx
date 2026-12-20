@@ -3,21 +3,28 @@ import {
   CircleCheck,
   CircleHelp,
   Clock3,
+  Copy,
   Fingerprint,
   Gauge,
   Network,
+  Plus,
+  Power,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   Waypoints,
+  X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   api,
+  type RuntimeSensorEnrollment,
   type RuntimeSensorExpectedEnrollment,
   type RuntimeSensorHealth,
   type RuntimeSensorHealthItem,
 } from "./api";
+import type { Asset } from "./types";
 import { LoadingStatus } from "./LoadingState";
 
 type StateTone = "good" | "attention" | "critical" | "neutral" | "working";
@@ -197,9 +204,17 @@ function IntegrityMetric({ label, value, detail, tone }: {
   </div>;
 }
 
-function SensorCard({ item }: { item: RuntimeSensorHealthItem }) {
+function SensorCard({ item, canWrite = false, busyAction = null, onDisable, onDelete }: {
+  item: RuntimeSensorHealthItem;
+  canWrite?: boolean;
+  busyAction?: string | null;
+  onDisable?: (sensor: RuntimeSensorHealthItem) => void;
+  onDelete?: (sensor: RuntimeSensorHealthItem) => void;
+}) {
   const ContractIcon = item.source_contract === "openshell" ? ShieldCheck : Network;
   const attention = runtimeSensorNeedsAttention(item);
+  const disableAction = `disable:${item.id}`;
+  const deleteAction = `delete:${item.id}`;
   return <article className="runtime-sensor-card" data-attention={attention}>
     <header>
       <span className="runtime-sensor-icon"><ContractIcon aria-hidden="true" /></span>
@@ -208,7 +223,11 @@ function SensorCard({ item }: { item: RuntimeSensorHealthItem }) {
         <h4>{item.display_name}</h4>
         <p>{item.environment} · epoch {item.epoch} · {formatCadence(item.expected_cadence_seconds)}</p>
       </div>
-      <span className={`runtime-lifecycle ${item.lifecycle_state}`}>{titleCase(item.lifecycle_state)}</span>
+      <div className="runtime-sensor-card-lifecycle">
+        <span className={`runtime-lifecycle ${item.lifecycle_state}`}>{titleCase(item.lifecycle_state)}</span>
+        {canWrite && item.lifecycle_state === "active" && onDisable && <button type="button" className="secondary-action" disabled={busyAction !== null} onClick={() => onDisable(item)}>{busyAction === disableAction ? <RefreshCw className="spin" aria-hidden="true" /> : <Power aria-hidden="true" />}{busyAction === disableAction ? "Disabling…" : "Disable"}</button>}
+        {canWrite && item.lifecycle_state === "disabled" && onDelete && <button type="button" className="danger-action" disabled={busyAction !== null} onClick={() => onDelete(item)}>{busyAction === deleteAction ? <RefreshCw className="spin" aria-hidden="true" /> : <Trash2 aria-hidden="true" />}{busyAction === deleteAction ? "Deleting…" : "Delete"}</button>}
+      </div>
     </header>
 
     <div className="runtime-sensor-states" aria-label="Independent runtime evidence states">
@@ -258,21 +277,36 @@ function SensorCard({ item }: { item: RuntimeSensorHealthItem }) {
   </article>;
 }
 
-function PendingEnrollment({ enrollment }: { enrollment: RuntimeSensorExpectedEnrollment }) {
+function PendingEnrollment({ enrollment, canWrite = false, busyAction = null, onRevoke }: {
+  enrollment: RuntimeSensorExpectedEnrollment;
+  canWrite?: boolean;
+  busyAction?: string | null;
+  onRevoke?: (enrollment: RuntimeSensorExpectedEnrollment) => void;
+}) {
   const Icon = enrollment.source_contract === "openshell" ? ShieldCheck : Network;
+  const revokeAction = `revoke:${enrollment.id}`;
   return <div className="runtime-pending-enrollment">
     <span><Icon aria-hidden="true" /></span>
     <div><strong>{enrollment.display_name}</strong><small>{titleCase(enrollment.source_contract)} · {enrollment.environment} · {formatCadence(enrollment.expected_cadence_seconds)}</small></div>
     <div><span className={`runtime-state-badge ${enrollment.state === "expired" ? "critical" : "attention"}`}><CircleAlert aria-hidden="true" />{titleCase(enrollment.state)}</span><small>Enrollment expires {formatTimestamp(enrollment.expires_at)}</small></div>
+    {canWrite && onRevoke && <button type="button" className="secondary-action runtime-enrollment-revoke" disabled={busyAction !== null} onClick={() => onRevoke(enrollment)}>{busyAction === revokeAction ? <RefreshCw className="spin" aria-hidden="true" /> : <X aria-hidden="true" />}{busyAction === revokeAction ? "Revoking…" : "Revoke"}</button>}
   </div>;
 }
 
-export function RuntimeSensorCoverageView({ health, refreshing = false, refreshError = null, onRetry, onViewDetections }: {
+export function RuntimeSensorCoverageView({ health, refreshing = false, refreshError = null, onRetry, onViewDetections, canWrite = false, onStartEnrollment, onRevokeEnrollment, onDisableSensor, onDeleteSensor, busyAction = null, actionError = null, administration = null }: {
   health: RuntimeSensorHealth;
   refreshing?: boolean;
   refreshError?: string | null;
   onRetry?: () => void;
   onViewDetections?: () => void;
+  canWrite?: boolean;
+  onStartEnrollment?: () => void;
+  onRevokeEnrollment?: (enrollment: RuntimeSensorExpectedEnrollment) => void;
+  onDisableSensor?: (sensor: RuntimeSensorHealthItem) => void;
+  onDeleteSensor?: (sensor: RuntimeSensorHealthItem) => void;
+  busyAction?: string | null;
+  actionError?: string | null;
+  administration?: ReactNode;
 }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<SensorFilter>("all");
@@ -286,8 +320,14 @@ export function RuntimeSensorCoverageView({ health, refreshing = false, refreshE
   return <section className="runtime-sensor-coverage" aria-labelledby="runtime-sensor-coverage-heading" aria-busy={refreshing}>
     <header className="runtime-coverage-heading">
       <div><small>HOSTED RUNTIME EVIDENCE</small><h3 id="runtime-sensor-coverage-heading">Runtime evidence coverage</h3><p>Verify that expected senders are reporting continuously and that accepted evidence completes processing.</p></div>
-      <div><span>{refreshing ? "Refreshing snapshot…" : `Snapshot ${formatTimestamp(health.as_of)}`}</span>{onRetry && <button type="button" className="secondary-action" disabled={refreshing} onClick={onRetry}><RefreshCw className={refreshing ? "spin" : undefined} aria-hidden="true" />Refresh evidence</button>}</div>
+      <div><span>{refreshing ? "Refreshing snapshot…" : `Snapshot ${formatTimestamp(health.as_of)}`}</span>{canWrite && onStartEnrollment && <button type="button" className="primary-action" disabled={busyAction !== null} onClick={onStartEnrollment}><Plus aria-hidden="true" />Enroll sender</button>}{onRetry && <button type="button" className="secondary-action" disabled={refreshing || busyAction !== null} onClick={onRetry}><RefreshCw className={refreshing ? "spin" : undefined} aria-hidden="true" />Refresh evidence</button>}</div>
     </header>
+
+    {!canWrite && <div className="runtime-admin-boundary"><CircleHelp aria-hidden="true" /><span><strong>Read-only runtime evidence</strong>Organization members can inspect source health and coverage. An Organization administrator must enroll, disable, or delete senders.</span></div>}
+
+    {administration}
+
+    {actionError && <div className="runtime-action-error" role="alert"><CircleAlert aria-hidden="true" /><span><strong>Runtime sender operation failed</strong>{actionError}</span></div>}
 
     <div className="runtime-interpretation-boundary">
       <ShieldCheck aria-hidden="true" />
@@ -314,7 +354,7 @@ export function RuntimeSensorCoverageView({ health, refreshing = false, refreshE
 
     {health.pending_enrollments.length > 0 && <section className="runtime-pending-section" aria-labelledby="runtime-pending-heading">
       <header><div><h4 id="runtime-pending-heading">Expected but not enrolled</h4><p>These planned sources cannot establish runtime coverage until enrollment completes and signed evidence is accepted.</p></div><span>{health.pending_enrollments.length}</span></header>
-      <div>{health.pending_enrollments.map((enrollment) => <PendingEnrollment enrollment={enrollment} key={enrollment.id} />)}</div>
+      <div>{health.pending_enrollments.map((enrollment) => <PendingEnrollment enrollment={enrollment} canWrite={canWrite} busyAction={busyAction} onRevoke={onRevokeEnrollment} key={enrollment.id} />)}</div>
     </section>}
 
     {health.items.length > 0 && <>
@@ -324,7 +364,7 @@ export function RuntimeSensorCoverageView({ health, refreshing = false, refreshE
         <span className="runtime-sensor-result-count">{visibleSensors.length} of {health.items.length} sensors</span>
       </div>
       <div className="runtime-sensor-list">
-        {visibleSensors.map((item) => <SensorCard item={item} key={item.id} />)}
+        {visibleSensors.map((item) => <SensorCard item={item} canWrite={canWrite} busyAction={busyAction} onDisable={onDisableSensor} onDelete={onDeleteSensor} key={item.id} />)}
         {visibleSensors.length === 0 && <div className="runtime-sensor-empty"><CircleHelp aria-hidden="true" /><strong>No sensors match these filters</strong><span>Clear the search or choose a different health state.</span></div>}
       </div>
     </>}
@@ -333,11 +373,79 @@ export function RuntimeSensorCoverageView({ health, refreshing = false, refreshE
   </section>;
 }
 
-export function RuntimeSensorCoverage({ refreshVersion, onViewDetections }: { refreshVersion: number; onViewDetections: () => void }) {
+type EnrollmentDraft = {
+  display_name: string;
+  source_contract: "openshell" | "runtime_sensor";
+  expected_cadence_seconds: number;
+  workload_asset_id: string;
+};
+
+function EnrollmentAdministration({ assets, created, busy, onCreate, onClose }: {
+  assets: Asset[];
+  created: RuntimeSensorEnrollment | null;
+  busy: boolean;
+  onCreate: (draft: EnrollmentDraft) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState<EnrollmentDraft>({
+    display_name: "",
+    source_contract: "runtime_sensor",
+    expected_cadence_seconds: 60,
+    workload_asset_id: "",
+  });
+  const [copied, setCopied] = useState(false);
+  const workloads = useMemo(
+    () => assets.filter((asset) => asset.kind === "ai_workload" && asset.lifecycle_state !== "deleted")
+      .sort((left, right) => (left.display_name ?? left.natural_key).localeCompare(right.display_name ?? right.natural_key)),
+    [assets],
+  );
+  const senderCommand = created?.source_contract === "openshell"
+    ? `denali-openshell-sender --state-dir /var/lib/denali/openshell-sender enroll --origin ${window.location.origin}`
+    : `denali-runtime-sensor-sender --state-dir /var/lib/denali/runtime-sensor-sender enroll --origin ${window.location.origin}`;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await onCreate(draft);
+  }
+
+  async function copyToken() {
+    if (!created) return;
+    try {
+      await navigator.clipboard.writeText(created.enrollment_token);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return <section className="runtime-enrollment-admin" aria-labelledby="runtime-enrollment-admin-heading">
+    <header><div><small>ADMINISTRATOR CONTROL</small><h4 id="runtime-enrollment-admin-heading">{created ? "Enroll the sender now" : "Create a one-time sender enrollment"}</h4><p>{created ? "This token cannot be recovered after this panel closes. The sender generates and retains its own private key." : "The active Organization and hosted environment are resolved by the server. No tenant identifier or credential is entered here."}</p></div><button type="button" className="secondary-action" disabled={busy} onClick={onClose}><X aria-hidden="true" />Close</button></header>
+    {created ? <div className="runtime-enrollment-result" role="status">
+      <div className="runtime-enrollment-warning"><CircleAlert aria-hidden="true" /><span><strong>Copy the token once</strong>Keep it only long enough to complete enrollment. Do not place it in a command line, ticket, log, screenshot, or repository.</span></div>
+      <label><span>One-time enrollment token</span><div><code data-sensitive="true">{created.enrollment_token}</code><button type="button" className="secondary-action" onClick={() => void copyToken()}><Copy aria-hidden="true" />{copied ? "Copied" : "Copy token"}</button></div></label>
+      <label><span>Run on the isolated sender host</span><code>{senderCommand}</code></label>
+      <div className="runtime-enrollment-facts"><span>Contract <strong>{titleCase(created.source_contract)}</strong></span><span>Expires <strong>{formatTimestamp(created.expires_at)}</strong></span><span>Workload binding <strong>{created.workload_asset_id ?? "Unresolved"}</strong></span></div>
+    </div> : <form className="runtime-enrollment-form" onSubmit={(event) => void submit(event)}>
+      <label><span>Sender name</span><input required autoComplete="off" maxLength={120} value={draft.display_name} onChange={(event) => setDraft((current) => ({ ...current, display_name: event.target.value }))} placeholder="Eiger runtime sensor" /></label>
+      <label><span>Evidence contract</span><select value={draft.source_contract} onChange={(event) => setDraft((current) => ({ ...current, source_contract: event.target.value as EnrollmentDraft["source_contract"] }))}><option value="runtime_sensor">Runtime sensor · process and network metadata</option><option value="openshell">OpenShell · policy, prover and OCSF metadata</option></select></label>
+      <label><span>Expected reporting cadence</span><select value={draft.expected_cadence_seconds} onChange={(event) => setDraft((current) => ({ ...current, expected_cadence_seconds: Number(event.target.value) }))}><option value={30}>Every 30 seconds</option><option value={60}>Every minute</option><option value={300}>Every 5 minutes</option><option value={900}>Every 15 minutes</option><option value={3600}>Every hour</option></select></label>
+      <label><span>Exact workload binding (optional)</span><select value={draft.workload_asset_id} onChange={(event) => setDraft((current) => ({ ...current, workload_asset_id: event.target.value }))}><option value="">Unresolved until evidence links an exact workload</option>{workloads.map((asset) => <option value={asset.id} key={asset.id}>{asset.display_name ?? asset.natural_key} · {asset.natural_key}</option>)}</select><small>Only exact existing AI workloads are offered. Leaving this unresolved does not manufacture an identity edge.</small></label>
+      <div className="runtime-enrollment-privacy"><ShieldCheck aria-hidden="true" /><span><strong>Metadata-only boundary</strong>The sender contract excludes prompts, responses, tool arguments/results, credentials, headers, bodies, command arguments, and environment values.</span></div>
+      <footer><button type="button" className="secondary-action" disabled={busy} onClick={onClose}>Cancel</button><button type="submit" className="primary-action" disabled={busy || !draft.display_name.trim()}>{busy ? <RefreshCw className="spin" aria-hidden="true" /> : <Plus aria-hidden="true" />}{busy ? "Creating…" : "Create one-time enrollment"}</button></footer>
+    </form>}
+  </section>;
+}
+
+export function RuntimeSensorCoverage({ refreshVersion, onViewDetections, canWrite = false, assets = [] }: { refreshVersion: number; onViewDetections: () => void; canWrite?: boolean; assets?: Asset[] }) {
   const [health, setHealth] = useState<RuntimeSensorHealth | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [retryVersion, setRetryVersion] = useState(0);
+  const [showEnrollment, setShowEnrollment] = useState(false);
+  const [createdEnrollment, setCreatedEnrollment] = useState<RuntimeSensorEnrollment | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const actionInFlight = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -350,7 +458,80 @@ export function RuntimeSensorCoverage({ refreshVersion, onViewDetections }: { re
     return () => { cancelled = true; };
   }, [refreshVersion, retryVersion]);
 
+  function closeEnrollment() {
+    setShowEnrollment(false);
+    setCreatedEnrollment(null);
+    setActionError(null);
+  }
+
+  async function createEnrollment(draft: EnrollmentDraft) {
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
+    setBusyAction("create");
+    setActionError(null);
+    try {
+      const created = await api.createRuntimeSensorEnrollment({
+        display_name: draft.display_name.trim(),
+        source_contract: draft.source_contract,
+        expected_cadence_seconds: draft.expected_cadence_seconds,
+        workload_asset_id: draft.workload_asset_id || null,
+      });
+      setCreatedEnrollment(created);
+      setRetryVersion((value) => value + 1);
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : "Unable to create runtime sender enrollment");
+    } finally {
+      actionInFlight.current = false;
+      setBusyAction(null);
+    }
+  }
+
+  async function performAction(action: string, operation: () => Promise<unknown>) {
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
+    setBusyAction(action);
+    setActionError(null);
+    try {
+      await operation();
+      setRetryVersion((value) => value + 1);
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : "Unable to update runtime sender");
+    } finally {
+      actionInFlight.current = false;
+      setBusyAction(null);
+    }
+  }
+
+  function revokeEnrollment(enrollment: RuntimeSensorExpectedEnrollment) {
+    if (!window.confirm(`Revoke the one-time enrollment for “${enrollment.display_name}”? A sender that has not enrolled will no longer be able to use it.`)) return;
+    void performAction(`revoke:${enrollment.id}`, () => api.revokeRuntimeSensorEnrollment(enrollment.id));
+  }
+
+  function disableSensor(sensor: RuntimeSensorHealthItem) {
+    if (!window.confirm(`Disable “${sensor.display_name}”? Future evidence will be rejected immediately; retained evidence and audit history remain.`)) return;
+    void performAction(`disable:${sensor.id}`, () => api.disableRuntimeSensor(sensor.id));
+  }
+
+  function deleteSensor(sensor: RuntimeSensorHealthItem) {
+    if (!window.confirm(`Delete the disabled sender “${sensor.display_name}”? Future evidence remains blocked and retained evidence and key history remain.`)) return;
+    void performAction(`delete:${sensor.id}`, () => api.deleteRuntimeSensor(sensor.id));
+  }
+
   if (!health && loading) return <section className="panel runtime-sensor-loading"><LoadingStatus label="Loading runtime evidence coverage…" detail="Checking reporting, continuity and processing independently." /></section>;
   if (!health) return <section className="panel runtime-sensor-load-error" role="alert"><CircleAlert aria-hidden="true" /><div><strong>Runtime evidence coverage is unavailable</strong><p>{error ?? "The health snapshot could not be loaded."}</p><button type="button" className="secondary-action" onClick={() => setRetryVersion((value) => value + 1)}><RefreshCw aria-hidden="true" />Try again</button></div></section>;
-  return <RuntimeSensorCoverageView health={health} refreshing={loading} refreshError={error} onRetry={() => setRetryVersion((value) => value + 1)} onViewDetections={onViewDetections} />;
+  return <RuntimeSensorCoverageView
+    health={health}
+    refreshing={loading}
+    refreshError={error}
+    onRetry={() => setRetryVersion((value) => value + 1)}
+    onViewDetections={onViewDetections}
+    canWrite={canWrite}
+    onStartEnrollment={() => { setShowEnrollment(true); setCreatedEnrollment(null); setActionError(null); }}
+    onRevokeEnrollment={revokeEnrollment}
+    onDisableSensor={disableSensor}
+    onDeleteSensor={deleteSensor}
+    busyAction={busyAction}
+    actionError={actionError}
+    administration={showEnrollment ? <EnrollmentAdministration assets={assets} created={createdEnrollment} busy={busyAction === "create"} onCreate={createEnrollment} onClose={closeEnrollment} /> : null}
+  />;
 }

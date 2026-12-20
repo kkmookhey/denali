@@ -99,3 +99,23 @@ The runtime-health request has an isolated loading and failure boundary. A failu
 provider collection coverage or turn missing health into zero. When a refresh fails after a
 successful load, the timestamped prior snapshot remains visible with a warning. Empty and
 truncated snapshots are labeled unknown or partial rather than healthy or complete.
+
+Organization administrators can also use this surface to invoke the already reviewed human
+control routes. The browser can create a one-time `openshell` or `runtime_sensor` enrollment,
+optionally bind it to an exact existing `ai_workload`, revoke a pending enrollment, disable an
+active sensor, and delete a disabled sensor. Members receive the same read-only health projection
+without mutation controls. The API still resolves Organization, Denali tenant and deployment
+environment from the verified session; none of those identifiers is accepted from the form.
+
+The enrollment token appears only in the immediate create response and remains only in component
+memory until the operator closes the panel or leaves the page. The UI warns against placing it in
+commands, tickets, logs, screenshots or source control. It displays the source-specific enrollment
+command separately so the token is entered at the sender's private prompt, never as an argument.
+Closing the panel clears the token and it cannot be recovered. Sender private keys remain on the
+sender host and never enter the browser or Denali.
+
+The workload picker contains only already retained `ai_workload` assets. Selecting one records the
+existing exact server-enforced binding; leaving it blank remains explicitly unresolved. The UI
+does not join workloads by name, natural key, label, binary, address or user-provided tenant data.
+Disable and delete confirmations state that future ingestion is blocked while immutable evidence,
+audit history and key history remain subject to retention policy.
