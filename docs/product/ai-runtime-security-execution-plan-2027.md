@@ -247,6 +247,13 @@ OpenShell evidence and the bounded OCSF runtime-sensor bundle. It is not a gener
 | MESH-005 | Exact workload binding | MESH-004 | Supported Kubernetes/cloud workload IDs resolve exactly to existing inventory; ambiguous/unresolved candidates are preserved; operator binding is labeled as declared evidence |
 | MESH-006 | Independent-evidence detections | MESH-005 | Telemetry interruption/contradiction, new credentialed destination, and runtime access inconsistent with source/IAM/tool policy use exact evidence and per-rule coverage |
 
+Current delivery ledger:
+
+| ID | State | Evidence and remaining gate |
+| --- | --- | --- |
+| MESH-001 | `deployed` | PR 181; production SHA `91d5e142876dc00252de4d1f7fc4f3bb7cbe3f37`; profile only, not a hosted source |
+| MESH-002 | `in_progress` | ADR 0047 Release A implements dark compatibility, bounded projection, worker/read support and migration 038; Release B authenticated intake plus hosted Eiger acceptance remains required |
+
 Tetragon is the first reference sensor. Falco follows only when a customer profile or coverage gap
 justifies a second adapter. Denali does not build a kernel driver.
 

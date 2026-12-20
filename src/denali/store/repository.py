@@ -99,6 +99,7 @@ _RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN = re.compile(
 )
 _RUNTIME_EVIDENCE_SCHEMA_VERSIONS = {
     "openshell": {"1": "1"},
+    "otlp_genai": {"1": "1"},
     "runtime_sensor": {"1": "1"},
 }
 _RUNTIME_SENSOR_AUTH_FAILURE_CODES = {
@@ -6897,6 +6898,9 @@ class PostgresInventoryRepository:
                        sensor.schema_rejection_count,
                        sensor.last_schema_rejection_at,
                        sensor.last_unsupported_schema_version,
+                       sensor.otlp_rejection_count,
+                       sensor.last_otlp_rejection_at,
+                       sensor.last_otlp_rejection_code,
                        sensor.auth_failure_count,
                        sensor.last_auth_failure_at,
                        sensor.last_auth_failure_code,
@@ -6915,6 +6919,7 @@ class PostgresInventoryRepository:
                        pipeline.normalization_job_id,
                        pipeline.normalization_state,
                        pipeline.normalization_error_code,
+                       pipeline.normalization_coverage_state,
                        pipeline.normalization_created_at,
                        pipeline.normalization_completed_at,
                        pipeline.evaluation_job_id,
@@ -6924,6 +6929,16 @@ class PostgresInventoryRepository:
                        pipeline.evaluation_error_code,
                        pipeline.evaluation_created_at,
                        pipeline.evaluation_completed_at,
+                       pipeline.otlp_projection_receipt_id,
+                       pipeline.otlp_profile_schema,
+                       pipeline.otlp_signal,
+                       pipeline.otlp_record_count,
+                       pipeline.otlp_redacted_attribute_count,
+                       pipeline.otlp_redacted_families,
+                       pipeline.otlp_unmapped_attribute_count,
+                       pipeline.otlp_upstream_dropped_attributes_count,
+                       pipeline.otlp_upstream_dropped_events_count,
+                       pipeline.otlp_upstream_dropped_links_count,
                        gaps.unresolved_gap_count,
                        gaps.unresolved_sequence_count,
                        events.clock_skew_count, events.last_clock_skew_at,
@@ -6935,11 +6950,20 @@ class PostgresInventoryRepository:
                  AND checkpoint.sensor_id = sensor.id
                  AND checkpoint.sensor_epoch = sensor.epoch
                 LEFT JOIN LATERAL (
-                  SELECT max(intent.created_at) AS last_initiated_at
-                  FROM runtime_evidence_upload_intent intent
-                  WHERE intent.tenant_id = sensor.tenant_id
-                    AND intent.sensor_id = sensor.id
-                    AND intent.sensor_epoch = sensor.epoch
+                  SELECT max(initiated_at) AS last_initiated_at
+                  FROM (
+                    SELECT intent.created_at AS initiated_at
+                    FROM runtime_evidence_upload_intent intent
+                    WHERE intent.tenant_id = sensor.tenant_id
+                      AND intent.sensor_id = sensor.id
+                      AND intent.sensor_epoch = sensor.epoch
+                    UNION ALL
+                    SELECT attempt.created_at AS initiated_at
+                    FROM runtime_otlp_ingress_attempt attempt
+                    WHERE attempt.tenant_id = sensor.tenant_id
+                      AND attempt.sensor_id = sensor.id
+                      AND attempt.sensor_epoch = sensor.epoch
+                  ) initiations
                 ) initiated ON true
                 LEFT JOIN LATERAL (
                   SELECT receipt.id AS latest_receipt_id,
@@ -6951,6 +6975,8 @@ class PostgresInventoryRepository:
                          job.id AS normalization_job_id,
                          job.state AS normalization_state,
                          job.error_code AS normalization_error_code,
+                         job.result ->> 'coverage_state'
+                           AS normalization_coverage_state,
                          job.created_at AS normalization_created_at,
                          job.completed_at AS normalization_completed_at,
                          evaluation.id AS evaluation_job_id,
@@ -6959,7 +6985,22 @@ class PostgresInventoryRepository:
                          evaluation.behavior_state,
                          evaluation.error_code AS evaluation_error_code,
                          evaluation.created_at AS evaluation_created_at,
-                         evaluation.completed_at AS evaluation_completed_at
+                         evaluation.completed_at AS evaluation_completed_at,
+                         projection.receipt_id AS otlp_projection_receipt_id,
+                         projection.profile_schema AS otlp_profile_schema,
+                         projection.signal AS otlp_signal,
+                         projection.record_count AS otlp_record_count,
+                         projection.redacted_attribute_count
+                           AS otlp_redacted_attribute_count,
+                         projection.redacted_families AS otlp_redacted_families,
+                         projection.unmapped_attribute_count
+                           AS otlp_unmapped_attribute_count,
+                         projection.upstream_dropped_attributes_count
+                           AS otlp_upstream_dropped_attributes_count,
+                         projection.upstream_dropped_events_count
+                           AS otlp_upstream_dropped_events_count,
+                         projection.upstream_dropped_links_count
+                           AS otlp_upstream_dropped_links_count
                   FROM runtime_evidence_receipt receipt
                   LEFT JOIN runtime_evidence_normalization_job job
                     ON job.tenant_id = receipt.tenant_id
@@ -6967,6 +7008,9 @@ class PostgresInventoryRepository:
                   LEFT JOIN runtime_evidence_evaluation_job evaluation
                     ON evaluation.tenant_id = job.tenant_id
                    AND evaluation.normalization_job_id = job.id
+                  LEFT JOIN runtime_evidence_otlp_projection projection
+                    ON projection.tenant_id = receipt.tenant_id
+                   AND projection.receipt_id = receipt.id
                   WHERE receipt.tenant_id = sensor.tenant_id
                     AND receipt.sensor_id = sensor.id
                     AND receipt.sensor_epoch = sensor.epoch
@@ -7105,6 +7149,32 @@ class PostgresInventoryRepository:
                 RETURNING rate.window_started_at
                 """,
                 (retention_hours, limit),
+            ).fetchall()
+        return len(rows)
+
+    def purge_runtime_otlp_ingress_attempts(self, *, limit: int = 1000) -> int:
+        """Delete a bounded set of terminal OTLP request-digest records after retention."""
+
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("runtime OTLP ingress purge limit is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                WITH expired AS (
+                  SELECT id
+                  FROM runtime_otlp_ingress_attempt
+                  WHERE state IN ('accepted', 'rejected', 'expired')
+                    AND purge_after <= now()
+                  ORDER BY purge_after, id
+                  LIMIT %s
+                  FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM runtime_otlp_ingress_attempt attempt
+                USING expired
+                WHERE attempt.id = expired.id
+                RETURNING attempt.id
+                """,
+                (limit,),
             ).fetchall()
         return len(rows)
 
@@ -7349,6 +7419,7 @@ class PostgresInventoryRepository:
         source_observed_started_at: datetime,
         source_observed_ended_at: datetime,
         expires_at: datetime,
+        transport_kind: str = "client_presigned",
     ) -> tuple[dict[str, Any], bool]:
         """Reserve one private upload using only an active server-resolved sensor identity."""
 
@@ -7360,6 +7431,11 @@ class PostgresInventoryRepository:
             raise ValueError("runtime evidence observation interval is reversed")
         if expires_at <= datetime.now(UTC):
             raise ValueError("runtime evidence upload expiry must be in the future")
+        expected_transport = (
+            "server_projection" if source_contract == "otlp_genai" else "client_presigned"
+        )
+        if transport_kind != expected_transport:
+            raise ValueError("runtime evidence transport kind conflicts with its source")
         _, resolved_schema_version = self._resolve_runtime_evidence_schema_for_sensor(
             sensor_id=sensor_id,
             key_id=key_id,
@@ -7452,7 +7528,7 @@ class PostgresInventoryRepository:
                 existing = connection.execute(
                     """
                     SELECT id, state, source_contract, requested_schema_version,
-                           resolved_schema_version, content_type,
+                           resolved_schema_version, transport_kind, content_type,
                            object_key, expected_bytes, batch_digest,
                            sequence_start, sequence_end,
                            source_observed_started_at, source_observed_ended_at,
@@ -7470,6 +7546,7 @@ class PostgresInventoryRepository:
                             "source_contract",
                             "requested_schema_version",
                             "resolved_schema_version",
+                            "transport_kind",
                             "content_type",
                             "expected_bytes",
                             "sequence_start",
@@ -7482,6 +7559,7 @@ class PostgresInventoryRepository:
                         source_contract,
                         requested_schema_version,
                         resolved_schema_version,
+                        transport_kind,
                         content_type,
                         expected_bytes,
                         sequence_start,
@@ -7497,14 +7575,14 @@ class PostgresInventoryRepository:
                     INSERT INTO runtime_evidence_upload_intent
                       (id, tenant_id, sensor_id, key_id, sensor_epoch, source_contract,
                        requested_schema_version, resolved_schema_version,
-                       content_type, object_key, expected_bytes,
+                       transport_kind, content_type, object_key, expected_bytes,
                        batch_digest, sequence_start, sequence_end,
                        source_observed_started_at, source_observed_ended_at, expires_at)
                     VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id, tenant_id, sensor_id, key_id, sensor_epoch, state,
                               source_contract, requested_schema_version,
-                              resolved_schema_version, content_type, object_key,
+                              resolved_schema_version, transport_kind, content_type, object_key,
                               expected_bytes, batch_digest, sequence_start, sequence_end,
                               source_observed_started_at, source_observed_ended_at,
                               created_at, expires_at
@@ -7518,6 +7596,7 @@ class PostgresInventoryRepository:
                         source_contract,
                         requested_schema_version,
                         resolved_schema_version,
+                        transport_kind,
                         content_type,
                         object_key,
                         expected_bytes,
@@ -7546,7 +7625,8 @@ class PostgresInventoryRepository:
                 """
                 SELECT intent.id, intent.state, intent.sensor_epoch,
                        intent.source_contract, intent.requested_schema_version,
-                       intent.resolved_schema_version, intent.content_type,
+                       intent.resolved_schema_version, intent.transport_kind,
+                       intent.content_type,
                        intent.object_key, intent.expected_bytes, intent.batch_digest,
                        intent.storage_observed_bytes, intent.storage_observed_digest,
                        intent.sequence_start, intent.sequence_end,
@@ -8587,6 +8667,7 @@ class PostgresInventoryRepository:
                            receipt.source_observed_started_at,
                            receipt.source_observed_ended_at,
                            receipt.server_received_at, upload.object_key,
+                           upload.transport_kind,
                            sensor.workload_asset_id,
                            sensor.display_name AS sensor_display_name,
                            sensor_key.key_version,

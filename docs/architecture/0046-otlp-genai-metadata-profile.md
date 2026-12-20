@@ -2,10 +2,10 @@
 
 ## Status
 
-Accepted design and executable MESH-001 profile. This decision does not implement or enable an
-OTLP endpoint. MESH-002 must separately reuse the hosted sensor identity, receipt, ordering,
-durable-job, evaluation, health, retention, and teardown boundaries from ADR 0045 and pass hosted
-acceptance before OTLP is described as a production source.
+Accepted, merged, and deployed executable MESH-001 profile through PR 181 at
+`91d5e142876dc00252de4d1f7fc4f3bb7cbe3f37`. This decision does not implement or enable an OTLP
+endpoint. ADR 0047 defines the two-release MESH-002 rollout; authenticated intake and hosted Eiger
+acceptance remain required before OTLP is described as a production source.
 
 ## Context
 
@@ -144,7 +144,10 @@ content removal, unknown-field removal, credential rejection without echo, order
 duplicate handling, retained upstream-loss counters, trace/log correlation, and absence of
 client-selected tenant values.
 
-MESH-002 must additionally prove invalid/expired/revoked identity, cross-tenant isolation,
+ADR 0047's compatibility release implements the bounded binary decoder, deterministic sanitized
+bundle, normalizer, persistence compatibility, health projection, and retention primitives while
+keeping intake dark. MESH-002 must additionally prove invalid/expired/revoked identity,
+cross-tenant isolation,
 request/rate bounds, replay/deduplication, loss and ordering, API/worker replacement, retry,
 timeout, stale lease, exactly-once committed effects, cleanup, and visible unsupported/redacted
 coverage. Hosted acceptance requires a real isolated Eiger exporter and cannot be inferred from

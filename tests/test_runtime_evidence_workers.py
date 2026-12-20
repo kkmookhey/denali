@@ -11,6 +11,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
+    ExportLogsServiceRequest,
+)
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+)
+from opentelemetry.proto.trace.v1.trace_pb2 import Span, Status
 
 from denali.api import runtime_evidence_worker as worker_module
 from denali.api.runtime_evidence import RuntimeEvidenceObjectIntegrityError
@@ -21,6 +28,9 @@ from denali.api.runtime_evidence_worker import (
     run_durable_runtime_evidence_evaluation_job,
     run_durable_runtime_evidence_job,
 )
+from denali.otlp_genai_bundle import build_otlp_genai_projection_bundle
+from denali.otlp_genai_decoder import decode_and_project_otlp_protobuf
+from denali.otlp_genai_profile import OTEL_GENAI_SCHEMA_URL
 from denali.store.repository import (
     RuntimeEvidenceClaimLost,
     RuntimeEvidenceObservationConflict,
@@ -108,6 +118,59 @@ def _runtime_sensor_archive(
         for name, body in files.items():
             archive.writestr(name, body)
     return output.getvalue()
+
+
+def _otlp_archive() -> bytes:
+    started = datetime(2026, 12, 19, 18, 0, tzinfo=UTC)
+    ended = datetime(2026, 12, 19, 18, 0, 5, tzinfo=UTC)
+    request = ExportTraceServiceRequest()
+    resource = request.resource_spans.add()
+    service = resource.resource.attributes.add(key="service.name")
+    service.value.string_value = "eiger-agent"
+    scope = resource.scope_spans.add(schema_url=OTEL_GENAI_SCHEMA_URL)
+    scope.scope.name = "eiger-otel"
+    span = scope.spans.add(
+        trace_id=bytes.fromhex("11" * 16),
+        span_id=bytes.fromhex("22" * 8),
+        name="private span name",
+        kind=Span.SPAN_KIND_CLIENT,
+        start_time_unix_nano=int(started.timestamp()) * 1_000_000_000,
+        end_time_unix_nano=int(ended.timestamp()) * 1_000_000_000,
+    )
+    span.status.code = Status.STATUS_CODE_OK
+    model = span.attributes.add(key="gen_ai.request.model")
+    model.value.string_value = "claude-4"
+    content = span.attributes.add(key="gen_ai.input.messages")
+    content.value.string_value = "CANARY_SECRET_DO_NOT_PERSIST"
+    projected = decode_and_project_otlp_protobuf(
+        request.SerializeToString(), signal="traces"
+    )
+    return build_otlp_genai_projection_bundle(projected).body
+
+
+def _otlp_log_archive() -> bytes:
+    started = datetime(2026, 12, 19, 18, 0, tzinfo=UTC)
+    observed = datetime(2026, 12, 19, 18, 0, 5, tzinfo=UTC)
+    request = ExportLogsServiceRequest()
+    resource = request.resource_logs.add()
+    service = resource.resource.attributes.add(key="service.name")
+    service.value.string_value = "eiger-agent"
+    scope = resource.scope_logs.add(schema_url=OTEL_GENAI_SCHEMA_URL)
+    scope.scope.name = "eiger-otel"
+    record = scope.log_records.add(
+        time_unix_nano=int(started.timestamp()) * 1_000_000_000,
+        observed_time_unix_nano=int(observed.timestamp()) * 1_000_000_000,
+        severity_number=9,
+        trace_id=bytes.fromhex("11" * 16),
+        span_id=bytes.fromhex("22" * 8),
+    )
+    model = record.attributes.add(key="gen_ai.request.model")
+    model.value.string_value = "claude-4"
+    record.body.string_value = "CANARY_SECRET_DO_NOT_PERSIST"
+    projected = decode_and_project_otlp_protobuf(
+        request.SerializeToString(), signal="logs"
+    )
+    return build_otlp_genai_projection_bundle(projected).body
 
 
 def _openshell_archive(
@@ -348,6 +411,7 @@ class MemoryRepository:
         self.behavior_due: list[str] = []
         self.evaluation_call_id: tuple[str, str] | None = None
         self.behavior_call_id: tuple[str, str] | None = None
+        self.otlp_attempts_purged = 2
 
     def claim_runtime_evidence_job(self, job_id: str, *, lease_seconds: int):
         assert job_id == "job-1"
@@ -483,6 +547,10 @@ class MemoryRepository:
         assert limit > 0
         return []
 
+    def purge_runtime_otlp_ingress_attempts(self, *, limit: int):
+        assert limit > 0
+        return self.otlp_attempts_purged
+
     def list_due_runtime_evidence_jobs(self, *, limit: int):
         assert limit > 0
         return ["job-1"] if self.job["state"] == "queued" else []
@@ -608,6 +676,66 @@ def test_normalization_is_durable_deterministic_and_preserves_receipt_provenance
     run_durable_runtime_evidence_cleanup_job(repository, store, "cleanup-1")
     assert store.deleted == [repository.job["object_key"]]
     assert repository.cleanup["state"] == "succeeded"
+
+
+def test_otlp_projection_reuses_durable_normalization_and_privacy_boundaries() -> None:
+    body = _otlp_archive()
+    repository = MemoryRepository(body, source_contract="otlp_genai")
+
+    cleanup_id = run_durable_runtime_evidence_job(
+        repository,
+        MemoryObjectStore(body),
+        "job-1",
+    )
+
+    assert cleanup_id == "cleanup-1"
+    assert repository.result == {
+        "normalized_activities": 1,
+        "normalized_assets": 0,
+        "normalized_findings": 0,
+        "normalized_issues": 0,
+        "normalized_detections": 0,
+        "evaluation_state": "not_requested",
+        "coverage_state": "complete",
+    }
+    assert repository.inventory[0].assets == ()
+    [activity] = repository.activities[0].activities
+    assert activity.trace_uid == "11" * 16
+    assert activity.span_uid == "22" * 8
+    assert activity.attributes["gen_ai.request.model"] == "claude-4"
+    assert activity.evidence.locator == (
+        f"runtime-evidence://receipts/{RECEIPT_ID}/projection.json#item=1"
+    )
+    assert activity.evidence.payload["runtime_receipt"]["source_contract"] == (
+        "otlp_genai"
+    )
+    assert "CANARY_SECRET_DO_NOT_PERSIST" not in repr(repository.inventory)
+    assert "CANARY_SECRET_DO_NOT_PERSIST" not in repr(repository.activities)
+
+
+def test_otlp_log_projection_reuses_durable_normalization() -> None:
+    body = _otlp_log_archive()
+    repository = MemoryRepository(body, source_contract="otlp_genai")
+    repository.job["source_observed_ended_at"] = repository.job[
+        "source_observed_started_at"
+    ]
+
+    cleanup_id = run_durable_runtime_evidence_job(
+        repository,
+        MemoryObjectStore(body),
+        "job-1",
+    )
+
+    assert cleanup_id == "cleanup-1"
+    assert repository.result is not None
+    assert repository.result["normalized_activities"] == 1
+    assert repository.result["coverage_state"] == "complete"
+    [activity] = repository.activities[0].activities
+    assert activity.source_uid.startswith("runtime-event:")
+    assert activity.evidence.payload["signal"] == "logs"
+    assert activity.attributes["otlp_dropped_events_count"] == 0
+    assert activity.attributes["otlp_dropped_links_count"] == 0
+    assert "CANARY_SECRET_DO_NOT_PERSIST" not in repr(repository.activities)
 
 
 def test_transient_object_failure_retries_without_leaking_source_detail() -> None:
@@ -900,6 +1028,7 @@ def test_reconciler_recovers_api_replacement_with_identifier_only_dispatch() -> 
         "behavior_materialized": 0,
         "cleanup_reconciled": 0,
         "uploads_expired": 0,
+        "otlp_attempts_purged": 2,
         "dispatch_failed": 0,
     }
 

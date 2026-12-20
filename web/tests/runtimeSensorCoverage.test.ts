@@ -73,6 +73,22 @@ function sensor(overrides: Partial<RuntimeSensorHealthItem> = {}): RuntimeSensor
       last_rejection_at: null,
       last_unsupported_version: null,
     },
+    otlp: {
+      applicable: false,
+      projection_present: false,
+      rejection_count: 0,
+      last_rejection_at: null,
+      last_rejection_code: null,
+      profile_schema: null,
+      signal: null,
+      record_count: null,
+      redacted_attribute_count: null,
+      redacted_families: null,
+      unmapped_attribute_count: null,
+      upstream_dropped_attributes_count: null,
+      upstream_dropped_events_count: null,
+      upstream_dropped_links_count: null,
+    },
     authentication: {
       state: "healthy",
       failure_count: 0,
@@ -87,6 +103,7 @@ function sensor(overrides: Partial<RuntimeSensorHealthItem> = {}): RuntimeSensor
       normalization_job_id: "33333333-3333-4333-8333-333333333333",
       normalization_state: "succeeded",
       normalization_error_code: null,
+      normalization_coverage_state: "complete",
       normalization_completed_at: "2026-12-20T00:59:32Z",
       normalization_lag_seconds: 2,
       evaluation_job_id: "44444444-4444-4444-8444-444444444444",
@@ -270,4 +287,47 @@ test("member and administrator controls remain visibly separated", () => {
     member.close();
     admin.close();
   }
+});
+
+test("OTLP metadata health is explicit without exposing OTLP enrollment", () => {
+  const otlp = sensor({
+    source_contract: "otlp_genai",
+    display_name: "Eiger OTLP metadata",
+    otlp: {
+      applicable: true,
+      projection_present: true,
+      rejection_count: 0,
+      last_rejection_at: null,
+      last_rejection_code: null,
+      profile_schema: "denali.otlp_genai.metadata.v1",
+      signal: "traces",
+      record_count: 37,
+      redacted_attribute_count: 9,
+      redacted_families: ["model_input", "model_output"],
+      unmapped_attribute_count: 2,
+      upstream_dropped_attributes_count: 0,
+      upstream_dropped_events_count: 0,
+      upstream_dropped_links_count: 0,
+    },
+  });
+  const rendered = render(snapshot([otlp]), true);
+  try {
+    assert.match(rendered.markup, /OTLP GenAI metadata/);
+    assert.match(rendered.markup, /OTLP projection/);
+    assert.match(rendered.markup, /37 traces/);
+    assert.match(rendered.markup, /9 content attributes redacted/);
+    assert.doesNotMatch(rendered.markup, /option value="otlp_genai"/);
+  } finally { rendered.close(); }
+});
+
+test("runtime coverage tolerates a pre-OTLP health response during rolling deploy", () => {
+  const oldResponse = sensor({ otlp: undefined });
+  const rendered = render(snapshot([oldResponse]));
+  try {
+    assert.match(rendered.markup, /Eiger runtime sensor/);
+    const states = [...rendered.document.querySelectorAll(".runtime-sensor-state")]
+      .map((node) => node.textContent?.replace(/\s+/g, " ").trim());
+    assert.ok(states.includes("ProcessingComplete"));
+    assert.doesNotMatch(rendered.markup, /OTLP projection/);
+  } finally { rendered.close(); }
 });

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Add the dark MESH-002 compatibility layer: bounded in-memory OTLP trace/log projection, sanitized bundle normalization, forward-compatible persistence, retention and read-only health presentation. This release deliberately adds no OTLP route, enrollment option, public callback, provider grant, Platform capability or response authority; authenticated intake remains a separate reviewed release.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "No Denali or shared Transilience CLI command, option, login scope or packaged contract changes; the receiver is not externally reachable in this release."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No shared gateway route or adapter is added. Existing same-origin browser and signed runtime-sensor endpoints retain their current contracts."
+  }
+}

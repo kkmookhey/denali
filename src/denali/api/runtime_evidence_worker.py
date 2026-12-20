@@ -25,6 +25,11 @@ from denali.connectors.openshell import (
     OpenShellEvidence,
     OpenShellImportError,
 )
+from denali.connectors.otlp_genai import (
+    OtlpGenAiConnector,
+    OtlpGenAiEvidence,
+    OtlpGenAiImportError,
+)
 from denali.connectors.runtime_sensor import (
     RuntimeSensorConnector,
     RuntimeSensorEvidence,
@@ -42,6 +47,7 @@ from denali.domain import (
     FindingBatch,
     InventoryBatch,
 )
+from denali.otlp_genai_profile import RESOURCE_ATTRIBUTE_RULES, SPAN_ATTRIBUTE_RULES
 from denali.runtime_evidence_protocol import RUNTIME_EVIDENCE_LOSS_REASONS
 from denali.store.repository import (
     RuntimeEvidenceClaimLost,
@@ -161,6 +167,8 @@ class RuntimeEvidenceWorkerRepository(Protocol):
 
     def expire_runtime_evidence_uploads(self, *, limit: int) -> list[str]: ...
 
+    def purge_runtime_otlp_ingress_attempts(self, *, limit: int) -> int: ...
+
     def list_due_runtime_evidence_jobs(self, *, limit: int) -> list[str]: ...
 
     def list_due_runtime_evidence_evaluation_jobs(self, *, limit: int) -> list[str]: ...
@@ -208,6 +216,7 @@ def reconcile_and_dispatch_runtime_evidence(
     behavior_reconciled = repository.reconcile_runtime_behavior_jobs(limit=limit)
     cleanup_reconciled = repository.reconcile_runtime_evidence_cleanup_jobs(limit=limit)
     expired = repository.expire_runtime_evidence_uploads(limit=limit)
+    otlp_attempts_purged = repository.purge_runtime_otlp_ingress_attempts(limit=limit)
     behavior_materialized = repository.materialize_pending_runtime_behavior_jobs(limit=limit)
     normalization_ids = repository.list_due_runtime_evidence_jobs(limit=limit)
     evaluation_ids = repository.list_due_runtime_evidence_evaluation_jobs(limit=limit)
@@ -281,6 +290,7 @@ def reconcile_and_dispatch_runtime_evidence(
         "behavior_materialized": len(behavior_materialized),
         "cleanup_reconciled": len(cleanup_reconciled),
         "uploads_expired": len(expired),
+        "otlp_attempts_purged": otlp_attempts_purged,
         "dispatch_failed": dispatch_failed,
     }
 
@@ -482,7 +492,12 @@ def _normalize_claimed_receipt(
             raise RuntimeEvidenceWorkerFailure("archive_invalid") from error
         try:
             normalized = _collect_evidence(bundle, job)
-        except (OpenShellImportError, RuntimeSensorImportError, ValueError) as error:
+        except (
+            OpenShellImportError,
+            OtlpGenAiImportError,
+            RuntimeSensorImportError,
+            ValueError,
+        ) as error:
             raise RuntimeEvidenceWorkerFailure("normalization_failed") from error
 
         connection_id = _connection_id(job)
@@ -505,7 +520,9 @@ def _normalize_claimed_receipt(
             "normalized_issues": 0,
             "normalized_detections": 0,
             "evaluation_state": "not_requested",
-            "coverage_state": _coverage_state(normalized),
+            "coverage_state": _coverage_state(
+                normalized, source_contract=str(job["source_contract"])
+            ),
         }
 
 
@@ -541,6 +558,17 @@ def _collect_evidence(bundle: Path, job: dict[str, Any]) -> _NormalizedEvidence:
         return _NormalizedEvidence(
             sensor_evidence.inventory,
             sensor_evidence.activity,
+            None,
+        )
+    if source_contract == "otlp_genai":
+        otlp_evidence: OtlpGenAiEvidence = OtlpGenAiConnector().collect(
+            bundle,
+            connection_id=connection_id,
+            run_id=run_id,
+        )
+        return _NormalizedEvidence(
+            otlp_evidence.inventory,
+            otlp_evidence.activity,
             None,
         )
     raise RuntimeEvidenceWorkerFailure("schema_unsupported")
@@ -701,6 +729,8 @@ def _validate_bundle_file_boundary(root: Path, source_contract: str) -> dict[str
         declared = list(artifacts.values())
     elif source_contract == "runtime_sensor":
         declared = [manifest.get("events")]
+    elif source_contract == "otlp_genai":
+        declared = [manifest.get("projection")]
     else:
         raise _ArchiveContractError("bundle source contract is unsupported")
     if any(not isinstance(value, str) for value in declared):
@@ -858,6 +888,8 @@ def _apply_hosted_privacy_profile(
     """Remove free-form sender content while preserving reviewed metadata and digests."""
 
     source_contract = str(job["source_contract"])
+    if source_contract not in {"openshell", "otlp_genai", "runtime_sensor"}:
+        raise RuntimeEvidenceWorkerFailure("schema_unsupported")
     sensor_name = job.get("sensor_display_name")
 
     sensor_id = str(job.get("sensor_id", ""))
@@ -908,7 +940,7 @@ def _apply_hosted_privacy_profile(
                 if isinstance(sensor_name, str) and sensor_name.strip()
                 else "Runtime evidence sensor"
             )
-        else:
+        elif source_contract == "openshell":
             role = attributes.get("policy_role")
             display_name = (
                 f"OpenShell {str(role).replace('_', ' ')}"
@@ -917,6 +949,8 @@ def _apply_hosted_privacy_profile(
                 if attributes.get("check") == "boundary"
                 else "OpenShell workload"
             )
+        else:
+            raise RuntimeEvidenceWorkerFailure("privacy_boundary_violation")
         inventory_assets.append(
             replace(
                 assertion,
@@ -926,6 +960,11 @@ def _apply_hosted_privacy_profile(
                 attributes=attributes,
             )
         )
+
+    if source_contract == "otlp_genai" and (
+        normalized.inventory.assets or normalized.inventory.relationships
+    ):
+        raise RuntimeEvidenceWorkerFailure("privacy_boundary_violation")
 
     inventory_relationships = tuple(
         replace(
@@ -947,7 +986,7 @@ def _apply_hosted_privacy_profile(
     )
 
     activity_records = []
-    allowed_activity_attributes = {
+    ocsf_activity_attributes = {
         "ai_attribution_basis",
         "ai_endpoint_observed",
         "ai_endpoint_provider",
@@ -969,16 +1008,38 @@ def _apply_hosted_privacy_profile(
         "process_name",
         "process_pid",
     }
+    otlp_activity_attributes = {
+        *RESOURCE_ATTRIBUTE_RULES,
+        *SPAN_ATTRIBUTE_RULES,
+        "otlp_dropped_attributes_count",
+        "otlp_dropped_events_count",
+        "otlp_dropped_links_count",
+        "otlp_redacted_attribute_count",
+        "otlp_signal",
+        "otlp_unmapped_attribute_count",
+    }
+    allowed_activity_attributes = (
+        otlp_activity_attributes
+        if source_contract == "otlp_genai"
+        else ocsf_activity_attributes
+    )
     for activity in normalized.activity.activities:
         payload = dict(activity.evidence.payload)
         record_digest = payload.get("record_sha256")
         if not isinstance(record_digest, str) or len(record_digest) != 64:
             raise RuntimeEvidenceWorkerFailure("privacy_boundary_violation")
-        safe_payload = {
-            key: payload[key]
-            for key in ("class_uid", "file_sha256", "record_sha256")
-            if key in payload
-        }
+        payload_keys = (
+            (
+                "convention",
+                "profile_schema",
+                "projection_sha256",
+                "record_sha256",
+                "signal",
+            )
+            if source_contract == "otlp_genai"
+            else ("class_uid", "file_sha256", "record_sha256")
+        )
+        safe_payload = {key: payload[key] for key in payload_keys if key in payload}
         safe_entities = []
         for entity in activity.entities:
             if (
@@ -1010,7 +1071,9 @@ def _apply_hosted_privacy_profile(
                     entity,
                     external_uid=external_uid,
                     display_name=(
-                        external_uid
+                        entity.display_name
+                        if source_contract == "otlp_genai"
+                        else external_uid
                         if entity.role
                         in {ActivityEntityRole.RESOURCE, ActivityEntityRole.WORKLOAD}
                         else None
@@ -1018,6 +1081,14 @@ def _apply_hosted_privacy_profile(
                 )
             )
         class_uid = safe_payload.get("class_uid", 0)
+        if source_contract == "otlp_genai":
+            title = (
+                "OTLP GenAI "
+                + activity.category.value.replace("_", " ")
+                + " activity"
+            )
+        else:
+            title = f"{source_contract.replace('_', ' ').title()} OCSF activity {class_uid}"
         activity_records.append(
             replace(
                 activity,
@@ -1025,12 +1096,26 @@ def _apply_hosted_privacy_profile(
                     "runtime-event:"
                     + hashlib.sha256(activity.source_uid.encode()).hexdigest()
                 ),
-                title=f"{source_contract.replace('_', ' ').title()} OCSF activity {class_uid}",
-                session_uid=_opaque_identifier("session", activity.session_uid),
-                trace_uid=_opaque_identifier("trace", activity.trace_uid),
-                span_uid=_opaque_identifier("span", activity.span_uid),
-                parent_span_uid=_opaque_identifier(
-                    "span", activity.parent_span_uid
+                title=title,
+                session_uid=(
+                    activity.session_uid
+                    if source_contract == "otlp_genai"
+                    else _opaque_identifier("session", activity.session_uid)
+                ),
+                trace_uid=(
+                    activity.trace_uid
+                    if source_contract == "otlp_genai"
+                    else _opaque_identifier("trace", activity.trace_uid)
+                ),
+                span_uid=(
+                    activity.span_uid
+                    if source_contract == "otlp_genai"
+                    else _opaque_identifier("span", activity.span_uid)
+                ),
+                parent_span_uid=(
+                    activity.parent_span_uid
+                    if source_contract == "otlp_genai"
+                    else _opaque_identifier("span", activity.parent_span_uid)
                 ),
                 evidence=replace(activity.evidence, payload=safe_payload),
                 entities=tuple(safe_entities),
@@ -1043,6 +1128,8 @@ def _apply_hosted_privacy_profile(
         )
 
     findings = normalized.findings
+    if source_contract == "otlp_genai" and findings is not None:
+        raise RuntimeEvidenceWorkerFailure("privacy_boundary_violation")
     if findings is not None:
         sanitized = []
         for finding in findings.findings:
@@ -1089,12 +1176,12 @@ def _apply_hosted_privacy_profile(
             normalized.inventory,
             scope_key=(
                 canonical_sensor_scope
-                if source_contract == "runtime_sensor"
+                if source_contract in {"otlp_genai", "runtime_sensor"}
                 else normalized.inventory.scope_key
             ),
             coverage=coverage(
                 normalized.inventory.coverage,
-                bind_sensor_scope=source_contract == "runtime_sensor",
+                bind_sensor_scope=source_contract in {"otlp_genai", "runtime_sensor"},
             ),
             assets=tuple(inventory_assets),
             relationships=inventory_relationships,
@@ -1103,12 +1190,12 @@ def _apply_hosted_privacy_profile(
             normalized.activity,
             scope_key=(
                 canonical_sensor_scope
-                if source_contract == "runtime_sensor"
+                if source_contract in {"otlp_genai", "runtime_sensor"}
                 else normalized.activity.scope_key
             ),
             coverage=coverage(
                 normalized.activity.coverage,
-                bind_sensor_scope=source_contract == "runtime_sensor",
+                bind_sensor_scope=source_contract in {"otlp_genai", "runtime_sensor"},
             ),
             activities=tuple(activity_records),
         ),
@@ -1235,13 +1322,19 @@ def _connection_id(job: dict[str, Any]) -> str:
     return f"runtime-evidence:{job['sensor_id']}:epoch:{int(job['sensor_epoch'])}"
 
 
-def _coverage_state(normalized: _NormalizedEvidence) -> str:
+def _coverage_state(
+    normalized: _NormalizedEvidence, *, source_contract: str
+) -> str:
     states = [
         item.state
         for batch in (
-            normalized.inventory,
-            normalized.activity,
-            normalized.findings,
+            (normalized.activity,)
+            if source_contract == "otlp_genai"
+            else (
+                normalized.inventory,
+                normalized.activity,
+                normalized.findings,
+            )
         )
         if batch is not None
         for item in batch.coverage
