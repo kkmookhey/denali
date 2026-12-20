@@ -55,6 +55,24 @@ test("analysis and evaluation cards pair readable foregrounds with themed panels
   assert.doesNotMatch(sheets.map(({ css }) => css).join("\n"), /\.detection-coverage-state\s*\{[^}]*display:\s*none/);
 });
 
+test("runtime evidence health uses explicit theme-aware state labels", (t) => {
+  const { window, style } = themedDocument(`
+    <section class="runtime-sensor-coverage">
+      <article class="runtime-sensor-card" data-attention="true">
+        <strong class="runtime-state-badge good">Fresh</strong>
+        <strong class="runtime-state-badge attention">Silent</strong>
+        <strong class="runtime-state-badge critical">Unsupported</strong>
+      </article>
+    </section>`);
+  t.after(() => window.close());
+  window.document.documentElement.className = "dark";
+  assert.equal(style(".runtime-sensor-coverage").background, "var(--panel)");
+  assert.equal(style(".runtime-sensor-card").background, "var(--panel)");
+  assert.equal(style(".runtime-state-badge.good").color, "var(--green)");
+  assert.equal(style(".runtime-state-badge.attention").color, "var(--caution)");
+  assert.equal(style(".runtime-state-badge.critical").color, "var(--color-role-status-critical-foreground)");
+});
+
 test("vendors the canonical Transilience role-token snapshot for plain CSS", () => {
   assert.match(tokens, /Snapshot digest: d0a557b38a98/);
   assert.match(tokens, /--color-role-surface-page-default:/);

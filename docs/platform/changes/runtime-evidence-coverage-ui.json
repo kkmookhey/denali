@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Render the existing tenant-scoped runtime sensor health contract on the authenticated Sources & coverage page. The browser keeps reporting, source health, processing state, coverage, rule applicability and detections semantically separate. No API, stored data, role, sensor protocol, provider permission or response authority changes.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "The existing health projection remains intentionally browser-only; no command, output schema, login scope or package changes."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No capability adapter, ingestion receiver, enrollment protocol or cross-application access changes."
+  }
+}

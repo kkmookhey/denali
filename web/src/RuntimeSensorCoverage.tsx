@@ -1,0 +1,356 @@
+import {
+  CircleAlert,
+  CircleCheck,
+  CircleHelp,
+  Clock3,
+  Fingerprint,
+  Gauge,
+  Network,
+  RefreshCw,
+  ShieldCheck,
+  Waypoints,
+  type LucideIcon,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  api,
+  type RuntimeSensorExpectedEnrollment,
+  type RuntimeSensorHealth,
+  type RuntimeSensorHealthItem,
+} from "./api";
+import { LoadingStatus } from "./LoadingState";
+
+type StateTone = "good" | "attention" | "critical" | "neutral" | "working";
+type SensorFilter = "all" | "attention" | "complete" | "inactive";
+
+const REPORTING_TONES: Record<RuntimeSensorHealthItem["reporting_state"], StateTone> = {
+  fresh: "good",
+  stale: "attention",
+  silent: "attention",
+  disabled: "neutral",
+  deleted: "neutral",
+};
+
+const SOURCE_HEALTH_TONES: Record<RuntimeSensorHealthItem["source_health_state"], StateTone> = {
+  healthy: "good",
+  degraded: "attention",
+  unsupported: "critical",
+  stale: "attention",
+  silent: "attention",
+  disabled: "neutral",
+  deleted: "neutral",
+};
+
+const COVERAGE_TONES: Record<RuntimeSensorHealthItem["coverage_state"], StateTone> = {
+  complete: "good",
+  partial: "attention",
+  unknown: "neutral",
+  not_supported: "critical",
+  failed: "critical",
+};
+
+const PIPELINE_TONES: Record<RuntimeSensorHealthItem["pipeline"]["state"], StateTone> = {
+  no_evidence: "neutral",
+  normalization_missing: "attention",
+  normalization_queued: "working",
+  normalizing: "working",
+  normalization_failed: "critical",
+  evaluation_missing: "attention",
+  evaluation_queued: "working",
+  evaluating: "working",
+  evaluation_failed: "critical",
+  behavior_queued: "working",
+  reasoning: "working",
+  behavior_failed: "critical",
+  partial: "attention",
+  complete: "good",
+};
+
+const REASON_LABELS: Record<string, string> = {
+  never_reported: "Never reported",
+  reporting_stale: "Reporting stale",
+  unresolved_sequence_gap: "Unresolved sequence gap",
+  loss_reported: "Loss reported",
+  sequence_contradiction: "Sequence contradiction",
+  source_clock_skew: "Source clock skew",
+  unsupported_schema: "Unsupported schema",
+  authentication_failure: "Authentication failure",
+  tamper_suspected: "Tamper suspected",
+  no_evidence: "No accepted evidence",
+  normalization_missing: "Normalization missing",
+  normalization_queued: "Normalization queued",
+  normalizing: "Normalizing",
+  normalization_failed: "Normalization failed",
+  evaluation_missing: "Evaluation missing",
+  evaluation_queued: "Evaluation queued",
+  evaluating: "Evaluating",
+  evaluation_failed: "Evaluation failed",
+  behavior_queued: "Behavior analysis queued",
+  reasoning: "Behavior analysis running",
+  behavior_failed: "Behavior analysis failed",
+  reasoner_unsupported: "Behavior reasoner unsupported",
+  reasoner_unavailable: "Behavior reasoner unavailable",
+  reasoner_inconclusive: "Behavior reasoner inconclusive",
+  reasoner_abstained: "Behavior reasoner abstained",
+  reasoner_failed: "Behavior reasoner failed",
+  sensor_disabled: "Sensor disabled",
+  sensor_deleted: "Sensor deleted",
+};
+
+function titleCase(value: string) {
+  return value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function formatTimestamp(value: string | null) {
+  if (!value) return "Not observed";
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.valueOf())) return "Unknown time";
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(parsed);
+}
+
+function formatDuration(value: number | null) {
+  if (value === null) return "Not available";
+  if (value < 60) return `${value}s`;
+  if (value < 3600) return `${Math.floor(value / 60)}m ${value % 60}s`;
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  return `${hours}h ${minutes}m`;
+}
+
+function formatCadence(value: number) {
+  if (value < 60) return `Every ${value} seconds`;
+  if (value % 3600 === 0) return `Every ${value / 3600} ${value === 3600 ? "hour" : "hours"}`;
+  if (value % 60 === 0) return `Every ${value / 60} minutes`;
+  return `Every ${formatDuration(value)}`;
+}
+
+function StateIcon({ tone }: { tone: StateTone }) {
+  const Icon = tone === "good" ? CircleCheck : tone === "critical" || tone === "attention" ? CircleAlert : CircleHelp;
+  return <Icon aria-hidden="true" />;
+}
+
+function StateBadge({ label, value, tone }: { label: string; value: string; tone: StateTone }) {
+  return <div className="runtime-sensor-state">
+    <span>{label}</span>
+    <strong className={`runtime-state-badge ${tone}`}><StateIcon tone={tone} />{value}</strong>
+  </div>;
+}
+
+function Metric({ label, value, detail, tone = "neutral", Icon }: {
+  label: string;
+  value: number;
+  detail: string;
+  tone?: StateTone;
+  Icon: LucideIcon;
+}) {
+  return <div className={`runtime-health-metric ${tone}`}>
+    <span><Icon aria-hidden="true" /></span>
+    <div><small>{label}</small><strong>{value}</strong><p>{detail}</p></div>
+  </div>;
+}
+
+export function runtimeSensorNeedsAttention(item: RuntimeSensorHealthItem) {
+  return item.source_health_state !== "healthy"
+    || item.pipeline.state !== "complete"
+    || item.coverage_state !== "complete"
+    || item.continuity.state !== "complete"
+    || item.authentication.tamper_suspected;
+}
+
+function filterSensor(item: RuntimeSensorHealthItem, filter: SensorFilter, query: string) {
+  const matchesQuery = !query || [
+    item.display_name,
+    item.environment,
+    item.source_contract,
+    item.workload_asset_id ?? "",
+    item.id,
+  ].some((value) => value.toLocaleLowerCase().includes(query));
+  if (!matchesQuery) return false;
+  if (filter === "attention") return runtimeSensorNeedsAttention(item);
+  if (filter === "complete") return item.coverage_state === "complete";
+  if (filter === "inactive") return item.lifecycle_state !== "active";
+  return true;
+}
+
+function CoverageReasons({ reasons }: { reasons: string[] }) {
+  if (reasons.length === 0) return <p className="runtime-coverage-reasons complete"><CircleCheck aria-hidden="true" />No current coverage gaps are reported.</p>;
+  return <div className="runtime-coverage-reasons" aria-label="Coverage limitations">
+    <strong>Why coverage is not complete</strong>
+    <div>{reasons.map((reason) => <span key={reason}>{REASON_LABELS[reason] ?? titleCase(reason)}</span>)}</div>
+  </div>;
+}
+
+function IntegrityMetric({ label, value, detail, tone }: {
+  label: string;
+  value: number | string;
+  detail: string;
+  tone: StateTone;
+}) {
+  return <div className={`runtime-integrity-metric ${tone}`}>
+    <small>{label}</small><strong>{value}</strong><span>{detail}</span>
+  </div>;
+}
+
+function SensorCard({ item }: { item: RuntimeSensorHealthItem }) {
+  const ContractIcon = item.source_contract === "openshell" ? ShieldCheck : Network;
+  const attention = runtimeSensorNeedsAttention(item);
+  return <article className="runtime-sensor-card" data-attention={attention}>
+    <header>
+      <span className="runtime-sensor-icon"><ContractIcon aria-hidden="true" /></span>
+      <div>
+        <small>{item.source_contract === "openshell" ? "OpenShell evidence" : "Runtime sensor evidence"}</small>
+        <h4>{item.display_name}</h4>
+        <p>{item.environment} · epoch {item.epoch} · {formatCadence(item.expected_cadence_seconds)}</p>
+      </div>
+      <span className={`runtime-lifecycle ${item.lifecycle_state}`}>{titleCase(item.lifecycle_state)}</span>
+    </header>
+
+    <div className="runtime-sensor-states" aria-label="Independent runtime evidence states">
+      <StateBadge label="Reporting" value={titleCase(item.reporting_state)} tone={REPORTING_TONES[item.reporting_state]} />
+      <StateBadge label="Source health" value={titleCase(item.source_health_state)} tone={SOURCE_HEALTH_TONES[item.source_health_state]} />
+      <StateBadge label="Processing" value={titleCase(item.pipeline.state)} tone={PIPELINE_TONES[item.pipeline.state]} />
+      <StateBadge label="Coverage" value={titleCase(item.coverage_state)} tone={COVERAGE_TONES[item.coverage_state]} />
+    </div>
+
+    <div className="runtime-sensor-recency">
+      <span><Clock3 aria-hidden="true" /><small>Last accepted</small><strong>{formatTimestamp(item.last_accepted_at)}</strong></span>
+      <span><Waypoints aria-hidden="true" /><small>Last normalized</small><strong>{formatTimestamp(item.last_normalized_at)}</strong></span>
+      <span><Fingerprint aria-hidden="true" /><small>Workload binding</small><strong>{item.workload_asset_id ?? "Unresolved"}</strong></span>
+    </div>
+
+    <CoverageReasons reasons={item.coverage_reasons} />
+
+    <details className="runtime-sensor-evidence" open={attention}>
+      <summary>Operational evidence and continuity</summary>
+      <div className="runtime-integrity-grid">
+        <IntegrityMetric
+          label="Sequence continuity"
+          value={item.continuity.state === "complete" ? "Complete" : "Incomplete"}
+          detail={`${item.continuity.unresolved_gap_count} gaps · ${item.continuity.unresolved_sequence_count} sequences unresolved`}
+          tone={item.continuity.state === "complete" ? "good" : "attention"}
+        />
+        <IntegrityMetric label="Accepted batches" value={item.continuity.accepted_count} detail={`High watermark ${item.continuity.highest_accepted_sequence}`} tone="neutral" />
+        <IntegrityMetric label="Explicit loss" value={item.continuity.loss_count} detail={`Last: ${formatTimestamp(item.continuity.last_loss_at)}`} tone={item.continuity.loss_count > 0 ? "attention" : "good"} />
+        <IntegrityMetric label="Contradictions" value={item.continuity.contradiction_count} detail={`Last: ${formatTimestamp(item.continuity.last_contradiction_at)}`} tone={item.continuity.contradiction_count > 0 ? "critical" : "good"} />
+        <IntegrityMetric label="Exact duplicates" value={item.continuity.duplicate_count} detail="Retained; not a coverage failure by itself" tone="neutral" />
+        <IntegrityMetric label="Clock skew" value={item.continuity.clock_skew_count} detail={`Last: ${formatTimestamp(item.continuity.last_clock_skew_at)}`} tone={item.continuity.clock_skew_count > 0 ? "attention" : "good"} />
+      </div>
+      <div className="runtime-pipeline-properties">
+        <div><small>Schema</small><strong className={item.schema.state === "supported" ? "good" : "critical"}>{titleCase(item.schema.state)}</strong><span>{item.schema.resolved_version ? `Resolved ${item.schema.resolved_version}` : "No resolved version"}{item.schema.rejection_count > 0 ? ` · ${item.schema.rejection_count} rejected` : ""}</span></div>
+        <div><small>Authentication</small><strong className={item.authentication.state === "healthy" ? "good" : "critical"}>{titleCase(item.authentication.state)}</strong><span>{item.authentication.tamper_suspected ? "Tamper suspected" : `${item.authentication.failure_count} retained failures`}</span></div>
+        <div><small>Normalization lag</small><strong>{formatDuration(item.pipeline.normalization_lag_seconds)}</strong><span>{item.pipeline.normalization_state ? titleCase(item.pipeline.normalization_state) : "No job state"}</span></div>
+        <div><small>Evaluation lag</small><strong>{formatDuration(item.pipeline.evaluation_lag_seconds)}</strong><span>{item.pipeline.evaluation_coverage_state ? `${titleCase(item.pipeline.evaluation_coverage_state)} evaluation coverage` : "No coverage conclusion"}</span></div>
+        <div><small>Behavior analysis</small><strong>{titleCase(item.pipeline.behavior_state)}</strong><span>Optional reasoning; separate from deterministic source health</span></div>
+      </div>
+      <div className="runtime-trace-identifiers">
+        <span>Sensor <code>{item.id}</code></span>
+        <span>Receipt <code>{item.pipeline.latest_receipt_id ?? "Not available"}</code></span>
+        <span>Normalization job <code>{item.pipeline.normalization_job_id ?? "Not available"}</code></span>
+        <span>Evaluation job <code>{item.pipeline.evaluation_job_id ?? "Not available"}</code></span>
+      </div>
+    </details>
+  </article>;
+}
+
+function PendingEnrollment({ enrollment }: { enrollment: RuntimeSensorExpectedEnrollment }) {
+  const Icon = enrollment.source_contract === "openshell" ? ShieldCheck : Network;
+  return <div className="runtime-pending-enrollment">
+    <span><Icon aria-hidden="true" /></span>
+    <div><strong>{enrollment.display_name}</strong><small>{titleCase(enrollment.source_contract)} · {enrollment.environment} · {formatCadence(enrollment.expected_cadence_seconds)}</small></div>
+    <div><span className={`runtime-state-badge ${enrollment.state === "expired" ? "critical" : "attention"}`}><CircleAlert aria-hidden="true" />{titleCase(enrollment.state)}</span><small>Enrollment expires {formatTimestamp(enrollment.expires_at)}</small></div>
+  </div>;
+}
+
+export function RuntimeSensorCoverageView({ health, refreshing = false, refreshError = null, onRetry, onViewDetections }: {
+  health: RuntimeSensorHealth;
+  refreshing?: boolean;
+  refreshError?: string | null;
+  onRetry?: () => void;
+  onViewDetections?: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<SensorFilter>("all");
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const visibleSensors = useMemo(
+    () => health.items.filter((item) => filterSensor(item, filter, normalizedQuery)),
+    [filter, health.items, normalizedQuery],
+  );
+  const hasExpectedSources = health.summary.expected > 0 || health.summary.enrolled > 0;
+
+  return <section className="runtime-sensor-coverage" aria-labelledby="runtime-sensor-coverage-heading" aria-busy={refreshing}>
+    <header className="runtime-coverage-heading">
+      <div><small>HOSTED RUNTIME EVIDENCE</small><h3 id="runtime-sensor-coverage-heading">Runtime evidence coverage</h3><p>Verify that expected senders are reporting continuously and that accepted evidence completes processing.</p></div>
+      <div><span>{refreshing ? "Refreshing snapshot…" : `Snapshot ${formatTimestamp(health.as_of)}`}</span>{onRetry && <button type="button" className="secondary-action" disabled={refreshing} onClick={onRetry}><RefreshCw className={refreshing ? "spin" : undefined} aria-hidden="true" />Refresh evidence</button>}</div>
+    </header>
+
+    <div className="runtime-interpretation-boundary">
+      <ShieldCheck aria-hidden="true" />
+      <div><strong>Reporting is not a safety verdict</strong><p>Fresh telemetry means evidence arrived on schedule. It does not prove that an agent is safe, that a rule was applicable, or that no detection exists.</p></div>
+      {onViewDetections && <button type="button" className="secondary-action" onClick={onViewDetections}>Review rule coverage</button>}
+    </div>
+
+    {refreshError && <div className="runtime-refresh-error" role="status"><CircleAlert aria-hidden="true" /><span><strong>Latest refresh failed</strong>{refreshError}. The prior timestamped snapshot remains visible.</span></div>}
+
+    <div className="runtime-health-metrics">
+      <Metric Icon={Waypoints} label="Expected sources" value={health.summary.expected} detail={`${health.summary.pending_enrollment} not yet enrolled`} tone={health.summary.pending_enrollment > 0 ? "attention" : "neutral"} />
+      <Metric Icon={Fingerprint} label="Enrolled sensors" value={health.summary.enrolled} detail={`${health.summary.disabled} disabled · ${health.summary.deleted} deleted`} />
+      <Metric Icon={Network} label="Reporting now" value={health.summary.reporting} detail={`${health.summary.stale} stale · ${health.summary.silent} silent`} tone={health.summary.stale + health.summary.silent > 0 ? "attention" : health.summary.reporting > 0 ? "good" : "neutral"} />
+      <Metric Icon={CircleAlert} label="Source degradation" value={health.summary.source_degraded} detail="Integrity, authentication or schema limitations" tone={health.summary.source_degraded > 0 ? "critical" : "good"} />
+      <Metric Icon={Gauge} label="Pipeline incomplete" value={health.summary.pipeline_incomplete} detail="Accepted evidence not fully evaluated" tone={health.summary.pipeline_incomplete > 0 ? "attention" : "good"} />
+    </div>
+
+    <div className="runtime-coverage-breakdown" aria-label="Processing coverage conclusions">
+      <strong>Coverage conclusions</strong>
+      {(Object.entries(health.summary.coverage) as Array<[keyof RuntimeSensorHealth["summary"]["coverage"], number]>).map(([state, count]) => <span className={COVERAGE_TONES[state]} key={state}><b>{count}</b>{titleCase(state)}</span>)}
+    </div>
+
+    {health.summary.truncated && <div className="runtime-truncation-warning" role="status"><CircleAlert aria-hidden="true" /><span><strong>Partial inventory shown</strong>The response reached its tenant-safe display bound. Counts and visible rows must not be interpreted as complete estate coverage.</span></div>}
+
+    {health.pending_enrollments.length > 0 && <section className="runtime-pending-section" aria-labelledby="runtime-pending-heading">
+      <header><div><h4 id="runtime-pending-heading">Expected but not enrolled</h4><p>These planned sources cannot establish runtime coverage until enrollment completes and signed evidence is accepted.</p></div><span>{health.pending_enrollments.length}</span></header>
+      <div>{health.pending_enrollments.map((enrollment) => <PendingEnrollment enrollment={enrollment} key={enrollment.id} />)}</div>
+    </section>}
+
+    {health.items.length > 0 && <>
+      <div className="runtime-sensor-filterbar filterbar">
+        <label className="search-field"><Network aria-hidden="true" /><span className="sr-only">Search runtime sensors</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search sensor, environment, workload, or ID…" /></label>
+        <label className="select-field"><span className="sr-only">Filter runtime sensors</span><select value={filter} onChange={(event) => setFilter(event.target.value as SensorFilter)}><option value="all">All sensors</option><option value="attention">Needs attention</option><option value="complete">Complete coverage</option><option value="inactive">Disabled or deleted</option></select></label>
+        <span className="runtime-sensor-result-count">{visibleSensors.length} of {health.items.length} sensors</span>
+      </div>
+      <div className="runtime-sensor-list">
+        {visibleSensors.map((item) => <SensorCard item={item} key={item.id} />)}
+        {visibleSensors.length === 0 && <div className="runtime-sensor-empty"><CircleHelp aria-hidden="true" /><strong>No sensors match these filters</strong><span>Clear the search or choose a different health state.</span></div>}
+      </div>
+    </>}
+
+    {!hasExpectedSources && <div className="runtime-sensor-empty unknown"><CircleHelp aria-hidden="true" /><strong>No runtime evidence coverage is established</strong><span>No source is currently expected or enrolled. This is unknown coverage—not evidence that production is safe.</span></div>}
+  </section>;
+}
+
+export function RuntimeSensorCoverage({ refreshVersion, onViewDetections }: { refreshVersion: number; onViewDetections: () => void }) {
+  const [health, setHealth] = useState<RuntimeSensorHealth | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [retryVersion, setRetryVersion] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    api.runtimeEvidenceHealth()
+      .then((result) => { if (!cancelled) setHealth(result); })
+      .catch((cause) => { if (!cancelled) setError(cause instanceof Error ? cause.message : "Unable to load runtime evidence health"); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [refreshVersion, retryVersion]);
+
+  if (!health && loading) return <section className="panel runtime-sensor-loading"><LoadingStatus label="Loading runtime evidence coverage…" detail="Checking reporting, continuity and processing independently." /></section>;
+  if (!health) return <section className="panel runtime-sensor-load-error" role="alert"><CircleAlert aria-hidden="true" /><div><strong>Runtime evidence coverage is unavailable</strong><p>{error ?? "The health snapshot could not be loaded."}</p><button type="button" className="secondary-action" onClick={() => setRetryVersion((value) => value + 1)}><RefreshCw aria-hidden="true" />Try again</button></div></section>;
+  return <RuntimeSensorCoverageView health={health} refreshing={loading} refreshError={error} onRetry={() => setRetryVersion((value) => value + 1)} onViewDetections={onViewDetections} />;
+}
