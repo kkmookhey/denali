@@ -17,7 +17,6 @@ from typing import Any, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
 from denali.api.runtime_evidence import (
-    RUNTIME_EVIDENCE_LOSS_REASONS,
     RuntimeEvidenceObjectIntegrityError,
     RuntimeEvidenceObjectStore,
 )
@@ -43,6 +42,7 @@ from denali.domain import (
     FindingBatch,
     InventoryBatch,
 )
+from denali.runtime_evidence_protocol import RUNTIME_EVIDENCE_LOSS_REASONS
 from denali.store.repository import (
     RuntimeEvidenceClaimLost,
     RuntimeEvidenceObservationConflict,
