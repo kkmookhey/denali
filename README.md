@@ -40,7 +40,7 @@ Status terms in this README are deliberately independent:
 | AWS AgentCore runtime detection and response | **Shipped** | **Production accepted** on [15 September 2026](docs/product/aws-agentcore-hosted-acceptance-2026-09-15.md) for isolated runtime create/update/invoke, validation, durable inventory and metadata-only activity collection, exact agent correlation, investigation/export, privacy inspection, and disable. The accepted session produced no detection; hosted response approval plus delete/post-delete retention remain open |
 | Azure Foundry runtime detection and response | **Shipped** | **Production accepted** on 14 September 2026 against the Anna reference agent: one durable metadata-only session, six agent/model/tool activities, complete Application Insights coverage, and zero prohibited content fields |
 | NVIDIA OpenShell evidence and cross-system detections | **Shipped** | **Automated and PostgreSQL verification only**. Bounded OCSF/policy/prover bundles retain loss-aware provenance and drive six exact-join rules; a privacy-bounded reference sender uses the hosted gateway, but continuous hosted collection and live acceptance are not claimed |
-| eBPF/network runtime evidence and governed Skills | **Shipped** | **Automated verification only**. Bounded metadata-only OCSF process/network bundles retain loss-aware coverage and exact workload bindings; repository scans inventory digest-only `SKILL.md` assets. Continuous sensor transport and live production acceptance are not claimed |
+| eBPF/network runtime evidence and governed Skills | **Shipped** | **Automated verification only**. Bounded metadata-only OCSF process/network bundles retain loss-aware coverage and exact workload bindings; a privacy-bounded reference sender uses the hosted gateway, and repository scans inventory digest-only `SKILL.md` assets. Continuous hosted collection and live production acceptance are not claimed |
 | Shared EKS, GKE, and AKS workload correlation | **Shipped** | **Locally accepted** through a live, control-plane-only EKS fixture with exact workload UID/revision, service-account, image-digest, negative-case, persistence, API, and teardown evidence; GKE and AKS workload identities remain covered by automated contract tests |
 | GitHub source-to-cloud correlation | **Shipped** | **Locally accepted** against two immutable GitHub revisions, with all source/inventory/posture/correlation planes complete and two independently observed runtime links proven |
 | Two-application code-to-cloud Golden Path | **Shipped** | Anna on AWS and Summit on GCP are bounded by a versioned reset/verify manifest with exact source-to-runtime links, declared model/tool/action context, real Vertex activity, Entra discovery context, three image vulnerabilities, two correlated governance issues, and a dedicated dashboard story |
@@ -177,7 +177,8 @@ The installed entrypoints include `denali-repo-scan`, `denali-mcp-observe`,
 `denali-agentcore-scan`, `denali-aws-scan`, `denali-aws-stack-scan`,
 `denali-aws-stack-posture`, `denali-repository-posture`, `denali-code-to-cloud`,
 `denali-kubernetes-import`, `denali-ocsf-import`, `denali-syft-import`, `denali-grype-import`,
-`denali-activity-import`, `denali-runtime-sensor-import`, `denali-aws-runtime`, `denali-gcp-vertex-runtime`,
+`denali-activity-import`, `denali-openshell-sender`, `denali-runtime-sensor-import`,
+`denali-runtime-sensor-sender`, `denali-aws-runtime`, `denali-gcp-vertex-runtime`,
 `denali-gcp-deployments-scan`, and
 `denali-entra-scan`. Use each command's `--help` output for its exact scope and inputs.
 

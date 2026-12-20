@@ -164,6 +164,12 @@ out-of-order reconciliation, receipt-to-activity provenance, paced stale-lease r
 separately leased object-cleanup job make normalization restart-safe without turning receipt into
 a detection or safety conclusion.
 
+`src/denali/runtime_evidence_sender.py` supplies the shared private identity, bounded spool,
+checkpoint, signed-control, checksum-upload, retry and loss transport used by the package-local
+OpenShell and runtime-sensor reference senders. Source-specific modules rebuild only their
+reviewed metadata profiles before bytes enter that spool. These reference utilities do not deploy
+a kernel sensor or establish hosted acceptance by themselves.
+
 ## Connector and importer inventory
 
 All connectors return one or more immutable domain batches with connector ID, connection ID,

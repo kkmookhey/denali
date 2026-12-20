@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Add the package-local REG-009 reference sender for the existing hosted runtime-evidence protocol. It privacy-projects bounded OCSF process/network evidence, preserves exact UID-based workload declarations or explicit unresolved state, reuses the durable local spool and reports loss without adding a browser, shared Platform, provider or tenant-selection surface.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "denali-runtime-sensor-sender is a package-local sensor utility bound to the existing cryptographic receiver, not a shared Transilience CLI operation or new login scope."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "The sender consumes the already reviewed Denali runtime-evidence gateway contract; it adds no Platform adapter, MCP schema, public capability or gateway authorization."
+  }
+}

@@ -4,9 +4,11 @@ Status: reviewed implementation contract for REG-003. This document fixes the in
 format required by [ADR 0045](0045-hosted-runtime-evidence-gateway.md). A sender must not infer
 aliases or alternate serialization.
 
-The REG-008 OpenShell implementation and its private spool/retry contract are documented in the
-[hosted OpenShell sender runbook](../development/openshell-hosted-sender.md). That reference
-implementation does not make a hosted-acceptance claim.
+The REG-008 OpenShell and REG-009 runtime-sensor implementations reuse one private spool/retry
+transport. Their source-specific privacy and operating contracts are documented in the
+[hosted OpenShell sender](../development/openshell-hosted-sender.md) and
+[hosted runtime-sensor sender](../development/runtime-sensor-hosted-sender.md) runbooks. Neither
+reference implementation makes a hosted-acceptance claim.
 
 ## Trust boundaries
 
