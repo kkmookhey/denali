@@ -108,6 +108,7 @@ import { CollectionCoverage } from "./CollectionCoverage";
 import { LoadingState } from "./LoadingState";
 import { WorkspaceShell, pageLabel } from "./WorkspaceShell";
 import { WorkspaceUpdateNotice } from "./WorkspaceUpdateNotice";
+import { RuntimeSensorCoverage } from "./RuntimeSensorCoverage";
 import type {
   Asset,
   AssetDetail,
@@ -858,7 +859,7 @@ function App({ canWrite = true, accountControls, profilePage, deploymentMode = n
               onOpenInvestigation={(id) => openDrawer("investigation", id)}
             />
           ) : (
-            <Sources coverage={coverage} connections={connections} />
+            <Sources coverage={coverage} connections={connections} refreshVersion={refreshVersion} onViewDetections={() => navigate("detections")} />
           )}
       </WorkspaceShell>
 
@@ -4705,14 +4706,14 @@ function GitHubValidationResult({ result }: { result: ConnectionValidationResult
   return <div className={result.state}><span>{result.state === "passed" ? <CircleCheck /> : result.state === "failed" ? <CircleAlert /> : <CircleHelp />}</span><div><strong>{result.label}</strong><small>{titleCase(result.state)} · {titleCase(result.plane)}</small><p>{result.detail}</p></div></div>;
 }
 
-function Sources({ coverage, connections }: { coverage: Coverage[]; connections: Connection[] }) {
+function Sources({ coverage, connections, refreshVersion, onViewDetections }: { coverage: Coverage[]; connections: Connection[]; refreshVersion: number; onViewDetections: () => void }) {
   const byId = new Map(connections.map((connection) => [connection.id, connection]));
   const grouped = coverage.reduce<Map<string, Coverage[]>>((result, item) => {
     const key = `${item.connector_id}:${item.connection_id}`;
     result.set(key, [...(result.get(key) ?? []), item]);
     return result;
   }, new Map());
-  return <div className="page-stack"><section className="page-intro"><div><h2>Sources and coverage</h2><p>Check collection scope and gaps for each source before interpreting results.</p></div></section><section className="source-grid">{!grouped.size && <div className="panel overview-empty"><Waypoints /><strong>No collection results yet</strong><span>Review your connections and collect evidence to see source coverage.</span></div>}{[...grouped.entries()].map(([key, items]) => {
+  return <div className="page-stack"><section className="page-intro"><div><h2>Sources and coverage</h2><p>Check reporting, processing, collection scope and evidence gaps before interpreting results.</p></div></section><RuntimeSensorCoverage refreshVersion={refreshVersion} onViewDetections={onViewDetections} /><section className="source-section"><header className="source-section-heading"><div><small>PROVIDER AND CONNECTOR EVIDENCE</small><h3>Collected source coverage</h3><p>Collection results are independent from runtime sender health and rule applicability.</p></div><span>{grouped.size} {grouped.size === 1 ? "source" : "sources"}</span></header><div className="source-grid">{!grouped.size && <div className="panel overview-empty"><Waypoints /><strong>No collection results yet</strong><span>Review your connections and collect evidence to see source coverage.</span></div>}{[...grouped.entries()].map(([key, items]) => {
     const connection = byId.get(items[0].connection_id);
     const complete = items.every((item) => item.state === "complete");
     const scopes = [...new Set(items.map((item) => item.scope))];
@@ -4736,7 +4737,7 @@ function Sources({ coverage, connections }: { coverage: Coverage[]; connections:
       <div className="source-planes"><h4>Declared collection planes</h4>{items.map((item) => <CoverageRow key={`${item.plane}-${item.scope}`} item={item} />)}</div>
       {fixtureSource && <div className="fixture-banner"><CircleHelp /><span><strong>Transparent fixture source</strong>This connector exists only to exercise the local product experience.</span></div>}
     </div>;
-  })}</section></div>;
+  })}</div></section></div>;
 }
 
 function ResourceDrawer({

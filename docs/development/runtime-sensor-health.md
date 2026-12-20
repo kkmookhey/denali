@@ -74,3 +74,28 @@ Verification covers unauthenticated rejection, member read/admin mutation separa
 Organization switching, cross-tenant isolation, expected-but-unenrolled sources, silence,
 freshness, stale/disabled states, unresolved gaps, clock skew, unsupported schema, tamper signals,
 normalization/evaluation lag, and incomplete reasoner coverage.
+
+## Browser presentation
+
+The **Sources & coverage** page renders this snapshot as the REG-007 analyst surface. It does not
+join or flatten runtime health into the existing provider-collection rows. The browser presents
+four independent labels for every enrolled sensor:
+
+- **Reporting** is only the cadence-derived `fresh`, `stale`, `silent`, `disabled`, or `deleted`
+  state.
+- **Source health** identifies current liveness, integrity, schema, and authentication limits.
+- **Processing** shows the exact normalization, deterministic evaluation, and optional reasoner
+  state for the latest accepted receipt.
+- **Coverage** is the bounded conclusion from those facts; it is not a safety score.
+
+The page states explicitly that fresh reporting does not prove an agent is safe, make a rule
+applicable, or establish that no detection exists. Rule applicability remains on the Detections
+page, and detections remain conclusions over retained evidence. The page also exposes expected but
+unenrolled sources, unresolved sequence gaps, explicit loss, contradictions, duplicates, clock
+skew, unsupported schema, tamper indication, normalization and evaluation lag, workload binding,
+and exact receipt/job identifiers without exposing sensor credentials or source payloads.
+
+The runtime-health request has an isolated loading and failure boundary. A failure does not hide
+provider collection coverage or turn missing health into zero. When a refresh fails after a
+successful load, the timestamped prior snapshot remains visible with a warning. Empty and
+truncated snapshots are labeled unknown or partial rather than healthy or complete.
