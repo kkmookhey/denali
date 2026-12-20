@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "add",
+  "reason": "Add the authenticated REG-006 browser health projection for expected, enrolled, fresh, stale, silent, loss-affected, contradictory, unsupported, failed, disabled, and deleted runtime sensors. The API resolves the active Clerk Organization to the Denali tenant and projects only bounded operational metadata from durable records. It does not expose sensor identity material, evidence content, provider permissions, or response authority.",
+  "capabilities": [
+    {
+      "name": "runtime_sensor_health",
+      "kind": "not_externally_exposed",
+      "scopes": []
+    }
+  ],
+  "contract_files": [
+    "docs/development/capability-surface.json"
+  ],
+  "documentation_files": [
+    "docs/development/runtime-sensor-health.md"
+  ],
+  "test_files": [
+    "tests/test_runtime_sensor_health.py"
+  ],
+  "cli": {
+    "impact": "none",
+    "reason": "REG-006 is a same-origin authenticated browser health projection. It adds no typed CLI command, login scope, or generic tool exposure."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "Runtime sensor health remains inside Denali's Clerk-authorized browser boundary. A future external projection requires a separate bounded capability and adapter review."
+  }
+}

@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -93,6 +93,7 @@ _MAX_RUNTIME_EVIDENCE_RESULT_BYTES = 32_000
 _MAX_RUNTIME_EVIDENCE_INITIATIONS_PER_MINUTE = 120
 _MAX_RUNTIME_EVIDENCE_ACCEPTED_BATCHES_PER_MINUTE = 120
 _MAX_RUNTIME_EVIDENCE_ACCEPTED_BYTES_PER_MINUTE = 524_288_000
+_RUNTIME_EVIDENCE_SOURCE_CLOCK_SKEW_SECONDS = 300
 _RUNTIME_EVIDENCE_SCHEMA_VERSION_PATTERN = re.compile(
     r"^[a-z0-9][a-z0-9._-]{0,63}$"
 )
@@ -6883,6 +6884,167 @@ class PostgresInventoryRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def runtime_sensor_health_snapshot(self, tenant_id: str) -> dict[str, Any]:
+        """Load tenant-scoped source, continuity, and pipeline health facts."""
+
+        with self._connect(row_factory=dict_row) as connection:
+            sensors = connection.execute(
+                """
+                SELECT sensor.id, sensor.display_name, sensor.environment,
+                       sensor.source_contract, sensor.workload_asset_id,
+                       sensor.expected_cadence_seconds, sensor.epoch,
+                       sensor.lifecycle_state, sensor.created_at, sensor.updated_at,
+                       sensor.schema_rejection_count,
+                       sensor.last_schema_rejection_at,
+                       sensor.last_unsupported_schema_version,
+                       sensor.auth_failure_count,
+                       sensor.last_auth_failure_at,
+                       sensor.last_auth_failure_code,
+                       checkpoint.highest_contiguous_sequence,
+                       checkpoint.highest_accepted_sequence,
+                       checkpoint.accepted_count, checkpoint.duplicate_count,
+                       checkpoint.contradiction_count, checkpoint.loss_count,
+                       checkpoint.last_accepted_at, checkpoint.last_normalized_at,
+                       initiated.last_initiated_at,
+                       pipeline.latest_receipt_id,
+                       pipeline.latest_evidence_accepted_at,
+                       pipeline.requested_schema_version,
+                       pipeline.resolved_schema_version,
+                       pipeline.source_observed_started_at,
+                       pipeline.source_observed_ended_at,
+                       pipeline.normalization_job_id,
+                       pipeline.normalization_state,
+                       pipeline.normalization_error_code,
+                       pipeline.normalization_created_at,
+                       pipeline.normalization_completed_at,
+                       pipeline.evaluation_job_id,
+                       pipeline.evaluation_state,
+                       pipeline.evaluation_coverage_state,
+                       pipeline.behavior_state,
+                       pipeline.evaluation_error_code,
+                       pipeline.evaluation_created_at,
+                       pipeline.evaluation_completed_at,
+                       gaps.unresolved_gap_count,
+                       gaps.unresolved_sequence_count,
+                       events.clock_skew_count, events.last_clock_skew_at,
+                       events.last_loss_at, events.last_duplicate_at,
+                       events.last_contradiction_at
+                FROM runtime_sensor sensor
+                JOIN runtime_sensor_checkpoint checkpoint
+                  ON checkpoint.tenant_id = sensor.tenant_id
+                 AND checkpoint.sensor_id = sensor.id
+                 AND checkpoint.sensor_epoch = sensor.epoch
+                LEFT JOIN LATERAL (
+                  SELECT max(intent.created_at) AS last_initiated_at
+                  FROM runtime_evidence_upload_intent intent
+                  WHERE intent.tenant_id = sensor.tenant_id
+                    AND intent.sensor_id = sensor.id
+                    AND intent.sensor_epoch = sensor.epoch
+                ) initiated ON true
+                LEFT JOIN LATERAL (
+                  SELECT receipt.id AS latest_receipt_id,
+                         receipt.server_received_at AS latest_evidence_accepted_at,
+                         receipt.requested_schema_version,
+                         receipt.resolved_schema_version,
+                         receipt.source_observed_started_at,
+                         receipt.source_observed_ended_at,
+                         job.id AS normalization_job_id,
+                         job.state AS normalization_state,
+                         job.error_code AS normalization_error_code,
+                         job.created_at AS normalization_created_at,
+                         job.completed_at AS normalization_completed_at,
+                         evaluation.id AS evaluation_job_id,
+                         evaluation.state AS evaluation_state,
+                         evaluation.coverage_state AS evaluation_coverage_state,
+                         evaluation.behavior_state,
+                         evaluation.error_code AS evaluation_error_code,
+                         evaluation.created_at AS evaluation_created_at,
+                         evaluation.completed_at AS evaluation_completed_at
+                  FROM runtime_evidence_receipt receipt
+                  LEFT JOIN runtime_evidence_normalization_job job
+                    ON job.tenant_id = receipt.tenant_id
+                   AND job.receipt_id = receipt.id
+                  LEFT JOIN runtime_evidence_evaluation_job evaluation
+                    ON evaluation.tenant_id = job.tenant_id
+                   AND evaluation.normalization_job_id = job.id
+                  WHERE receipt.tenant_id = sensor.tenant_id
+                    AND receipt.sensor_id = sensor.id
+                    AND receipt.sensor_epoch = sensor.epoch
+                    AND receipt.receipt_kind = 'evidence'
+                  ORDER BY receipt.server_received_at DESC, receipt.id DESC
+                  LIMIT 1
+                ) pipeline ON true
+                LEFT JOIN LATERAL (
+                  WITH detected AS (
+                    SELECT COALESCE(
+                             range_agg(int8range(sequence_start, sequence_end + 1, '[)')),
+                             '{}'::int8multirange
+                           ) AS spans
+                    FROM runtime_evidence_order_event
+                    WHERE tenant_id = sensor.tenant_id
+                      AND sensor_id = sensor.id
+                      AND sensor_epoch = sensor.epoch
+                      AND event_type = 'gap_detected'
+                  ), resolved AS (
+                    SELECT COALESCE(
+                             range_agg(int8range(sequence_start, sequence_end + 1, '[)')),
+                             '{}'::int8multirange
+                           ) AS spans
+                    FROM runtime_evidence_order_event
+                    WHERE tenant_id = sensor.tenant_id
+                      AND sensor_id = sensor.id
+                      AND sensor_epoch = sensor.epoch
+                      AND event_type = 'gap_resolved'
+                  ), open_spans AS (
+                    SELECT unnest(detected.spans - resolved.spans) AS span
+                    FROM detected CROSS JOIN resolved
+                  )
+                  SELECT count(*)::bigint AS unresolved_gap_count,
+                         COALESCE(sum(upper(span) - lower(span)), 0)::bigint
+                           AS unresolved_sequence_count
+                  FROM open_spans
+                ) gaps ON true
+                LEFT JOIN LATERAL (
+                  SELECT count(*) FILTER (WHERE event_type = 'clock_skew')::bigint
+                           AS clock_skew_count,
+                         max(created_at) FILTER (WHERE event_type = 'clock_skew')
+                           AS last_clock_skew_at,
+                         max(created_at) FILTER (WHERE event_type = 'loss')
+                           AS last_loss_at,
+                         max(created_at) FILTER (WHERE event_type = 'duplicate')
+                           AS last_duplicate_at,
+                         max(created_at) FILTER (WHERE event_type = 'contradiction')
+                           AS last_contradiction_at
+                  FROM runtime_evidence_order_event event
+                  WHERE event.tenant_id = sensor.tenant_id
+                    AND event.sensor_id = sensor.id
+                    AND event.sensor_epoch = sensor.epoch
+                ) events ON true
+                WHERE sensor.tenant_id = %s::uuid
+                ORDER BY sensor.created_at DESC, sensor.id
+                LIMIT 501
+                """,
+                (tenant_id,),
+            ).fetchall()
+            enrollments = connection.execute(
+                """
+                SELECT id, display_name, environment, source_contract,
+                       workload_asset_id, expected_cadence_seconds,
+                       state, created_at, expires_at
+                FROM runtime_sensor_enrollment
+                WHERE tenant_id = %s::uuid AND state = 'pending'
+                ORDER BY created_at DESC, id
+                LIMIT 501
+                """,
+                (tenant_id,),
+            ).fetchall()
+        return {
+            "sensors": [dict(row) for row in sensors[:500]],
+            "enrollments": [dict(row) for row in enrollments[:500]],
+            "sensors_truncated": len(sensors) > 500,
+            "enrollments_truncated": len(enrollments) > 500,
+        }
+
     def purge_runtime_sensor_nonces(self, *, limit: int = 1000) -> int:
         """Delete a bounded set of expired replay nonces for inactive senders."""
 
@@ -7726,6 +7888,26 @@ class PostgresInventoryRepository:
                 ).fetchone()
                 if receipt is None:
                     raise RuntimeError("runtime evidence receipt was not created")
+                if receipt["source_observed_ended_at"] > receipt[
+                    "server_received_at"
+                ] + timedelta(seconds=_RUNTIME_EVIDENCE_SOURCE_CLOCK_SKEW_SECONDS):
+                    connection.execute(
+                        """
+                        INSERT INTO runtime_evidence_order_event
+                          (tenant_id, sensor_id, sensor_epoch, event_type,
+                           sequence_start, sequence_end, receipt_id)
+                        VALUES (%s::uuid, %s::uuid, %s, 'clock_skew', %s, %s,
+                                %s::uuid)
+                        """,
+                        (
+                            intent["tenant_id"],
+                            sensor_id,
+                            intent["sensor_epoch"],
+                            intent["sequence_start"],
+                            intent["sequence_end"],
+                            receipt_id,
+                        ),
+                    )
                 conflicts = connection.execute(
                     """
                     SELECT id, sequence_start, sequence_end

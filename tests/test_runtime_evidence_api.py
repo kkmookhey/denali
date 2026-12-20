@@ -68,6 +68,9 @@ class RuntimeRepository:
             }
         ]
 
+    def runtime_sensor_health_snapshot(self, tenant_id: str) -> dict[str, Any]:
+        return {"sensors": self.list_runtime_sensors(tenant_id), "enrollments": []}
+
     def create_runtime_sensor_enrollment(
         self, tenant_id: str, **kwargs: Any
     ) -> dict[str, Any]:
@@ -581,11 +584,19 @@ def test_human_routes_preserve_clerk_role_and_server_resolved_tenant() -> None:
         repository, store, auth_mode="clerk", authenticator=authenticator
     ) as client:
         assert client.get("/v1/runtime-evidence/sensors").status_code == 401
+        assert client.get("/v1/runtime-evidence/health").status_code == 401
         member_read = client.get(
             "/v1/runtime-evidence/sensors", headers={"Authorization": "Bearer member"}
         )
         assert member_read.status_code == 200
         assert member_read.json()["items"][0]["id"] == SENSOR_ID
+        member_health = client.get(
+            "/v1/runtime-evidence/health", headers={"Authorization": "Bearer member"}
+        )
+        assert member_health.status_code == 200
+        assert member_health.headers["cache-control"] == "no-store"
+        assert member_health.json()["summary"]["silent"] == 1
+        assert member_health.json()["items"][0]["coverage_state"] == "unknown"
         denied = client.post(
             "/v1/runtime-evidence/enrollments",
             headers={"Authorization": "Bearer member"},

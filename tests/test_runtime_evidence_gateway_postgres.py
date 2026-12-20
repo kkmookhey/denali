@@ -1218,6 +1218,44 @@ def test_concurrent_gap_fillers_are_serialized_without_duplicate_resolution() ->
     assert sensor["highest_contiguous_sequence"] == 0
 
 
+def test_sensor_health_snapshot_retains_clock_skew_open_gaps_and_tenant_scope() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeHealth{uuid.uuid4().hex}")
+    other_tenant = repository.resolve_tenant(
+        f"org_RuntimeHealthOther{uuid.uuid4().hex}"
+    )
+    identity = _enroll_sensor(repository, tenant_id)
+
+    accepted, _, receipt_id, job_id = _reserve_and_accept(
+        repository,
+        identity,
+        label="future-observation-with-gap",
+        sequence_start=3,
+        sequence_end=3,
+        observed_at=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    assert accepted["highest_contiguous_sequence"] == 0
+
+    snapshot = repository.runtime_sensor_health_snapshot(tenant_id)
+    assert len(snapshot["sensors"]) == 1
+    row = snapshot["sensors"][0]
+    assert str(row["latest_receipt_id"]) == receipt_id
+    assert str(row["normalization_job_id"]) == job_id
+    assert row["normalization_state"] == "queued"
+    assert row["unresolved_gap_count"] == 1
+    assert row["unresolved_sequence_count"] == 2
+    assert row["clock_skew_count"] == 1
+    assert row["last_clock_skew_at"] is not None
+    assert repository.runtime_sensor_health_snapshot(other_tenant) == {
+        "sensors": [],
+        "enrollments": [],
+        "sensors_truncated": False,
+        "enrollments_truncated": False,
+    }
+
+
 def test_exhausted_leases_and_cleanup_requeue_preserve_locator() -> None:
     assert DSN
     migrate(DSN)
