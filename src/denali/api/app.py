@@ -1428,6 +1428,8 @@ def create_app(
     behavior_reasoner_configured: bool | None = None,
     evidence_report_store: EvidenceReportStore | None = None,
     runtime_evidence_store: RuntimeEvidenceObjectStore | None = None,
+    runtime_evidence_dispatcher: Callable[[str], str | None] | None = None,
+    runtime_evidence_cleanup_dispatcher: Callable[[str], str | None] | None = None,
     github_actions_token_verifier: GitHubActionsTokenVerifier | None = None,
     shared_connections_client: SharedConnectionsClient | None = None,
     resource_write_service: RemediationService | None = None,
@@ -1572,6 +1574,8 @@ def create_app(
         )
         app.state.evidence_report_store = configured_evidence_store
         app.state.runtime_evidence_store = configured_runtime_evidence_store
+        app.state.runtime_evidence_dispatcher = runtime_evidence_dispatcher
+        app.state.runtime_evidence_cleanup_dispatcher = runtime_evidence_cleanup_dispatcher
         app.state.shared_connections_client = configured_shared_connections_client
         app.state.github_actions_token_verifier = configured_github_actions_verifier
         app.state.connection_validator = connection_validator or AwsConnectionValidator()

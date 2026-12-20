@@ -137,12 +137,22 @@ runtime-sensor normalizer. Ingest remains tenant-scoped and preserves the source
 digest, sensor/key version, schema version, sequence interval, observed interval, and server
 receipt time.
 
-Successful normalization durably schedules issue and deterministic detection evaluation exactly
-once. The reviewed behavioral reasoner is optional and may create a review candidate only. Its
-unavailability, abstention, unsupported domain, or inconclusive verdict remains explicit coverage
-and cannot block deterministic conclusions. Failure, timeout, retry, stale lease, and worker
-replacement use bounded attempts and fenced completion. A terminal normalization failure retains
-the receipt and incomplete coverage while deleting the transient payload.
+REG-004 implements this boundary with one atomic generation-fenced publication transaction,
+receipt-stable identities and links, preflight-bounded hostile-ZIP and undeclared-file rejection,
+paced durable retries, a separately leased idempotent object-cleanup worker, and a one-minute
+redispatch reconciler. The operational contract and failure states are documented in
+[runtime evidence normalization and cleanup](../development/runtime-evidence-normalization.md).
+
+REG-004 deliberately ends successful normalization with `evaluation_state=not_requested`; REG-005
+will durably schedule issue and deterministic detection evaluation exactly once. The reviewed
+behavioral reasoner remains optional and may create a review candidate only. Failure, timeout,
+retry, stale lease, and worker replacement use one attempt per invocation, durable exponential
+backoff, and fenced atomic publication. The authenticated server sensor UUID replaces the
+sender-declared manifest sensor identity in every canonical scope, asset, and activity entity.
+Publication verifies the receipt-derived run and provenance before writing, and current snapshots
+advance monotonically by server receipt time plus receipt ID, so reverse worker completion cannot
+regress or revive inventory or finding state. A terminal normalization failure retains the receipt
+and incomplete coverage while deleting the transient payload.
 
 ### Persistence contract
 
@@ -195,6 +205,7 @@ unsupported schema, or a failed worker never appears as safe.
 | Threat | Required control and observable outcome |
 | --- | --- |
 | Sensor attempts cross-tenant write | Tenant comes only from consumed enrollment or active key; composite tenant keys reject mismatches |
+| Sensor spoofs or embeds data in manifest identity | Canonical sensor identity and scope come only from the authenticated server sensor UUID; sender `sensor.uid` is discarded |
 | Enrollment token is replayed | Atomic single use fails without revealing token or tenant existence |
 | Signed request is replayed or modified | Durable nonce uniqueness, timestamp window, and canonical signature fail; auth health records a bounded failure |
 | Sensor from preview targets production | Environment is signed and bound at enrollment; wrong-environment use fails before upload |
@@ -205,6 +216,7 @@ unsupported schema, or a failed worker never appears as safe.
 | Oversized or hostile archive exhausts service | Preflight and expanded bounds, safe parsing, bounded records, and durable/shared rate control reject it |
 | API or worker dies after acceptance | Receipt and leased job survive; fenced retry resumes from durable identifiers |
 | Worker is dispatched twice | Idempotent normalization/evaluation keys and fenced attempts prevent duplicate conclusions |
+| Older worker completes after a newer receipt | Coverage high-watermarks and monotonic finding upserts preserve observations without regressing current state |
 | Rejected content leaks through errors/logs | Bounded codes and field paths only; raw rejected payload is deleted and not persisted |
 | Revoked sensor continues sending | Revocation is checked on every signed transition and blocks future ingestion while preserving history |
 

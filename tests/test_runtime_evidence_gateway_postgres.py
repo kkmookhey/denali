@@ -6,13 +6,38 @@ import hashlib
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import psycopg
 import pytest
 
+from denali.domain import (
+    ActivityBatch,
+    ActivityCategory,
+    ActivityOutcome,
+    ActivityRecord,
+    AssertionType,
+    AssetAssertion,
+    AssetKind,
+    AssetRef,
+    Coverage,
+    CoverageState,
+    EvaluationResult,
+    Evidence,
+    FindingAssertion,
+    FindingBatch,
+    FindingSeverity,
+    FindingState,
+    InventoryBatch,
+)
 from denali.store.db import migrate
-from denali.store.repository import PostgresInventoryRepository
+from denali.store.repository import (
+    PostgresInventoryRepository,
+    RuntimeEvidenceClaimLost,
+    RuntimeEvidenceObservationConflict,
+    RuntimeEvidenceProvenanceMismatch,
+)
 
 DSN = os.environ.get("DENALI_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="DENALI_TEST_DSN is not set")
@@ -71,6 +96,7 @@ def _reserve_and_accept(
     sequence_start: int,
     sequence_end: int,
     observed_at: datetime,
+    source_contract: str = "runtime_sensor",
 ) -> tuple[dict[str, object], str, str, str]:
     intent_id = str(uuid.uuid4())
     receipt_id = str(uuid.uuid4())
@@ -80,7 +106,7 @@ def _reserve_and_accept(
         sensor_id=identity["sensor_id"],
         key_id=identity["key_id"],
         intent_id=intent_id,
-        source_contract="runtime_sensor",
+        source_contract=source_contract,
         requested_schema_version="1",
         content_type="application/zip",
         expected_bytes=2048,
@@ -732,6 +758,26 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
         attempt_count=int(cleanup["attempt_count"]),
         error_code="object_delete_failed",
     )
+    assert repository.claim_runtime_evidence_cleanup_job(
+        cleanup_job_id, lease_seconds=60
+    ) is None
+    with psycopg.connect(DSN) as connection:
+        available_at = connection.execute(
+            """
+            SELECT available_at FROM runtime_evidence_object_cleanup_job
+            WHERE id = %s::uuid
+            """,
+            (cleanup_job_id,),
+        ).fetchone()[0]
+        assert available_at > datetime.now(UTC)
+        connection.execute(
+            """
+            UPDATE runtime_evidence_object_cleanup_job
+            SET available_at = now() - interval '1 second'
+            WHERE id = %s::uuid
+            """,
+            (cleanup_job_id,),
+        )
     retried_cleanup = repository.claim_runtime_evidence_cleanup_job(
         cleanup_job_id, lease_seconds=60
     )
@@ -808,6 +854,18 @@ def test_storage_proof_cleanup_and_sensor_teardown_are_durable() -> None:
     assert {str(item["id"]): item["state"] for item in cleanup_reconciled}[
         teardown_cleanup_id
     ] == "queued"
+    assert repository.claim_runtime_evidence_cleanup_job(
+        teardown_cleanup_id, lease_seconds=60
+    ) is None
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            """
+            UPDATE runtime_evidence_object_cleanup_job
+            SET available_at = now() - interval '1 second'
+            WHERE id = %s::uuid
+            """,
+            (teardown_cleanup_id,),
+        )
     teardown_cleanup_second = repository.claim_runtime_evidence_cleanup_job(
         teardown_cleanup_id, lease_seconds=60
     )
@@ -1549,10 +1607,37 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
             (job_id,),
         )
 
+    assert job_id in repository.list_due_runtime_evidence_jobs()
+    assert repository.set_runtime_evidence_job_call_id(
+        job_id, "fc-queued-runtime-evidence", attempt_count=0
+    )
+
     first = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
     assert first is not None and first["attempt_count"] == 1
     assert str(first["tenant_id"]) == tenant_id
     assert first["object_key"].endswith(f"/{intent_id}.zip")
+    assert first["key_version"] == 1
+    connection_id = f"runtime-evidence:{identity['sensor_id']}:epoch:1"
+    first_writer = repository.for_runtime_evidence_claim(
+        job_id, int(first["attempt_count"])
+    )
+    first_writer.ingest(
+        tenant_id,
+        InventoryBatch(
+            connector_id="test.runtime-evidence-fence",
+            connection_id=connection_id,
+            run_id="first-live-write",
+            scope_key="runtime-evidence-fence",
+            collected_at=datetime.now(UTC),
+            coverage=(
+                Coverage(
+                    "runtime_evidence_fence",
+                    CoverageState.UNKNOWN,
+                    "runtime-evidence-fence",
+                ),
+            ),
+        ),
+    )
     assert repository.claim_runtime_evidence_job(job_id, lease_seconds=60) is None
     with psycopg.connect(DSN) as connection:
         connection.execute(
@@ -1580,8 +1665,48 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
         )
         is None
     )
+    reconciled = repository.reconcile_runtime_evidence_jobs(limit=10)
+    assert reconciled == [
+        {"id": uuid.UUID(job_id), "state": "queued", "cleanup_job_id": None}
+    ]
+    assert repository.claim_runtime_evidence_job(job_id, lease_seconds=60) is None
+    with psycopg.connect(DSN) as connection:
+        available_at = connection.execute(
+            """
+            SELECT available_at FROM runtime_evidence_normalization_job
+            WHERE id = %s::uuid
+            """,
+            (job_id,),
+        ).fetchone()[0]
+        assert available_at > datetime.now(UTC)
+        connection.execute(
+            """
+            UPDATE runtime_evidence_normalization_job
+            SET available_at = now() - interval '1 second'
+            WHERE id = %s::uuid
+            """,
+            (job_id,),
+        )
     reclaimed = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
     assert reclaimed is not None and reclaimed["attempt_count"] == 2
+    with pytest.raises(RuntimeEvidenceClaimLost, match="no longer current"):
+        first_writer.ingest(
+            tenant_id,
+            InventoryBatch(
+                connector_id="test.runtime-evidence-fence",
+                connection_id=connection_id,
+                run_id="stale-write",
+                scope_key="runtime-evidence-fence",
+                collected_at=datetime.now(UTC),
+                coverage=(
+                    Coverage(
+                        "runtime_evidence_fence",
+                        CoverageState.UNKNOWN,
+                        "runtime-evidence-fence",
+                    ),
+                ),
+            ),
+        )
     with pytest.raises(RuntimeError, match="no longer claimable"):
         repository.complete_runtime_evidence_job(
             job_id,
@@ -1684,3 +1809,626 @@ def test_normalization_jobs_are_fenced_reclaimable_and_tenant_scoped() -> None:
         generation=int(completed_cleanup["generation"]),
         attempt_count=int(completed_cleanup["attempt_count"]),
     )
+
+
+def _runtime_receipt_provenance(claim: dict[str, object]) -> dict[str, object]:
+    return {
+        "receipt_id": str(claim["receipt_id"]),
+        "sensor_id": str(claim["sensor_id"]),
+        "sensor_epoch": int(claim["sensor_epoch"]),
+        "key_id": str(claim["key_id"]),
+        "key_version": int(claim["key_version"]),
+        "source_contract": str(claim["source_contract"]),
+        "requested_schema_version": str(claim["requested_schema_version"]),
+        "resolved_schema_version": str(claim["resolved_schema_version"]),
+        "batch_digest": str(claim["batch_digest"]),
+        "sequence_start": int(claim["sequence_start"]),
+        "sequence_end": int(claim["sequence_end"]),
+        "source_observed_started_at": claim["source_observed_started_at"].isoformat(),
+        "source_observed_ended_at": claim["source_observed_ended_at"].isoformat(),
+        "server_received_at": claim["server_received_at"].isoformat(),
+    }
+
+
+def _runtime_publish_batches(
+    connection_id: str,
+    run_id: str,
+    record_digest: str,
+    *,
+    claim: dict[str, object],
+) -> tuple[InventoryBatch, ActivityBatch]:
+    now = claim["server_received_at"]
+    assert isinstance(now, datetime)
+    inventory = InventoryBatch(
+        connector_id="test.runtime-evidence.atomic.inventory",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="runtime-evidence-atomic",
+        collected_at=now,
+        coverage=(
+            Coverage(
+                "runtime_evidence_atomic_inventory",
+                CoverageState.UNKNOWN,
+                "runtime-evidence-atomic",
+            ),
+        ),
+    )
+    activity = ActivityBatch(
+        connector_id="test.runtime-evidence.atomic.activity",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="runtime-evidence-atomic",
+        collected_at=now,
+        coverage=(
+            Coverage(
+                "runtime_evidence_atomic_activity",
+                CoverageState.COMPLETE,
+                "runtime-evidence-atomic",
+            ),
+        ),
+        activities=(
+            ActivityRecord(
+                source_uid="runtime-event:stable-source",
+                category=ActivityCategory.DATA_ACCESS,
+                activity_name="runtime_sensor.ocsf.network",
+                title="Runtime sensor OCSF activity 4001",
+                occurred_at=now,
+                observed_at=now,
+                outcome=ActivityOutcome.SUCCESS,
+                provider="runtime_sensor",
+                evidence=Evidence(
+                    source_type="runtime_sensor_ocsf_jsonl",
+                    locator=(
+                        f"runtime-evidence://receipts/{claim['receipt_id']}"
+                        "/events.jsonl#line=1"
+                    ),
+                    observed_at=now,
+                    payload={
+                        "class_uid": 4001,
+                        "record_sha256": record_digest,
+                        "runtime_receipt": _runtime_receipt_provenance(claim),
+                    },
+                ),
+            ),
+        ),
+    )
+    return inventory, activity
+
+
+def _runtime_finding_publish_batches(
+    connection_id: str,
+    run_id: str,
+    *,
+    claim: dict[str, object],
+    record_digest: str,
+    state: FindingState,
+    collected_at: datetime | None = None,
+) -> tuple[InventoryBatch, ActivityBatch, FindingBatch]:
+    now = collected_at or claim["server_received_at"]
+    assert isinstance(now, datetime)
+    coverage = (
+        Coverage(
+            "runtime_evidence_finding_lifecycle",
+            CoverageState.COMPLETE,
+            "runtime-evidence-finding-lifecycle",
+        ),
+    )
+    inventory = InventoryBatch(
+        connector_id="test.runtime-evidence.finding.inventory",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="runtime-evidence-finding-lifecycle",
+        collected_at=now,
+        coverage=coverage,
+    )
+    activity = ActivityBatch(
+        connector_id="test.runtime-evidence.finding.activity",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="runtime-evidence-finding-lifecycle",
+        collected_at=now,
+        coverage=coverage,
+    )
+    finding = FindingAssertion(
+        source_uid="runtime-finding:stable-source",
+        rule_uid="runtime-rule:stable-rule",
+        title="OpenShell OCSF finding 2004",
+        description=None,
+        risk=None,
+        remediation=None,
+        remediation_references=(),
+        severity=(
+            FindingSeverity.HIGH
+            if state is FindingState.OPEN
+            else FindingSeverity.INFORMATIONAL
+        ),
+        state=state,
+        evaluation_result=EvaluationResult.UNKNOWN,
+        class_uid=2004,
+        class_name="OCSF Finding 2004",
+        observed_at=now,
+        evidence=Evidence(
+            source_type="openshell_ocsf_jsonl",
+            locator=(
+                f"runtime-evidence://receipts/{claim['receipt_id']}"
+                "/events.jsonl#item=2"
+            ),
+            observed_at=now,
+            payload={
+                "class_uid": 2004,
+                "record_sha256": record_digest,
+                "runtime_receipt": _runtime_receipt_provenance(claim),
+            },
+        ),
+    )
+    findings = FindingBatch(
+        connector_id="test.runtime-evidence.finding.findings",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="runtime-evidence-finding-lifecycle",
+        collected_at=now,
+        coverage=coverage,
+        findings=(finding,),
+    )
+    return inventory, activity, findings
+
+
+def _runtime_inventory_publish_batches(
+    connection_id: str,
+    run_id: str,
+    *,
+    claim: dict[str, object],
+    collected_at: datetime,
+    prover_result: str,
+    include_boundary: bool,
+    include_legacy: bool,
+) -> tuple[InventoryBatch, ActivityBatch]:
+    coverage = (
+        Coverage(
+            "openshell_policy",
+            CoverageState.COMPLETE,
+            "openshell:stable-sandbox",
+        ),
+    )
+
+    def assertion(natural_key: str, role: str) -> AssetAssertion:
+        return AssetAssertion(
+            asset=AssetRef(AssetKind.AI_GUARDRAIL, natural_key),
+            coverage_plane="openshell_policy",
+            display_name=f"OpenShell {role}",
+            assertion_type=AssertionType.OBSERVED,
+            confidence=1.0,
+            evidence=Evidence(
+                source_type="openshell_policy",
+                locator=(
+                    f"runtime-evidence://receipts/{claim['receipt_id']}"
+                    f"/{role}.yaml"
+                ),
+                observed_at=collected_at,
+                payload={
+                    "record_sha256": _digest(f"{natural_key}:{prover_result}"),
+                    "runtime_receipt": _runtime_receipt_provenance(claim),
+                },
+            ),
+            attributes={"policy_role": role, "prover_result": prover_result},
+        )
+
+    assets = [assertion("openshell:stable:effective", "effective_policy")]
+    if include_boundary:
+        assets.append(assertion("openshell:stable:boundary", "boundary_policy"))
+    if include_legacy:
+        assets.append(assertion("openshell:stable:legacy", "declared_policy"))
+    inventory = InventoryBatch(
+        connector_id="test.runtime-evidence.openshell.inventory",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="openshell:stable-sandbox",
+        collected_at=collected_at,
+        coverage=coverage,
+        assets=tuple(assets),
+    )
+    activity = ActivityBatch(
+        connector_id="test.runtime-evidence.openshell.activity",
+        connection_id=connection_id,
+        run_id=run_id,
+        scope_key="openshell:stable-sandbox",
+        collected_at=collected_at,
+        coverage=coverage,
+    )
+    return inventory, activity
+
+
+def test_runtime_evidence_publication_is_atomic_and_links_exact_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeAtomic{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+    _, _, receipt_id, job_id = _reserve_and_accept(
+        repository,
+        identity,
+        label="atomic-first",
+        sequence_start=1,
+        sequence_end=1,
+        observed_at=observed_at,
+    )
+    claim = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
+    assert claim is not None
+    connection_id = f"runtime-evidence:{identity['sensor_id']}:epoch:1"
+    digest = _digest("immutable-runtime-record")
+    inventory, activity = _runtime_publish_batches(
+        connection_id,
+        f"runtime-evidence:{receipt_id}",
+        digest,
+        claim=claim,
+    )
+    result = {
+        "normalized_activities": 1,
+        "normalized_assets": 0,
+        "normalized_findings": 0,
+        "normalized_issues": 0,
+        "normalized_detections": 0,
+        "evaluation_state": "not_requested",
+        "coverage_state": "complete",
+    }
+    wrong_inventory, wrong_activity = _runtime_publish_batches(
+        connection_id,
+        "runtime-evidence:00000000-0000-4000-8000-000000000000",
+        digest,
+        claim=claim,
+    )
+    with pytest.raises(RuntimeEvidenceProvenanceMismatch):
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=wrong_inventory,
+            activity=wrong_activity,
+            findings=None,
+            result=result,
+        )
+
+    with pytest.raises(RuntimeEvidenceProvenanceMismatch):
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=replace(
+                inventory,
+                collected_at=inventory.collected_at + timedelta(seconds=1),
+            ),
+            activity=activity,
+            findings=None,
+            result=result,
+        )
+
+    [record] = activity.activities
+    tampered_observed_at = record.evidence.observed_at + timedelta(seconds=1)
+    with pytest.raises(RuntimeEvidenceProvenanceMismatch):
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=inventory,
+            activity=replace(
+                activity,
+                activities=(
+                    replace(
+                        record,
+                        observed_at=tampered_observed_at,
+                        evidence=replace(
+                            record.evidence,
+                            observed_at=tampered_observed_at,
+                        ),
+                    ),
+                ),
+            ),
+            findings=None,
+            result=result,
+        )
+
+    tampered_receipt = dict(record.evidence.payload["runtime_receipt"])
+    tampered_receipt["sensor_id"] = "77777777-7777-4777-8777-777777777777"
+    tampered_record = replace(
+        record,
+        evidence=replace(
+            record.evidence,
+            payload={
+                **dict(record.evidence.payload),
+                "runtime_receipt": tampered_receipt,
+            },
+        ),
+    )
+    with pytest.raises(RuntimeEvidenceProvenanceMismatch):
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=inventory,
+            activity=replace(activity, activities=(tampered_record,)),
+            findings=None,
+            result=result,
+        )
+
+    original = PostgresInventoryRepository._ingest_activity_with_connection
+
+    def fail_after_inventory(*_args, **_kwargs):
+        raise RuntimeError("injected activity persistence failure")
+
+    monkeypatch.setattr(
+        PostgresInventoryRepository,
+        "_ingest_activity_with_connection",
+        fail_after_inventory,
+    )
+    with pytest.raises(RuntimeError, match="injected activity"):
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=inventory,
+            activity=activity,
+            findings=None,
+            result=result,
+        )
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM collection_run WHERE tenant_id = %s::uuid AND run_id = %s",
+            (tenant_id, inventory.run_id),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT count(*) FROM activity_event WHERE tenant_id = %s::uuid",
+            (tenant_id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT state FROM runtime_evidence_normalization_job WHERE id = %s::uuid",
+            (job_id,),
+        ).fetchone()[0] == "running"
+
+    monkeypatch.setattr(
+        PostgresInventoryRepository,
+        "_ingest_activity_with_connection",
+        original,
+    )
+    published = repository.publish_runtime_evidence_job(
+        job_id,
+        tenant_id,
+        attempt_count=int(claim["attempt_count"]),
+        inventory=inventory,
+        activity=activity,
+        findings=None,
+        result=result,
+    )
+    assert published["result"]["normalized_activities"] == 1
+
+    _, _, duplicate_receipt, duplicate_job = _reserve_and_accept(
+        repository,
+        identity,
+        label="atomic-duplicate",
+        sequence_start=2,
+        sequence_end=2,
+        observed_at=observed_at + timedelta(seconds=2),
+    )
+    duplicate_claim = repository.claim_runtime_evidence_job(
+        duplicate_job, lease_seconds=60
+    )
+    assert duplicate_claim is not None
+    duplicate_inventory, duplicate_activity = _runtime_publish_batches(
+        connection_id,
+        f"runtime-evidence:{duplicate_receipt}",
+        digest,
+        claim=duplicate_claim,
+    )
+    duplicate_result = repository.publish_runtime_evidence_job(
+        duplicate_job,
+        tenant_id,
+        attempt_count=int(duplicate_claim["attempt_count"]),
+        inventory=duplicate_inventory,
+        activity=duplicate_activity,
+        findings=None,
+        result=result,
+    )
+    assert duplicate_result["result"]["normalized_activities"] == 0
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            """
+            SELECT count(*) FROM runtime_evidence_activity_link
+            WHERE tenant_id = %s::uuid AND record_sha256 = %s
+            """,
+            (tenant_id, digest),
+        ).fetchone()[0] == 2
+
+    _, _, conflict_receipt, conflict_job = _reserve_and_accept(
+        repository,
+        identity,
+        label="atomic-conflict",
+        sequence_start=3,
+        sequence_end=3,
+        observed_at=observed_at + timedelta(seconds=4),
+    )
+    conflict_claim = repository.claim_runtime_evidence_job(conflict_job, lease_seconds=60)
+    assert conflict_claim is not None
+    conflict_inventory, conflict_activity = _runtime_publish_batches(
+        connection_id,
+        f"runtime-evidence:{conflict_receipt}",
+        _digest("divergent-runtime-record"),
+        claim=conflict_claim,
+    )
+    with pytest.raises(RuntimeEvidenceObservationConflict):
+        repository.publish_runtime_evidence_job(
+            conflict_job,
+            tenant_id,
+            attempt_count=int(conflict_claim["attempt_count"]),
+            inventory=conflict_inventory,
+            activity=conflict_activity,
+            findings=None,
+            result=result,
+        )
+    with psycopg.connect(DSN) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM runtime_evidence_activity_link WHERE tenant_id = %s::uuid",
+            (tenant_id,),
+        ).fetchone()[0] == 2
+
+
+def test_runtime_evidence_finding_identity_preserves_lifecycle_observations() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeFinding{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id)
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+    connection_id = f"runtime-evidence:{identity['sensor_id']}:epoch:1"
+    result = {
+        "normalized_activities": 0,
+        "normalized_assets": 0,
+        "normalized_findings": 1,
+        "normalized_issues": 0,
+        "normalized_detections": 0,
+        "evaluation_state": "not_requested",
+        "coverage_state": "complete",
+    }
+
+    publications = []
+    for sequence, state in enumerate((FindingState.OPEN, FindingState.RESOLVED), start=1):
+        _, _, receipt_id, job_id = _reserve_and_accept(
+            repository,
+            identity,
+            label=f"finding-{state.value}",
+            sequence_start=sequence,
+            sequence_end=sequence,
+            observed_at=observed_at + timedelta(seconds=sequence * 10),
+        )
+        claim = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
+        assert claim is not None
+        publications.append((state, receipt_id, job_id, claim))
+
+    assert publications[0][3]["server_received_at"] < publications[1][3][
+        "server_received_at"
+    ]
+    for state, receipt_id, job_id, claim in reversed(publications):
+        inventory, activity, findings = _runtime_finding_publish_batches(
+            connection_id,
+            f"runtime-evidence:{receipt_id}",
+            claim=claim,
+            record_digest=_digest(f"finding-observation-{state.value}"),
+            state=state,
+            collected_at=claim["server_received_at"],
+        )
+        published = repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=inventory,
+            activity=activity,
+            findings=findings,
+            result=result,
+        )
+        assert published["result"]["normalized_findings"] == 1
+
+    with psycopg.connect(DSN) as connection:
+        row = connection.execute(
+            """
+            SELECT finding.state, finding.severity, count(observation.*)
+            FROM finding
+            JOIN finding_observation observation
+              ON observation.tenant_id = finding.tenant_id
+             AND observation.finding_id = finding.id
+            WHERE finding.tenant_id = %s::uuid
+              AND finding.connector_id = 'test.runtime-evidence.finding.findings'
+              AND finding.source_uid = 'runtime-finding:stable-source'
+            GROUP BY finding.id
+            """,
+            (tenant_id,),
+        ).fetchone()
+    assert row == ("resolved", "informational", 2)
+
+
+def test_out_of_order_runtime_inventory_does_not_regress_or_withdraw_newer_state() -> None:
+    assert DSN
+    migrate(DSN)
+    repository = PostgresInventoryRepository(DSN)
+    tenant_id = repository.resolve_tenant(f"org_RuntimeInventory{uuid.uuid4().hex}")
+    identity = _enroll_sensor(repository, tenant_id, source_contract="openshell")
+    observed_at = datetime.now(UTC) - timedelta(minutes=1)
+    connection_id = f"runtime-evidence:{identity['sensor_id']}:epoch:1"
+    publications = []
+    for sequence, label in enumerate(("older", "newer"), start=1):
+        _, _, receipt_id, job_id = _reserve_and_accept(
+            repository,
+            identity,
+            label=f"inventory-{label}",
+            sequence_start=sequence,
+            sequence_end=sequence,
+            observed_at=observed_at + timedelta(seconds=sequence * 10),
+            source_contract="openshell",
+        )
+        claim = repository.claim_runtime_evidence_job(job_id, lease_seconds=60)
+        assert claim is not None
+        publications.append((label, receipt_id, job_id, claim))
+
+    result = {
+        "normalized_activities": 0,
+        "normalized_assets": 0,
+        "normalized_findings": 0,
+        "normalized_issues": 0,
+        "normalized_detections": 0,
+        "evaluation_state": "not_requested",
+        "coverage_state": "complete",
+    }
+    for label, receipt_id, job_id, claim in reversed(publications):
+        inventory, activity = _runtime_inventory_publish_batches(
+            connection_id,
+            f"runtime-evidence:{receipt_id}",
+            claim=claim,
+            collected_at=claim["server_received_at"],
+            prover_result=(
+                "within_boundary" if label == "newer" else "inconclusive"
+            ),
+            include_boundary=label == "newer",
+            include_legacy=label == "older",
+        )
+        repository.publish_runtime_evidence_job(
+            job_id,
+            tenant_id,
+            attempt_count=int(claim["attempt_count"]),
+            inventory=inventory,
+            activity=activity,
+            findings=None,
+            result=result,
+        )
+
+    with psycopg.connect(DSN) as connection:
+        rows = connection.execute(
+            """
+            SELECT asset.natural_key,
+                   assertion.attributes->>'prover_result',
+                   assertion.withdrawn_at,
+                   assertion.last_observed_run_id
+            FROM asset_assertion assertion
+            JOIN asset
+              ON asset.tenant_id = assertion.tenant_id
+             AND asset.id = assertion.asset_id
+            WHERE assertion.tenant_id = %s::uuid
+              AND assertion.connector_id = 'test.runtime-evidence.openshell.inventory'
+            ORDER BY asset.natural_key
+            """,
+            (tenant_id,),
+        ).fetchall()
+    newer_run_id = f"runtime-evidence:{publications[1][1]}"
+    assert rows == [
+        (
+            "openshell:stable:boundary",
+            "within_boundary",
+            None,
+            newer_run_id,
+        ),
+        (
+            "openshell:stable:effective",
+            "within_boundary",
+            None,
+            newer_run_id,
+        ),
+    ]

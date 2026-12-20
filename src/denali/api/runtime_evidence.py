@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -20,6 +22,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
+
+logger = logging.getLogger(__name__)
 
 MAX_CONTROL_BODY_BYTES = 16 * 1024
 MAX_ARCHIVE_BYTES = 262_144_000
@@ -42,6 +46,16 @@ _OBJECT_KEY_RE = re.compile(
     r"^runtime-evidence/v1/[0-9a-f-]{36}/[0-9a-f-]{36}/[1-9][0-9]*/"
     r"[0-9a-f-]{36}\.zip$"
 )
+RUNTIME_EVIDENCE_LOSS_REASONS = frozenset(
+    {
+        "buffer_overflow",
+        "local_storage_unavailable",
+        "policy_filtered",
+        "sender_shutdown",
+        "source_unavailable",
+        "telemetry_interrupted",
+    }
+)
 _LOSS_REASONS = Literal[
     "buffer_overflow",
     "local_storage_unavailable",
@@ -50,6 +64,10 @@ _LOSS_REASONS = Literal[
     "source_unavailable",
     "telemetry_interrupted",
 ]
+
+
+class RuntimeEvidenceObjectIntegrityError(RuntimeError):
+    """The staged object no longer matches its immutable accepted receipt."""
 
 
 class RuntimeEvidenceRepository(Protocol):
@@ -87,6 +105,10 @@ class RuntimeEvidenceRepository(Protocol):
 
     def record_runtime_evidence_loss(self, **kwargs: Any) -> tuple[dict[str, Any], bool]: ...
 
+    def set_runtime_evidence_job_call_id(
+        self, job_id: str, call_id: str, *, attempt_count: int
+    ) -> bool: ...
+
 
 class RuntimeEvidenceObjectStore(Protocol):
     def create_upload(
@@ -100,6 +122,15 @@ class RuntimeEvidenceObjectStore(Protocol):
     ) -> dict[str, Any]: ...
 
     def inspect_upload(self, *, object_key: str, content_type: str) -> dict[str, Any]: ...
+
+    def download_object(
+        self,
+        *,
+        object_key: str,
+        destination: Path,
+        expected_bytes: int,
+        expected_sha256: str,
+    ) -> None: ...
 
     def delete_object(self, object_key: str) -> None: ...
 
@@ -177,6 +208,52 @@ class S3RuntimeEvidenceObjectStore:
         if type(size_bytes) is not int or not 0 <= size_bytes <= MAX_ARCHIVE_BYTES:
             raise ValueError("runtime evidence storage size is invalid")
         return {"size_bytes": size_bytes, "sha256": digest}
+
+    def download_object(
+        self,
+        *,
+        object_key: str,
+        destination: Path,
+        expected_bytes: int,
+        expected_sha256: str,
+    ) -> None:
+        """Stream one accepted object to a private worker file and verify it again."""
+
+        _validate_object_key(object_key)
+        if type(expected_bytes) is not int or not 1 <= expected_bytes <= MAX_ARCHIVE_BYTES:
+            raise ValueError("runtime evidence archive size is invalid")
+        if _SHA256_RE.fullmatch(expected_sha256) is None:
+            raise ValueError("runtime evidence checksum is invalid")
+        response = self._s3_client.get_object(
+            Bucket=self._bucket_name,
+            Key=object_key,
+            ChecksumMode="ENABLED",
+        )
+        stream = response["Body"]
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with destination.open("xb") as output:
+                while chunk := stream.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > expected_bytes:
+                        raise RuntimeEvidenceObjectIntegrityError(
+                            "runtime evidence object exceeds its accepted size"
+                        )
+                    digest.update(chunk)
+                    output.write(chunk)
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+        if size != expected_bytes or digest.hexdigest() != expected_sha256:
+            destination.unlink(missing_ok=True)
+            raise RuntimeEvidenceObjectIntegrityError(
+                "runtime evidence object differs from its accepted receipt"
+            )
 
     def delete_object(self, object_key: str) -> None:
         _validate_object_key(object_key)
@@ -571,6 +648,11 @@ def register_runtime_evidence_routes(app: FastAPI) -> None:
             )
         except ValueError:
             return _sensor_conflict("runtime evidence upload is unavailable")
+        if result.get("state") == "accepted" and result.get("job_state") == "queued":
+            await _dispatch_normalization_job(request, repository, result)
+        cleanup_job_id = result.get("cleanup_job_id")
+        if cleanup_job_id is not None:
+            await _dispatch_cleanup_job(request, str(cleanup_job_id))
         status_code = 409 if result["state"] == "rejected" else (202 if created else 200)
         return _json_response(
             status_code,
@@ -847,6 +929,52 @@ def _object_store(request: Request) -> RuntimeEvidenceObjectStore:
     if store is None:
         raise HTTPException(status_code=503, detail="runtime evidence storage is unavailable")
     return store
+
+
+async def _dispatch_normalization_job(
+    request: Request,
+    repository: RuntimeEvidenceRepository,
+    result: dict[str, Any],
+) -> None:
+    dispatcher = getattr(request.app.state, "runtime_evidence_dispatcher", None)
+    job_id = result.get("job_id")
+    if dispatcher is None or job_id is None:
+        return
+    try:
+        call_id = await run_in_threadpool(dispatcher, str(job_id))
+        if call_id:
+            await run_in_threadpool(
+                repository.set_runtime_evidence_job_call_id,
+                str(job_id),
+                str(call_id),
+                attempt_count=int(result.get("job_attempt_count", 0)),
+            )
+    except Exception as error:
+        logger.error(
+            "runtime evidence normalization dispatch deferred (%s)",
+            type(error).__name__,
+            extra={
+                "job_id": str(job_id),
+                "receipt_id": str(result.get("receipt_id", "")),
+                "sensor_id": str(result.get("sensor_id", "")),
+            },
+            exc_info=False,
+        )
+
+
+async def _dispatch_cleanup_job(request: Request, job_id: str) -> None:
+    dispatcher = getattr(request.app.state, "runtime_evidence_cleanup_dispatcher", None)
+    if dispatcher is None:
+        return
+    try:
+        await run_in_threadpool(dispatcher, job_id)
+    except Exception as error:
+        logger.error(
+            "runtime evidence cleanup dispatch deferred (%s)",
+            type(error).__name__,
+            extra={"job_id": job_id},
+            exc_info=False,
+        )
 
 
 def runtime_evidence_store_from_environment() -> RuntimeEvidenceObjectStore | None:
