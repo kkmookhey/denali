@@ -51,10 +51,12 @@ Denali maintains a narrow catalog of provider API hostnames. An exact hostname m
 was invoked, whether a prompt was sent, whether a response succeeded, or whether the activity was
 authorized.
 
-The first release is an offline evidence importer. It does not deploy an eBPF DaemonSet, open a
-hosted streaming endpoint, or claim continuous production monitoring. A future hosted collector
-must use the repository's durable PostgreSQL job and Modal worker pattern, tenant-resolved server
-identity, bounded checkpoints, and explicit backpressure/loss receipts.
+The first release was an offline evidence importer. REG-009 adds a package-local reference sender
+for the reviewed hosted runtime-evidence gateway, reusing its tenant-resolved identity, durable
+PostgreSQL receipts/jobs, bounded sender checkpoint and explicit backpressure/loss receipts. It
+does not deploy an eBPF DaemonSet, add an arbitrary streaming endpoint, or claim accepted
+continuous production monitoring. Collection adapters and hosted acceptance remain separately
+gated.
 
 ### Governed Skill inventory
 
@@ -80,5 +82,6 @@ a Skill; a future `uses` edge requires an independent exact declaration or runti
 - Sensor coverage can be evaluated independently from provider runtime coverage.
 - Skills can be reviewed, owned, approved, marked unwanted, and tracked by digest without exposing
   their potentially sensitive instructions.
-- Continuous sensor deployment, sensor-to-Denali transport, network baselining, and new
-  cross-system detections remain separate reviewed increments with live acceptance requirements.
+- Continuous sensor deployment, collection adapters, network baselining, and new cross-system
+  detections remain separate reviewed increments with live acceptance requirements; the reference
+  transport alone is not a production-monitoring claim.
