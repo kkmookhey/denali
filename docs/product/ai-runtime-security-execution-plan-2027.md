@@ -129,9 +129,9 @@ depend on an unmerged sibling branch.
 | P0-002 | Publish one capability and PR ledger | `in_progress` | P0-001 | The current branch publishes the evidence ledger and names a disposition for every open PR; merge/deploy remain separate states |
 | P0-003 | Review behavioral reasoner PR #162 | `deployed` | P0-001 | PR 162 is merged and deployed; isolated Eiger shadow calibration and hosted acceptance remain |
 | P0-004 | Reconcile Eiger replay PR #153 | `deployed` | P0-001, P0-003 | PR 153 is merged and deployed as an explicitly synthetic local workflow; it is not hosted evidence |
-| P0-005 | Execute the Eiger detect-to-investigate acceptance | `blocked` | P0-003, P0-004 | Requires an authenticated isolated Eiger environment and validation owner; dated evidence must include exact build, evidence IDs, rule/reasoner versions, coverage, detection/candidate, investigation, latency, abstention and cleanup |
+| P0-005 | Execute the Eiger detect-to-investigate acceptance | `blocked` | P0-003, P0-004 | The [2026-12-21 blocker](eiger-hosted-acceptance-blocker-2026-12-21.md) records the security-validation owner, missing authenticated isolated Eiger enrollment, and 2026-12-22 UTC review; acceptance evidence must include exact build, evidence IDs, rule/reasoner versions, coverage, detection/candidate, investigation, latency, abstention and cleanup |
 | P0-006 | Correct architecture and acceptance documentation drift | `deployed` | none | PR 165 is merged and deployed; continue append-only corrections as later capabilities move state |
-| P0-007 | Close external operations gates | `blocked` | SRE access | Neon backup/alert/restore, Vercel monitoring, Clerk admin/member/org-switch matrix, and incomplete provider lifecycle/retirement records have dated evidence or an explicit blocker |
+| P0-007 | Close external operations gates | `blocked` | SRE access | The SRE owner must review on 2026-12-22 UTC; Neon backup/alert/restore, Vercel monitoring, Clerk admin/member/org-switch matrix, and incomplete provider lifecycle/retirement records need dated evidence or the existing explicit blocker remains |
 | P0-008 | Product-level runtime coverage view | `deployed` | P0-002 | PRs 176-177 are merged and deployed; hosted source acceptance remains and rule applicability stays separate from source health |
 
 ### P0-001 pull-request acceptance

@@ -20,9 +20,9 @@ summary when a conflict exists.
 | P0-002 capability and PR ledger | `in_progress` | `codex/runtime-roadmap-ledger` creates this ledger | Merge through required checks, then keep it current without upgrading deployment to acceptance |
 | P0-003 behavioral runtime reasoner | `deployed` | [PR 162](https://github.com/transilienceai/denali/pull/162), merge `8eb1075`, [ADR 0044](../architecture/0044-behavioral-runtime-reasoning.md) | Isolated Eiger shadow calibration and dated hosted acceptance; unavailable, abstained, unsupported, and inconclusive must remain incomplete coverage |
 | P0-004 controlled Eiger replay | `deployed` | [PR 153](https://github.com/transilienceai/denali/pull/153), merge `0a774d0`, [operator guide](eiger-controlled-attack-replay.md) | The packaged replay is synthetic/local by design; execute the isolated hosted path without manufacturing provider evidence |
-| P0-005 Eiger detect-to-investigate acceptance | `blocked` | The implementation prerequisites above are deployed | Security-validation owner needs an authenticated isolated Eiger Organization/enrollment and dated evidence; Anna, customer systems, HubSpot, Microsoft Graph, and production provider connections remain prohibited targets |
+| P0-005 Eiger detect-to-investigate acceptance | `blocked` | [Dated blocker record](eiger-hosted-acceptance-blocker-2026-12-21.md) | Security-validation owner needs an authenticated isolated Eiger Organization/enrollment and dated evidence; Anna, customer systems, HubSpot, Microsoft Graph, and production provider connections remain prohibited targets; review 2026-12-22 UTC |
 | P0-006 architecture truth sync | `deployed` | [PR 165](https://github.com/transilienceai/denali/pull/165), merge `059007c` | Continue append-only corrections when later release records change |
-| P0-007 external operations gates | `blocked` | [P0 closeout](p0-closeout-2026-09-17.md) | SRE evidence for Neon backup/alert/restore, Vercel monitoring, remaining Clerk matrix, and incomplete provider lifecycle/retirement records |
+| P0-007 external operations gates | `blocked` | [P0 closeout](p0-closeout-2026-09-17.md) | SRE owner must provide Neon backup/alert/restore, Vercel monitoring, remaining Clerk matrix, and incomplete provider lifecycle/retirement evidence; review 2026-12-22 UTC |
 | P0-008 product runtime coverage | `deployed` | [PR 176](https://github.com/transilienceai/denali/pull/176) and [PR 177](https://github.com/transilienceai/denali/pull/177), merges `e96b2b2` and `816c52e` | Dated hosted source acceptance; source health remains separate from rule applicability and detections |
 
 Phase 0 is not accepted while P0-005 and P0-007 are blocked.
@@ -81,4 +81,3 @@ Open work is not silently treated as shipped:
 4. Complete the MESH-002 and MESH-003 hosted source matrices.
 5. Implement MESH-004 as a Tetragon adapter/reference package, then MESH-005 binding and
    MESH-006 independent-evidence detections.
-

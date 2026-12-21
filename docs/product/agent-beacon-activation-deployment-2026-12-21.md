@@ -65,4 +65,3 @@ disable or revoke Agent Beacon sensors, stop senders, allow accepted durable wor
 to converge, and verify retained health. Application rollback must use the Agent-Beacon-aware
 Release A compatibility revision; do not run pre-migration code while Agent Beacon rows or retained
 evidence exist.
-
