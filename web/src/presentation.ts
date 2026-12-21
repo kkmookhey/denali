@@ -44,9 +44,21 @@ export function applicableDetectionEvaluations(
   );
 }
 
-export function detectionEvaluationStateLabel(
-  state: RuntimeDetectionEvaluation["state"],
-): string {
+export function detectionEvaluationSupportsCleanResult(
+  item: RuntimeDetectionEvaluation,
+): boolean {
+  return item.state === "complete" && item.incomplete_candidates === 0;
+}
+
+export function detectionEvaluationDisplayState(
+  item: RuntimeDetectionEvaluation,
+): RuntimeDetectionEvaluation["state"] {
+  if (item.state === "complete" && item.incomplete_candidates > 0) return "partial";
+  return item.state;
+}
+
+export function detectionEvaluationStateLabel(item: RuntimeDetectionEvaluation): string {
+  const state = detectionEvaluationDisplayState(item);
   if (state === "complete") return "Evidence complete";
   if (state === "partial") return "Evidence partial";
   if (state === "failed") return "Source failed";
@@ -69,6 +81,12 @@ export function detectionEvaluationSummary(item: RuntimeDetectionEvaluation): st
   const detail = item.detail ? asSentence(item.detail) : "";
 
   if (item.state === "complete") {
+    if (candidates > 0) {
+      const gap = detail || (candidates === 1
+        ? "1 candidate lacked the required exact evidence."
+        : `${candidates} candidates lacked the required exact evidence.`);
+      return `${crossed} ${gap} Source coverage completed, but candidate-level exact evidence remained incomplete. A clean result cannot be claimed.`;
+    }
     if (detections === 0) {
       return [
         "No retained detections crossed this rule.",
@@ -79,9 +97,7 @@ export function detectionEvaluationSummary(item: RuntimeDetectionEvaluation): st
     return [
       crossed,
       detail,
-      candidates === 0
-        ? "No candidates lacked required evidence."
-        : `${candidates} candidate${candidates === 1 ? "" : "s"} lacked required evidence.`,
+      "No candidates lacked required evidence.",
     ].filter(Boolean).join(" ");
   }
 
@@ -120,10 +136,23 @@ export function runtimeDetectionScope(item: RuntimeDetection): string | null {
   return null;
 }
 
+export function runtimeDetectionSearchText(item: RuntimeDetection): string {
+  const actorDisplay = item.attributes.actor_display_name;
+  const actorUid = item.attributes.actor_uid;
+  const actor = typeof actorDisplay === "string" && actorDisplay.trim()
+    ? actorDisplay
+    : typeof actorUid === "string" ? actorUid : "";
+  const scope = runtimeDetectionScope(item) ?? "";
+  return [item.title, item.rule_uid, item.description, actor, scope]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ")
+    .toLowerCase();
+}
+
 export function runtimeDetectionConfidenceLabel(item: RuntimeDetection): string {
   return item.attributes.classification === "behavioral_candidate"
     ? "calibrated candidate confidence"
-    : "evidence-link confidence";
+    : "rule match confidence";
 }
 
 export function inventoryEvidenceSummary(

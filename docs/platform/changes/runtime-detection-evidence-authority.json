@@ -2,7 +2,7 @@
   "version": 1,
   "product": "denali",
   "change": "no_external_change",
-  "reason": "Clarify the authenticated browser presentation of existing runtime detection evaluations and exact detection identities. The change uses the existing summary, list and evaluation reads and does not alter routes, response schemas, authorization, named capabilities, CLI behavior, gateway receivers or provider execution.",
+  "reason": "Clarify the authenticated browser presentation of existing runtime detection evaluations and exact detection identities, and record the stale-branch supersession in the runtime-security ledger. The change uses the existing summary, list and evaluation reads and does not alter routes, response schemas, authorization, named capabilities, CLI behavior, gateway receivers or provider execution.",
   "capabilities": [],
   "contract_files": [],
   "documentation_files": [],
