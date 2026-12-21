@@ -399,7 +399,7 @@ export function RuntimeSensorCoverageView({ health, refreshing = false, refreshE
 
 type EnrollmentDraft = {
   display_name: string;
-  source_contract: Exclude<RuntimeEvidenceEnrollmentSourceContract, "agent_beacon">;
+  source_contract: RuntimeEvidenceEnrollmentSourceContract;
   expected_cadence_seconds: number;
   workload_asset_id: string;
 };
@@ -513,7 +513,7 @@ export function RuntimeSensorCoverage({ refreshVersion, onViewDetections, canWri
         expected_cadence_seconds: draft.expected_cadence_seconds,
         workload_asset_id: draft.workload_asset_id || null,
       });
-      if (created.source_contract === "agent_beacon") {
+      if (String(created.source_contract) === "agent_beacon") {
         throw new Error("Agent Beacon enrollment and installation are not available yet.");
       }
       setCreatedEnrollment(created);
