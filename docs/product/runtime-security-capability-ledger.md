@@ -65,8 +65,8 @@ Open work is not silently treated as shipped:
 
 | PR | Disposition |
 | --- | --- |
+| [190](https://github.com/transilienceai/denali/pull/190) connector validation truth | Focused current-main replacement for PR 121; all native/shared providers separate an active validation from collapsed historical evidence, creation navigation is atomic, and AWS guidance preserves existing stacks; under review and not deployed |
 | [145](https://github.com/transilienceai/denali/pull/145) local sales demo ignore | Non-product local-artifact hygiene; no runtime capability claim |
-| [121](https://github.com/transilienceai/denali/pull/121) connector retry safety | Reconcile against the substantially changed connection UI; do not merge the stale branch directly |
 | [89](https://github.com/transilienceai/denali/pull/89) GitHub remediation contract | Design proposal only; ordered behind the converged response-control phase |
 | [66](https://github.com/transilienceai/denali/pull/66) final P0 external gates | Operator evidence remains relevant; the stale branch is not proof that those gates passed |
 
@@ -79,6 +79,9 @@ obsolete schema inventory, and incomplete retention framing must not be reused. 
 closed without merge as already superseded by
 PRs 95 and 97; the remaining connection-job recovery and publication-fencing gaps require new,
 focused work from current main.
+
+PR 121 was closed without merge on 2026-12-21 and explicitly superseded by focused PR 190 from
+current main. Its older implementation must not be reopened or merged after the replacement review.
 
 ## Next review order
 
