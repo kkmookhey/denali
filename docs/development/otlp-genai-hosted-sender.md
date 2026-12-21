@@ -191,3 +191,7 @@ coverage, retry, loss, and cleanup. A separate controlled signed negative harnes
 invalid/expired/revoked identity, malformed and unsupported input, content exclusion, request and
 rate bounds, replay, cross-tenant isolation, stale-lease recovery, and exactly-once committed
 effects without printing or persisting the sentinel content.
+
+The [development negative verifier](otlp-genai-negative-verifier.md) supplies a fixed, signed
+auth/replay/framing/malformed-input subset without adding unsafe behavior to this sender. Its
+automated evidence is explicitly not the remaining hosted Eiger acceptance record.

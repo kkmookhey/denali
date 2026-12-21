@@ -2,10 +2,10 @@
 
 Evidence snapshot: 2026-12-21
 
-Production evidence snapshot revision: `0530b13e6c87e5fe7b59f537546724f9f6d78c0d`
+Production evidence snapshot revision: `5d65a85ddbe70aa8de5b8b8fba1b7f451c64dc7b`
 
 Protected production workflow:
-[run 50769617340](https://github.com/transilienceai/denali/actions/runs/50769617340)
+[run 50772403650](https://github.com/transilienceai/denali/actions/runs/50772403650)
 
 This is the claim boundary for the runtime-security roadmap. `Deployed` means the exact merged
 implementation reached the protected production environment. It does not mean that the capability
@@ -17,7 +17,7 @@ summary when a conflict exists.
 | ID | State | Repository and deployment evidence | Remaining gate |
 | --- | --- | --- | --- |
 | P0-001 deterministic Clerk/CI compatibility | `deployed` | [PR 164](https://github.com/transilienceai/denali/pull/164), merge `7c2bc49`, included in production `19fc10b` | No runtime-product acceptance claim; preserve the auth matrix in every release |
-| P0-002 capability and PR ledger | `deployed` | [PR 187](https://github.com/transilienceai/denali/pull/187), merge `19fc10b`; current snapshot includes protected production [run 50769617340](https://github.com/transilienceai/denali/actions/runs/50769617340) | Keep the ledger current without upgrading deployment to acceptance |
+| P0-002 capability and PR ledger | `deployed` | [PR 187](https://github.com/transilienceai/denali/pull/187), merge `19fc10b`; [PR 191](https://github.com/transilienceai/denali/pull/191), merge `5d65a85`; current snapshot includes protected production [run 50772403650](https://github.com/transilienceai/denali/actions/runs/50772403650) | Keep the ledger current without upgrading deployment to acceptance |
 | P0-003 behavioral runtime reasoner | `deployed` | [PR 162](https://github.com/transilienceai/denali/pull/162), merge `8eb1075`, [ADR 0044](../architecture/0044-behavioral-runtime-reasoning.md) | Isolated Eiger shadow calibration and dated hosted acceptance; unavailable, abstained, unsupported, and inconclusive must remain incomplete coverage |
 | P0-004 controlled Eiger replay | `deployed` | [PR 153](https://github.com/transilienceai/denali/pull/153), merge `0a774d0`, [operator guide](eiger-controlled-attack-replay.md) | The packaged replay is synthetic/local by design; execute the isolated hosted path without manufacturing provider evidence |
 | P0-005 Eiger detect-to-investigate acceptance | `blocked` | [Dated blocker record](eiger-hosted-acceptance-blocker-2026-12-21.md) | Security-validation owner needs an authenticated isolated Eiger Organization/enrollment and dated evidence; Anna, customer systems, HubSpot, Microsoft Graph, and production provider connections remain prohibited targets; review 2026-12-22 UTC |
@@ -50,7 +50,7 @@ exactly-once effects, coverage degradation, and exact-or-explicitly-unresolved c
 | ID | State | Evidence | Remaining gate |
 | --- | --- | --- | --- |
 | MESH-001 metadata-only OTLP profile | `deployed` | [PR 181](https://github.com/transilienceai/denali/pull/181), merge `91d5e14` | Profile only; no live source claim |
-| MESH-002 OTLP GenAI receiver | `deployed` | [PR 182](https://github.com/transilienceai/denali/pull/182) and [PR 183](https://github.com/transilienceai/denali/pull/183), production merge `b957d96` | Real isolated Eiger instrumentation plus separately signed negative harness |
+| MESH-002 OTLP GenAI receiver | `deployed` | [PR 182](https://github.com/transilienceai/denali/pull/182) and [PR 183](https://github.com/transilienceai/denali/pull/183), production merge `b957d96`; [PR 192](https://github.com/transilienceai/denali/pull/192) development negative verifier is under review and not deployed in this snapshot | Real isolated Eiger instrumentation plus the complete hosted signed-negative matrix; the development subset is not acceptance |
 | MESH-003 Agent Beacon adapter | `deployed` | [PR 184](https://github.com/transilienceai/denali/pull/184), [PR 185](https://github.com/transilienceai/denali/pull/185), and the [activation deployment record](agent-beacon-activation-deployment-2026-12-21.md); included in production `19fc10b` | Full ADR 0048 isolated Eiger positive/negative matrix; no source is called accepted yet |
 | MESH-004 Tetragon mapping/reference deployment | `planned` | [ADR 0043](../architecture/0043-runtime-sensors-and-governed-skills.md) names the sensor boundary | Implement after the hosted evidence path has an acceptance record; do not build a kernel driver |
 | MESH-005 exact workload binding | `planned` | Existing exact/inferred/unresolved evidence model | Requires MESH-004 and one supported Eiger workload identity |
@@ -65,7 +65,7 @@ Open work is not silently treated as shipped:
 
 | PR | Disposition |
 | --- | --- |
-| [191](https://github.com/transilienceai/denali/pull/191) current runtime-security release truth | Documentation-only reconciliation for this pre-merge evidence snapshot; under review, not deployed, and makes no runtime-acceptance claim |
+| [192](https://github.com/transilienceai/denali/pull/192) bounded OTLP negative verifier | Development-only signed subset under review; not deployed and makes no hosted-acceptance claim |
 | [145](https://github.com/transilienceai/denali/pull/145) local sales demo ignore | Non-product local-artifact hygiene; no runtime capability claim |
 | [89](https://github.com/transilienceai/denali/pull/89) GitHub remediation contract | Design proposal only; ordered behind the converged response-control phase |
 | [66](https://github.com/transilienceai/denali/pull/66) final P0 external gates | Operator evidence remains relevant; the stale branch is not proof that those gates passed |
