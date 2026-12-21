@@ -907,6 +907,34 @@ def test_signed_upload_and_completion_are_private_idempotent_and_no_store() -> N
         assert len(store.inspected) == 1
 
 
+def test_agent_beacon_uses_signed_archive_transport_and_rejects_contract_mismatch() -> None:
+    repository = RuntimeRepository(source_contract="agent_beacon")
+    store = RuntimeStore()
+    body = _raw_upload_body(contract="agent_beacon")
+    with _client(repository, store) as client:
+        initiated = client.post(
+            "/v1/runtime-evidence/uploads",
+            content=body,
+            headers=_upload_headers(body),
+        )
+        assert initiated.status_code == 201
+        assert initiated.headers["cache-control"] == "no-store"
+        [intent] = repository.intents.values()
+        assert intent["source_contract"] == "agent_beacon"
+        assert intent["resolved_schema_version"] == "1"
+
+        mismatched = _raw_upload_body(contract="runtime_sensor")
+        rejected = client.post(
+            "/v1/runtime-evidence/uploads",
+            content=mismatched,
+            headers=_upload_headers(mismatched, nonce_byte=71),
+        )
+
+    assert rejected.status_code == 401
+    assert rejected.json() == {"code": "sensor_auth_failed"}
+    assert len(repository.intents) == 1
+
+
 def test_durable_acceptance_dispatches_only_the_job_identifier() -> None:
     repository = RuntimeRepository()
     store = RuntimeStore()
@@ -1063,6 +1091,17 @@ def test_human_routes_preserve_clerk_role_and_server_resolved_tenant() -> None:
         )
         assert invalid.status_code == 422
         assert "bbbbbbbb" not in invalid.text
+        beacon_not_activated = client.post(
+            "/v1/runtime-evidence/enrollments",
+            headers={"Authorization": "Bearer admin"},
+            json={
+                "display_name": "Eiger Agent Beacon",
+                "source_contract": "agent_beacon",
+                "expected_cadence_seconds": 60,
+            },
+        )
+        assert beacon_not_activated.status_code == 422
+        assert repository.enrollments == {}
         otlp_created = client.post(
             "/v1/runtime-evidence/enrollments",
             headers={"Authorization": "Bearer admin"},
