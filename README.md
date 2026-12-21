@@ -273,8 +273,10 @@ Pending acceptance is not the same as planned implementation:
 
 - Azure needs the remaining human browser, unselected-scope, partial-state, disable, and
   delete acceptance checks.
-- Agent Beacon Release B activates administrator enrollment and hosted ingestion, but the isolated
-  Eiger positive/negative matrix in ADR 0048 remains required before the source is accepted.
+- Agent Beacon Release B is protected-deployed and activates administrator enrollment plus hosted
+  ingestion, but the isolated Eiger positive/negative matrix in ADR 0048 remains required before
+  the source is accepted. See the
+  [activation deployment record](docs/product/agent-beacon-activation-deployment-2026-12-21.md).
 
 Documented planned or deferred capabilities are not shipped:
 
