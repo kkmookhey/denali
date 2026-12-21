@@ -44,6 +44,88 @@ export function applicableDetectionEvaluations(
   );
 }
 
+export function detectionEvaluationStateLabel(
+  state: RuntimeDetectionEvaluation["state"],
+): string {
+  if (state === "complete") return "Evidence complete";
+  if (state === "partial") return "Evidence partial";
+  if (state === "failed") return "Source failed";
+  if (state === "not_supported") return "Not supported";
+  return "Evidence missing";
+}
+
+function asSentence(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+export function detectionEvaluationSummary(item: RuntimeDetectionEvaluation): string {
+  const detections = item.confirmed_detections;
+  const candidates = item.incomplete_candidates;
+  const crossed = detections === 1
+    ? "1 retained detection crossed this rule."
+    : `${detections} retained detections crossed this rule.`;
+  const detail = item.detail ? asSentence(item.detail) : "";
+
+  if (item.state === "complete") {
+    if (detections === 0) {
+      return [
+        "No retained detections crossed this rule.",
+        detail,
+        "Required evidence was complete for this rule evaluation.",
+      ].filter(Boolean).join(" ");
+    }
+    return [
+      crossed,
+      detail,
+      candidates === 0
+        ? "No candidates lacked required evidence."
+        : `${candidates} candidate${candidates === 1 ? "" : "s"} lacked required evidence.`,
+    ].filter(Boolean).join(" ");
+  }
+
+  if (item.state === "partial") {
+    const gap = detail || (candidates === 1
+      ? "1 candidate lacked the required exact evidence."
+      : candidates > 1
+        ? `${candidates} candidates lacked the required exact evidence.`
+        : "Some required source coverage was incomplete.");
+    return `${crossed} ${gap} A clean result cannot be claimed.`;
+  }
+  if (item.state === "failed") {
+    return `${crossed} ${detail || "A required source collection failed."} A clean result cannot be claimed.`;
+  }
+  if (item.state === "not_supported") {
+    return `${crossed} ${detail || "The required evidence source is not supported for this scope."} A clean result cannot be claimed.`;
+  }
+  return `${crossed} ${detail || "Required source evidence is missing or not yet authoritative."} A clean result cannot be claimed.`;
+}
+
+export function runtimeDetectionScope(item: RuntimeDetection): string | null {
+  const attributes = item.attributes ?? {};
+  const candidates: Array<[string, string]> = [
+    ["Model identity", "model_natural_key"],
+    ["Agent identity", "agent_natural_key"],
+    ["Tool identity", "tool_natural_key"],
+    ["Observed tool", "observed_tool_uid"],
+    ["Actor identity", "actor_uid"],
+    ["Correlation", "correlation_id"],
+    ["Session", "session_uid_hash"],
+  ];
+  for (const [label, key] of candidates) {
+    const value = attributes[key];
+    if (typeof value === "string" && value.trim()) return `${label} · ${value}`;
+  }
+  return null;
+}
+
+export function runtimeDetectionConfidenceLabel(item: RuntimeDetection): string {
+  return item.attributes.classification === "behavioral_candidate"
+    ? "calibrated candidate confidence"
+    : "evidence-link confidence";
+}
+
 export function inventoryEvidenceSummary(
   assertionType: string,
   relationshipCount: number,
