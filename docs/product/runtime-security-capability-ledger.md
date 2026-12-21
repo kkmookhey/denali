@@ -2,10 +2,10 @@
 
 Evidence snapshot: 2026-12-21
 
-Production evidence snapshot revision: `5b0fe370714aa012a1a484d2e2e0ee510ee26305`
+Production evidence snapshot revision: `0530b13e6c87e5fe7b59f537546724f9f6d78c0d`
 
 Protected production workflow:
-[run 50764707592](https://github.com/transilienceai/denali/actions/runs/50764707592)
+[run 50769617340](https://github.com/transilienceai/denali/actions/runs/50769617340)
 
 This is the claim boundary for the runtime-security roadmap. `Deployed` means the exact merged
 implementation reached the protected production environment. It does not mean that the capability
@@ -17,7 +17,7 @@ summary when a conflict exists.
 | ID | State | Repository and deployment evidence | Remaining gate |
 | --- | --- | --- | --- |
 | P0-001 deterministic Clerk/CI compatibility | `deployed` | [PR 164](https://github.com/transilienceai/denali/pull/164), merge `7c2bc49`, included in production `19fc10b` | No runtime-product acceptance claim; preserve the auth matrix in every release |
-| P0-002 capability and PR ledger | `deployed` | [PR 187](https://github.com/transilienceai/denali/pull/187), merge `19fc10b`, protected [run 50756187795](https://github.com/transilienceai/denali/actions/runs/50756187795) | Keep the ledger current without upgrading deployment to acceptance |
+| P0-002 capability and PR ledger | `deployed` | [PR 187](https://github.com/transilienceai/denali/pull/187), merge `19fc10b`; current snapshot includes protected production [run 50769617340](https://github.com/transilienceai/denali/actions/runs/50769617340) | Keep the ledger current without upgrading deployment to acceptance |
 | P0-003 behavioral runtime reasoner | `deployed` | [PR 162](https://github.com/transilienceai/denali/pull/162), merge `8eb1075`, [ADR 0044](../architecture/0044-behavioral-runtime-reasoning.md) | Isolated Eiger shadow calibration and dated hosted acceptance; unavailable, abstained, unsupported, and inconclusive must remain incomplete coverage |
 | P0-004 controlled Eiger replay | `deployed` | [PR 153](https://github.com/transilienceai/denali/pull/153), merge `0a774d0`, [operator guide](eiger-controlled-attack-replay.md) | The packaged replay is synthetic/local by design; execute the isolated hosted path without manufacturing provider evidence |
 | P0-005 Eiger detect-to-investigate acceptance | `blocked` | [Dated blocker record](eiger-hosted-acceptance-blocker-2026-12-21.md) | Security-validation owner needs an authenticated isolated Eiger Organization/enrollment and dated evidence; Anna, customer systems, HubSpot, Microsoft Graph, and production provider connections remain prohibited targets; review 2026-12-22 UTC |
@@ -65,7 +65,7 @@ Open work is not silently treated as shipped:
 
 | PR | Disposition |
 | --- | --- |
-| [190](https://github.com/transilienceai/denali/pull/190) connector validation truth | Focused current-main replacement for PR 121; all native/shared providers separate an active validation from collapsed historical evidence, creation navigation is atomic, and AWS guidance preserves existing stacks; under review and not deployed |
+| [191](https://github.com/transilienceai/denali/pull/191) current runtime-security release truth | Documentation-only reconciliation for this pre-merge evidence snapshot; under review, not deployed, and makes no runtime-acceptance claim |
 | [145](https://github.com/transilienceai/denali/pull/145) local sales demo ignore | Non-product local-artifact hygiene; no runtime capability claim |
 | [89](https://github.com/transilienceai/denali/pull/89) GitHub remediation contract | Design proposal only; ordered behind the converged response-control phase |
 | [66](https://github.com/transilienceai/denali/pull/66) final P0 external gates | Operator evidence remains relevant; the stale branch is not proof that those gates passed |
@@ -82,6 +82,10 @@ focused work from current main.
 
 PR 121 was closed without merge on 2026-12-21 and explicitly superseded by focused PR 190 from
 current main. Its older implementation must not be reopened or merged after the replacement review.
+
+PR 190 was merged on 2026-12-21 as `0530b13` and deployed by protected production
+[run 50769617340](https://github.com/transilienceai/denali/actions/runs/50769617340). Its connector
+validation truth changes are product integrity, not a new runtime-sensor acceptance claim.
 
 ## Next review order
 
