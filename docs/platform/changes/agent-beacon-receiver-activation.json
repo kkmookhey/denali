@@ -23,6 +23,7 @@
     "docs/development/agent-beacon-hosted-sender.md"
   ],
   "test_files": [
+    "tests/test_agent_beacon_distribution.py",
     "tests/test_runtime_evidence_api.py"
   ],
   "cli": {

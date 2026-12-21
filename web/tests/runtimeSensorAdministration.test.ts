@@ -363,7 +363,9 @@ test("an administrator can enroll the metadata-only Agent Beacon adapter", async
     const commands = [
       ...container.querySelectorAll(".runtime-enrollment-result code:not([data-sensitive])"),
     ].map((item) => item.textContent ?? "");
-    assert.ok(commands.includes("python -m pip install 'denali-ai-security[sensor]'"));
+    assert.ok(commands.includes("python -m pip install 'denali-ai-security[sensor] @ https://github.com/transilienceai/denali/archive/b7643ca3a4095823c9a1d9714a71dcf5657e3e1d.zip#sha256=21db08eea8b39428e41d4f4bc86756c34d37c307b92107cf2f6173e5429ef227'"));
+    assert.match(container.textContent ?? "", /immutable GitHub revision and SHA-256/);
+    assert.match(container.textContent ?? "", /Do not shorten it to the unclaimed PyPI project name/);
     assert.ok(commands.includes("install -d -m 0700 /var/lib/denali/agent-beacon-sender"));
     const sender = commands.find((item) => item.startsWith("denali-agent-beacon-sender ")) ?? "";
     assert.match(sender, /denali-agent-beacon-sender --state-dir \/var\/lib\/denali\/agent-beacon-sender enroll/);

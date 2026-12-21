@@ -90,12 +90,20 @@ An Organization administrator creates the one-time `agent_beacon` enrollment in 
 isolated adapter host, as its dedicated service account:
 
 ```bash
-python -m pip install 'denali-ai-security[sensor]'
+python -m pip install \
+  'denali-ai-security[sensor] @ https://github.com/transilienceai/denali/archive/b7643ca3a4095823c9a1d9714a71dcf5657e3e1d.zip#sha256=21db08eea8b39428e41d4f4bc86756c34d37c307b92107cf2f6173e5429ef227'
 install -d -m 0700 /var/lib/denali/agent-beacon-sender
 denali-agent-beacon-sender \
   --state-dir /var/lib/denali/agent-beacon-sender \
   enroll --origin https://denali.transilience.cloud
 ```
+
+The install command is intentionally bound to the immutable Release A source revision and its
+download SHA-256. The `denali-ai-security` name is not published on the public Python Package
+Index in this release; do not shorten the command to a name-only PyPI install or substitute an
+unreviewed branch, tag, fork, archive, or digest. The gated clean-environment acceptance test in
+`tests/test_agent_beacon_distribution.py` installs this exact artifact and verifies the executable,
+distribution version, source revision, and archive hash.
 
 The token is read from a non-echoing prompt and is never placed in argv or persisted. The sender
 generates the Ed25519 private key locally and sends only the public key. Identity, key, checkpoint,
