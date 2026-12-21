@@ -41,6 +41,18 @@ test("machine enrollment, signatures, and upload URLs are not browser API method
   ]) assert.equal(source.includes(forbidden), false, forbidden);
 });
 
+test("Agent Beacon remains outside the browser enrollment contract", () => {
+  assert.ok(source.includes(
+    'export type RuntimeEvidenceEnrollmentSourceContract = Exclude<\n  RuntimeEvidenceSourceContract,\n  "agent_beacon"\n>;',
+  ));
+  assert.ok(source.includes(
+    "source_contract: RuntimeEvidenceEnrollmentSourceContract;",
+  ));
+  assert.ok(source.includes(
+    "source_contract: RuntimeEvidenceEnrollmentSourceContract;\n    expected_cadence_seconds: number;",
+  ));
+});
+
 test("runtime health stays same-origin and uses the active organization session", async () => {
   const requests: Array<{ url: string; init?: RequestInit }> = [];
   globalThis.fetch = async (input, init) => {
