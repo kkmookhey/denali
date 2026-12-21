@@ -125,6 +125,11 @@ separate controlled signed harness must exercise malformed, content-bearing, uns
 cross-tenant negative cases because the reference sender rejects them locally. Until those gates
 pass, the receiver and sender are implemented code only and are not a production source claim.
 
+The repository also carries a development-only fixed negative verifier for signed auth, replay,
+binding, framing, and malformed-Protobuf non-echo behavior. It hard-refuses production targets and
+arbitrary inputs. This closes neither the real Eiger bridge requirement nor the hosted privacy,
+cross-tenant, lifecycle, replacement, capacity, cleanup, and exactly-once matrix.
+
 No handler may accept a tenant UUID, Organization ID, object key, source contract, or sensor epoch
 from OTLP payload attributes or client-controlled routing. No process-local counter, lock, queue,
 or result dictionary may own durable correctness.
