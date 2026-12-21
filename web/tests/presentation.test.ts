@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applicableDetectionEvaluations,
+  detectionEvaluationDisplayState,
+  detectionEvaluationStateLabel,
+  detectionEvaluationSummary,
+  detectionEvaluationSupportsCleanResult,
   inventoryEvidenceSummary,
+  runtimeDetectionConfidenceLabel,
+  runtimeDetectionSearchText,
+  runtimeDetectionScope,
 } from "../src/presentation.ts";
 import type {
   Coverage,
@@ -64,6 +71,85 @@ test("OpenShell rules require OpenShell coverage or a retained detection", () =>
   assert.deepEqual(
     applicableDetectionEvaluations([openshellEvaluation], detections, []),
     [openshellEvaluation],
+  );
+});
+
+test("detection evaluation wording separates rule authority from a clean result", () => {
+  const complete = { ...awsEvaluation, state: "complete" as const };
+  assert.equal(
+    detectionEvaluationSummary(complete),
+    "No retained detections crossed this rule. Required evidence was complete for this rule evaluation.",
+  );
+  assert.equal(detectionEvaluationStateLabel(complete), "Evidence complete");
+  assert.equal(detectionEvaluationSupportsCleanResult(complete), true);
+
+  const partial = {
+    ...awsEvaluation,
+    state: "partial" as const,
+    incomplete_candidates: 2,
+    detail: "2 candidates lacked exact model identity",
+  };
+  assert.match(detectionEvaluationSummary(partial), /2 candidates lacked exact model identity\./);
+  assert.match(detectionEvaluationSummary(partial), /clean result cannot be claimed/);
+  assert.equal(detectionEvaluationStateLabel(partial), "Evidence partial");
+  assert.equal(detectionEvaluationSupportsCleanResult(partial), false);
+
+  assert.match(detectionEvaluationSummary(entraEvaluation), /evidence is missing/);
+  assert.match(detectionEvaluationSummary(entraEvaluation), /clean result cannot be claimed/);
+  assert.equal(detectionEvaluationStateLabel(entraEvaluation), "Evidence missing");
+});
+
+test("complete source coverage with incomplete candidates cannot support a clean result", () => {
+  const evaluation = {
+    ...awsEvaluation,
+    state: "complete" as const,
+    incomplete_candidates: 2,
+    detail: "2 observations lacked an exact model link",
+  };
+  assert.equal(detectionEvaluationSupportsCleanResult(evaluation), false);
+  assert.equal(detectionEvaluationDisplayState(evaluation), "partial");
+  assert.equal(detectionEvaluationStateLabel(evaluation), "Evidence partial");
+  assert.match(detectionEvaluationSummary(evaluation), /Source coverage completed/);
+  assert.match(detectionEvaluationSummary(evaluation), /clean result cannot be claimed/);
+  assert.doesNotMatch(detectionEvaluationSummary(evaluation), /Required evidence was complete/);
+});
+
+test("every incomplete evaluation state keeps the clean-result boundary", () => {
+  for (const state of ["partial", "failed", "not_supported", "unknown"] as const) {
+    const evaluation = { ...awsEvaluation, state, detail: "Source-specific detail" };
+    assert.match(detectionEvaluationSummary(evaluation), /clean result cannot be claimed/);
+  }
+});
+
+test("runtime detection scope exposes exact identity behind repeated display names", () => {
+  const detection = {
+    attributes: {
+      model_natural_key: "aws:bedrock:model:global.anthropic.claude-sonnet-4-6",
+    },
+  } as RuntimeDetection;
+  assert.equal(
+    runtimeDetectionScope(detection),
+    "Model identity · aws:bedrock:model:global.anthropic.claude-sonnet-4-6",
+  );
+  assert.equal(
+    runtimeDetectionSearchText(detection).includes(
+      "model identity · aws:bedrock:model:global.anthropic.claude-sonnet-4-6",
+    ),
+    true,
+  );
+  assert.equal(runtimeDetectionScope({ attributes: {} } as RuntimeDetection), null);
+});
+
+test("runtime detection confidence labels keep model and evidence semantics distinct", () => {
+  assert.equal(
+    runtimeDetectionConfidenceLabel({ attributes: {} } as RuntimeDetection),
+    "rule match confidence",
+  );
+  assert.equal(
+    runtimeDetectionConfidenceLabel({
+      attributes: { classification: "behavioral_candidate" },
+    } as RuntimeDetection),
+    "calibrated candidate confidence",
   );
 });
 

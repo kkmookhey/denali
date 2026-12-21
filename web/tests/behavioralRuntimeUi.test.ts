@@ -51,3 +51,15 @@ test("detections UI labels the reasoner as metadata-only and non-autonomous", ()
   assert.match(app, /MODEL-ASSISTED CANDIDATE/);
   assert.doesNotMatch(app, /automatically contain|confirmed by the model/i);
 });
+
+test("detections UI keeps rule authority, retained detections, and confidence distinct", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /Rules supporting a clean result/);
+  assert.match(app, /Rule authority is separate from detections/);
+  assert.match(app, /detectionEvaluationSummary\(item\)/);
+  assert.match(app, /detectionEvaluationSupportsCleanResult/);
+  assert.match(app, /detectionEvaluationStateLabel\(item\)/);
+  assert.match(app, /runtimeDetectionConfidenceLabel\(item\)/);
+  assert.match(app, /Actor identity not observed/);
+  assert.doesNotMatch(app, /label="Applicable rule coverage"/);
+});
