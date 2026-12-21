@@ -60,6 +60,7 @@ _SUMMARY_KEYS = frozenset(
         "mapped_record_count",
         "redacted_metadata_count",
         "skipped_by_reason",
+        "skipped_provenance",
         "skipped_record_count",
         "source_record_count",
         "unknown_field_count",
@@ -224,11 +225,16 @@ def _validate_manifest_event_summary(
 
     summary = manifest["summary"]
     mappings = [event["mapping"] for event in events]
+    retained_fields = {
+        field
+        for mapping in mappings
+        for field in mapping["known_unmapped_fields"]
+    }
+    skipped_provenance = summary["skipped_provenance"]
     expected_fields = sorted(
         {
-            field
-            for mapping in mappings
-            for field in mapping["known_unmapped_fields"]
+            *retained_fields,
+            *skipped_provenance["known_unmapped_fields"],
         }
     )
     for key in (
@@ -236,7 +242,9 @@ def _validate_manifest_event_summary(
         "redacted_metadata_count",
         "unknown_field_count",
     ):
-        if summary[key] != sum(mapping[key] for mapping in mappings):
+        if summary[key] != (
+            sum(mapping[key] for mapping in mappings) + skipped_provenance[key]
+        ):
             raise AgentBeaconImportError("Agent Beacon projection summary differs from its events")
     if summary["known_unmapped_fields"] != expected_fields:
         raise AgentBeaconImportError("Agent Beacon unmapped summary differs from its events")
@@ -366,6 +374,34 @@ def _validate_manifest(value: dict[str, Any]) -> None:
         or not set(fields).issubset(AGENT_BEACON_KNOWN_UNMAPPED_FIELDS)
     ):
         raise AgentBeaconImportError("Agent Beacon unmapped field summary is invalid")
+    skipped_provenance = summary.get("skipped_provenance")
+    if not isinstance(skipped_provenance, dict) or set(skipped_provenance) != {
+        "content_field_count",
+        "known_unmapped_fields",
+        "redacted_metadata_count",
+        "unknown_field_count",
+    }:
+        raise AgentBeaconImportError("Agent Beacon skipped provenance is invalid")
+    for key in (
+        "content_field_count",
+        "redacted_metadata_count",
+        "unknown_field_count",
+    ):
+        _count(skipped_provenance, key)
+    skipped_fields = skipped_provenance.get("known_unmapped_fields")
+    if (
+        not isinstance(skipped_fields, list)
+        or skipped_fields != sorted(set(skipped_fields))
+        or not set(skipped_fields).issubset(AGENT_BEACON_KNOWN_UNMAPPED_FIELDS)
+    ):
+        raise AgentBeaconImportError("Agent Beacon skipped field provenance is invalid")
+    if summary["skipped_record_count"] == 0 and (
+        skipped_fields
+        or skipped_provenance["content_field_count"]
+        or skipped_provenance["redacted_metadata_count"]
+        or skipped_provenance["unknown_field_count"]
+    ):
+        raise AgentBeaconImportError("Agent Beacon skipped provenance is inconsistent")
 
 
 def _events(raw: bytes) -> tuple[dict[str, Any], ...]:

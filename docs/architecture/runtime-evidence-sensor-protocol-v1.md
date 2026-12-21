@@ -260,7 +260,9 @@ event identity is exact Beacon `vendor=beacon`, `product=endpoint-agent`, schema
 
 Projection occurs on the sender host before the archive enters the spool. The archive contains
 only reviewed metadata, digests, explicit upstream version provenance, known-unmapped field names,
-and bounded unknown/content/redaction counts. It does not contain raw Beacon JSONL, prompts,
+and bounded unknown/content/redaction counts. A signed skipped-record provenance sub-summary keeps
+those field/count contributions visible without retaining unsupported source records. It does not
+contain raw Beacon JSONL, prompts,
 responses, messages, command lines or output, tool arguments or results, file paths or diff
 content, user or host identity, credentials, or arbitrary field names and values. The hosted
 worker independently validates the profile and manifest summaries before publication.

@@ -83,11 +83,15 @@ def prepare_agent_beacon_archive(
     agent_versions: set[str] = set()
     harness_versions: set[str] = set()
     known_unmapped_fields: set[str] = set()
+    skipped_known_unmapped_fields: set[str] = set()
     skipped = {reason: 0 for reason in _SKIP_REASONS}
     source_count = 0
     content_count = 0
     unknown_count = 0
     redacted_metadata_count = 0
+    skipped_content_count = 0
+    skipped_unknown_count = 0
+    skipped_redacted_metadata_count = 0
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(source, flags)
@@ -117,18 +121,26 @@ def prepare_agent_beacon_archive(
                     projection = project_agent_beacon_event(value)
                 except AgentBeaconProfileError as error:
                     raise AgentBeaconSenderError(str(error)) from error
+                known_unmapped_fields.update(projection.known_unmapped_fields)
+                content_count += projection.content_field_count
+                unknown_count += projection.unknown_field_count
+                redacted_metadata_count += projection.redacted_metadata_count
                 if projection.record is None:
                     if projection.skip_reason not in skipped:
                         raise AgentBeaconSenderError(
                             "Agent Beacon projection skip reason is invalid"
                         )
                     skipped[str(projection.skip_reason)] += 1
+                    skipped_known_unmapped_fields.update(
+                        projection.known_unmapped_fields
+                    )
+                    skipped_content_count += projection.content_field_count
+                    skipped_unknown_count += projection.unknown_field_count
+                    skipped_redacted_metadata_count += (
+                        projection.redacted_metadata_count
+                    )
                     continue
                 record = projection.record
-                known_unmapped_fields.update(projection.known_unmapped_fields)
-                content_count += projection.content_field_count
-                unknown_count += projection.unknown_field_count
-                redacted_metadata_count += projection.redacted_metadata_count
                 records.append(record)
                 timestamps.append(_parse_time(record["timestamp"]))
                 endpoint = record.get("endpoint")
@@ -179,6 +191,12 @@ def prepare_agent_beacon_archive(
             "mapped_record_count": len(records),
             "skipped_record_count": skipped_count,
             "skipped_by_reason": skipped,
+            "skipped_provenance": {
+                "known_unmapped_fields": sorted(skipped_known_unmapped_fields),
+                "unknown_field_count": skipped_unknown_count,
+                "content_field_count": skipped_content_count,
+                "redacted_metadata_count": skipped_redacted_metadata_count,
+            },
             "known_unmapped_fields": sorted(known_unmapped_fields),
             "unknown_field_count": unknown_count,
             "content_field_count": content_count,

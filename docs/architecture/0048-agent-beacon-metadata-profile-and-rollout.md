@@ -80,10 +80,15 @@ The deterministic archive contains only `manifest.json` and `events.jsonl`. Its 
 - source, mapped, skipped, content, unknown, and redacted-metadata counts;
 - skipped counts by the closed reasons `repeat`, `unsupported_action`,
   `unsupported_event_kind`, `unsupported_product`, and `unsupported_schema`; and
-- sorted known unmapped fields plus explicit capture completeness and closed loss signals.
+- sorted known unmapped fields plus explicit capture completeness and closed loss signals. The
+  signed summary separates the field/count contribution of skipped records so their redaction,
+  content, unknown, and known-unmapped provenance cannot disappear from coverage merely because
+  the source record itself was not retained.
 
-The worker recomputes the retained summaries and observed version sets from `events.jsonl` and
-rejects a manifest that does not match. The upstream project string and schema `1.0` are the
+The worker recomputes retained-record summaries and observed version sets from `events.jsonl`,
+then verifies that the signed total equals retained projections plus the bounded skipped-record
+provenance sub-summary. It rejects a manifest whose arithmetic or closed shapes do not match. The
+upstream project string and schema `1.0` are the
 compatibility boundary; they are not a claim that every Beacon commit, endpoint-agent release, or
 harness release is accepted. A new schema, product, action family, retained field, or changed
 meaning requires a reviewed profile revision and explicit coverage behavior. `latest` and silent

@@ -29,6 +29,9 @@ MAX_AGENT_BEACON_PROJECTED_LINE_BYTES = 32 * 1024
 
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@+\-]{0,255}$")
 _CREDENTIAL_VALUE_PATTERNS = (
+    # AWS secret access keys have no identifying prefix. Fail closed for their
+    # exact 40-character Base64-like grammar wherever raw metadata is retained.
+    re.compile(r"^[A-Za-z0-9/+=]{40}$"),
     re.compile(r"^(?:AKIA|ASIA)[A-Z0-9]{16}$"),
     re.compile(r"^(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$"),
     re.compile(r"^sk[-_][A-Za-z0-9_-]{16,}$", re.IGNORECASE),
@@ -240,26 +243,38 @@ def project_agent_beacon_event(value: object) -> AgentBeaconProjection:
         value.get("session"), keys={"working_directory"}
     )
     content_count += _nested_content_field_count(value.get("mcp"), keys={"resource"})
+    redacted = _metadata_redaction_count(value)
 
     if value.get("vendor") != AGENT_BEACON_VENDOR or value.get("product") != AGENT_BEACON_PRODUCT:
-        return _skipped(known_unmapped, unknown_count, content_count, "unsupported_product")
+        return _skipped(
+            known_unmapped, unknown_count, content_count, redacted, "unsupported_product"
+        )
     if value.get("schema_version") != AGENT_BEACON_UPSTREAM_SCHEMA_VERSION:
-        return _skipped(known_unmapped, unknown_count, content_count, "unsupported_schema")
+        return _skipped(
+            known_unmapped, unknown_count, content_count, redacted, "unsupported_schema"
+        )
     event = value.get("event")
     if not isinstance(event, dict) or event.get("kind") != "agent_runtime":
-        return _skipped(known_unmapped, unknown_count, content_count, "unsupported_event_kind")
+        return _skipped(
+            known_unmapped,
+            unknown_count,
+            content_count,
+            redacted,
+            "unsupported_event_kind",
+        )
     if event.get("repeat") is True:
-        return _skipped(known_unmapped, unknown_count, content_count, "repeat")
+        return _skipped(known_unmapped, unknown_count, content_count, redacted, "repeat")
     action = event.get("action")
     if (
         not isinstance(action, str)
         or _ACTION.fullmatch(action) is None
         or action.partition(".")[0] not in _SUPPORTED_ACTION_PREFIXES
     ):
-        return _skipped(known_unmapped, unknown_count, content_count, "unsupported_action")
+        return _skipped(
+            known_unmapped, unknown_count, content_count, redacted, "unsupported_action"
+        )
 
     timestamp = _timestamp(value.get("timestamp"))
-    redacted = _metadata_redaction_count(value)
     projected: dict[str, Any] = {
         "vendor": AGENT_BEACON_VENDOR,
         "product": AGENT_BEACON_PRODUCT,
@@ -455,9 +470,9 @@ def is_agent_beacon_safe_token(value: object, *, maximum: int = 256) -> bool:
 
 
 def _skipped(
-    fields: tuple[str, ...], unknown: int, content: int, reason: str
+    fields: tuple[str, ...], unknown: int, content: int, redacted: int, reason: str
 ) -> AgentBeaconProjection:
-    return AgentBeaconProjection(None, fields, unknown, content, 0, reason)
+    return AgentBeaconProjection(None, fields, unknown, content, redacted, reason)
 
 
 def _nested_content_field_count(value: object, *, keys: set[str] | None = None) -> int:
@@ -543,15 +558,24 @@ def _metadata_redaction_count(value: dict[str, Any]) -> int:
     event = block("event", {"action", "category", "fidelity", "id", "kind", "repeat"})
     invalid(event, "id", lambda item: item is None or _valid_identifier(item, 2_048))
     invalid(event, "category", lambda item: item is None or _safe_category(item) is not None)
-    invalid(event, "fidelity", lambda item: item is None or item in _FIDELITIES)
-    if "severity" in value and value["severity"] not in _SEVERITIES:
+    invalid(
+        event,
+        "fidelity",
+        lambda item: item is None
+        or (isinstance(item, str) and item in _FIDELITIES),
+    )
+    if "severity" in value and not (
+        isinstance(value["severity"], str) and value["severity"] in _SEVERITIES
+    ):
         count += 1
     sequence = value.get("sequence")
     if sequence is not None and not (
         type(sequence) is int and 1 <= sequence <= 9_223_372_036_854_775_806
     ):
         count += 1
-    if "origin" in value and value["origin"] not in _ORIGINS:
+    if "origin" in value and not (
+        isinstance(value["origin"], str) and value["origin"] in _ORIGINS
+    ):
         count += 1
     if "model" in value and _token(value["model"]) is None:
         count += 1
@@ -585,7 +609,8 @@ def _metadata_redaction_count(value: dict[str, Any]) -> int:
     invalid(
         harness,
         "collection_method",
-        lambda item: item is None or item in _COLLECTION_METHODS,
+        lambda item: item is None
+        or (isinstance(item, str) and item in _COLLECTION_METHODS),
     )
 
     run = block(
@@ -613,7 +638,12 @@ def _metadata_redaction_count(value: dict[str, Any]) -> int:
     invalid(run, "ephemeral", lambda item: item is None or type(item) is bool)
 
     action = block("action", {"id", "kind", "replay_of"})
-    invalid(action, "kind", lambda item: item is None or item in _ACTION_KINDS)
+    invalid(
+        action,
+        "kind",
+        lambda item: item is None
+        or (isinstance(item, str) and item in _ACTION_KINDS),
+    )
     for key in ("id", "replay_of"):
         invalid(action, key, lambda item: item is None or _valid_identifier(item, 2_048))
 
@@ -642,13 +672,26 @@ def _metadata_redaction_count(value: dict[str, Any]) -> int:
 
     approval = block("approval", {"decision", "reason", "required"})
     invalid(approval, "required", lambda item: item is None or type(item) is bool)
-    invalid(approval, "decision", lambda item: item is None or item in _DECISIONS)
+    invalid(
+        approval,
+        "decision",
+        lambda item: item is None or (isinstance(item, str) and item in _DECISIONS),
+    )
 
     policy = block("policy", {"decision", "enforcement", "id", "name", "reason"})
     invalid(policy, "id", lambda item: item is None or _valid_identifier(item, 2_048))
     invalid(policy, "name", lambda item: item is None or _token(item) is not None)
-    invalid(policy, "decision", lambda item: item is None or item in _DECISIONS)
-    invalid(policy, "enforcement", lambda item: item is None or item in _ENFORCEMENT)
+    invalid(
+        policy,
+        "decision",
+        lambda item: item is None or (isinstance(item, str) and item in _DECISIONS),
+    )
+    invalid(
+        policy,
+        "enforcement",
+        lambda item: item is None
+        or (isinstance(item, str) and item in _ENFORCEMENT),
+    )
 
     command = block("command", {"command", "duration_ms", "exit_code", "output"})
     invalid(
@@ -664,7 +707,12 @@ def _metadata_redaction_count(value: dict[str, Any]) -> int:
     )
 
     file_info = block("file", {"diff", "diff_bytes", "diff_hash", "language", "operation", "path"})
-    invalid(file_info, "operation", lambda item: item is None or item in _FILE_OPERATIONS)
+    invalid(
+        file_info,
+        "operation",
+        lambda item: item is None
+        or (isinstance(item, str) and item in _FILE_OPERATIONS),
+    )
     invalid(
         file_info,
         "language",

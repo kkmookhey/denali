@@ -128,7 +128,11 @@ def _agent_beacon_archive(
     *,
     timestamp: str = "2026-12-19T18:00:01Z",
     canary: str = "CANARY_AGENT_BEACON_CONTENT_MUST_NOT_PERSIST",
+    retained_metadata: str | None = None,
 ) -> tuple[bytes, datetime, datetime]:
+    harness_name = retained_metadata or "claude_code"
+    tool_name = retained_metadata or "crm.lookup"
+    model_name = retained_metadata or "claude-sonnet-4"
     source = tmp_path / "agent-beacon.jsonl"
     source.write_text(
         json.dumps(
@@ -153,15 +157,15 @@ def _agent_beacon_archive(
                 },
                 "user": {"name": canary},
                 "harness": {
-                    "name": "claude_code",
+                    "name": harness_name,
                     "version": "2.1.0",
                     "collection_method": "hook",
                 },
                 "session": {"id": "eiger-private-session", "working_directory": canary},
-                "tool": {"name": "crm.lookup", "arguments": {"secret": canary}},
+                "tool": {"name": tool_name, "arguments": {"secret": canary}},
                 "mcp": {
                     "server": "salesforce",
-                    "tool": "crm.lookup",
+                    "tool": tool_name,
                     "method": {"name": "tools/call"},
                     "resource": {"uri": canary},
                 },
@@ -174,7 +178,7 @@ def _agent_beacon_archive(
                 "raw": {"secret": canary},
                 "gen_ai": {
                     "provider": {"name": "anthropic"},
-                    "request": {"model": "claude-sonnet-4"},
+                    "request": {"model": model_name},
                     "input": {"messages": [{"content": canary}]},
                     "output": {"messages": [{"content": canary}]},
                     "tool": {"call": {"arguments": {"secret": canary}, "result": canary}},
@@ -863,6 +867,34 @@ def test_agent_beacon_projection_reuses_durable_receipts_and_excludes_content(
     assert "CANARY_AGENT_BEACON_CONTENT_MUST_NOT_PERSIST" not in repr(
         repository.activities
     )
+
+
+def test_agent_beacon_aws_secret_shape_never_reaches_durable_evidence(
+    tmp_path: Path,
+) -> None:
+    credential = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    body, started, ended = _agent_beacon_archive(
+        tmp_path, retained_metadata=credential
+    )
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        persisted_bundle = b"".join(archive.read(name) for name in archive.namelist())
+    assert credential.encode() not in persisted_bundle
+
+    repository = MemoryRepository(body, source_contract="agent_beacon")
+    repository.job["source_observed_started_at"] = started
+    repository.job["source_observed_ended_at"] = ended
+
+    assert run_durable_runtime_evidence_job(
+        repository,
+        MemoryObjectStore(body),
+        "job-1",
+    ) == "cleanup-1"
+    assert repository.result["coverage_state"] == "partial"
+    assert credential not in repr(repository.inventory)
+    assert credential not in repr(repository.activities)
+    [activity] = repository.activities[0].activities
+    assert credential not in repr(activity.attributes)
+    assert credential not in repr(activity.entities)
 
 
 @pytest.mark.parametrize("tamper", ["event", "manifest"])
