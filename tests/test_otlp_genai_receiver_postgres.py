@@ -1147,13 +1147,68 @@ def test_otlp_capacity_and_rate_are_serialized_for_concurrent_writers() -> None:
     ]
     assert any(row[0].get("rejection_code") == "capacity_exceeded" for row in concurrent)
 
-    # Fill the remaining minute window with bounded capacity rejections, then
-    # prove the next wire request is counted and rate-limited without creating
-    # a ninth active attempt.
-    for index in range(10, 121):
-        result, created = admit(index)
-        assert created is False
-        assert result["rejection_code"] == "capacity_exceeded"
+    # The capacity-rejected request was still authenticated and charged. Check
+    # the total across windows so this assertion remains valid if the database
+    # clock crosses a minute boundary during the concurrent admission above.
+    with psycopg.connect(DSN) as connection:
+        accounting = connection.execute(
+            """
+            SELECT
+              (SELECT count(*) FROM runtime_otlp_ingress_attempt
+               WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
+                 AND state IN ('projecting', 'staged')),
+              (SELECT COALESCE(sum(otlp_request_count), 0)
+               FROM runtime_sensor_rate_window
+               WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid),
+              (SELECT count(*) FROM runtime_sensor_nonce
+               WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid)
+            """,
+            (
+                tenant_id,
+                identity["sensor_id"],
+                tenant_id,
+                identity["sensor_id"],
+                tenant_id,
+                identity["sensor_id"],
+            ),
+        ).fetchone()
+    assert accounting == (8, 9, 9)
+
+    # Establish the rate-limit precondition directly instead of issuing 111
+    # writes and assuming they all finish in one wall-clock minute. Saturating
+    # both the database's current and next window also makes this deterministic
+    # if the following admission happens exactly at a minute boundary.
+    with psycopg.connect(DSN) as connection:
+        connection.execute(
+            """
+            WITH target_windows AS (
+              SELECT date_bin(
+                       '1 minute', clock_timestamp(),
+                       timestamptz '2000-01-01 00:00:00+00'
+                     ) + window_offset * interval '1 minute' AS window_started_at
+              FROM generate_series(0, 1) AS offsets(window_offset)
+            )
+            INSERT INTO runtime_sensor_rate_window
+              (tenant_id, sensor_id, window_started_at,
+               otlp_request_count, otlp_request_bytes)
+            SELECT %s::uuid, %s::uuid, window_started_at, 120, 120 * 512
+            FROM target_windows
+            ON CONFLICT (tenant_id, sensor_id, window_started_at)
+            DO UPDATE SET
+              otlp_request_count = GREATEST(
+                runtime_sensor_rate_window.otlp_request_count,
+                EXCLUDED.otlp_request_count
+              ),
+              otlp_request_bytes = GREATEST(
+                runtime_sensor_rate_window.otlp_request_bytes,
+                EXCLUDED.otlp_request_bytes
+              ),
+              updated_at = clock_timestamp()
+            """,
+            (tenant_id, identity["sensor_id"]),
+        )
+        connection.commit()
+
     limited, created = admit(121)
     assert created is False
     assert limited["rejection_code"] == "rate_limited"
@@ -1165,9 +1220,9 @@ def test_otlp_capacity_and_rate_are_serialized_for_concurrent_writers() -> None:
               (SELECT count(*) FROM runtime_otlp_ingress_attempt
                WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
                  AND state IN ('projecting', 'staged')),
-              (SELECT otlp_request_count FROM runtime_sensor_rate_window
+              (SELECT count(*) FROM runtime_sensor_rate_window
                WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid
-               ORDER BY window_started_at DESC LIMIT 1),
+                 AND otlp_request_count = 120),
               (SELECT count(*) FROM runtime_sensor_nonce
                WHERE tenant_id = %s::uuid AND sensor_id = %s::uuid),
               (SELECT otlp_rejection_count FROM runtime_sensor
@@ -1184,7 +1239,7 @@ def test_otlp_capacity_and_rate_are_serialized_for_concurrent_writers() -> None:
                 identity["sensor_id"],
             ),
         ).fetchone()
-    assert limits == (8, 120, 120, 1)
+    assert limits == (8, 2, 9, 1)
 
 
 def test_otlp_wire_admission_is_atomic_for_nonce_rate_and_tenant_context() -> None:
