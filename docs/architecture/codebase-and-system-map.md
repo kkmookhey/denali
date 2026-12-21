@@ -193,16 +193,15 @@ with a fresh nonce, and advances its durable checkpoint only after the receiver 
 receipt/job acknowledgement. It is not a generic OTLP exporter and requires a reviewed Eiger
 instrumentation bridge for hosted acceptance.
 
-`src/denali/agent_beacon_profile.py` is the dark MESH-003 Release A metadata boundary for exact
+`src/denali/agent_beacon_profile.py` is the MESH-003 metadata boundary for exact
 Agent Beacon `beacon`/`endpoint-agent` schema `1.0` JSONL. The package-local
 `agent_beacon_sender.py` reads customer-managed Beacon exports, removes content and arbitrary
 fields before transport, and records explicit upstream endpoint-agent/harness versions,
 known-unmapped fields, unknown/content/redaction counts, skipped records, and loss.
 `connectors/agent_beacon.py` validates the projection and maps it into the canonical runtime sensor
-and activity model. Migration 040 and the worker/health readers are forward-compatible with the
-source, but the human enrollment API and browser deliberately do not create an `agent_beacon`
-enrollment in this release. The package and reader code therefore do not make Agent Beacon a
-reachable, deployed, or accepted production source. Activation and rollback are in
+and activity model. Migration 040 and Release A deployed the worker/health readers before Release B
+added `agent_beacon` to the administrator-only enrollment writer and browser. Activation does not
+make Agent Beacon an accepted production source; the isolated hosted matrix and rollback are in
 [ADR 0048](0048-agent-beacon-metadata-profile-and-rollout.md).
 
 ## Connector and importer inventory
@@ -218,7 +217,7 @@ collection run ID, scope key, timestamp, observations, and coverage.
 | Azure | `azure_deployments.py`, `azure_agent_runtime_activity.py` | Container Apps, Function Apps, AKS, deployment identity and control-plane metadata, opt-in identifier-only Foundry agent configuration, plus metadata-only Foundry agent/model/tool spans from Application Insights. |
 | GCP | `gcp_deployments.py`, `gcp_vertex_activity.py` | Cloud Run, Cloud Run functions Gen2, GKE, Vertex model references, Cloud Audit Log runtime metadata. |
 | Microsoft Entra | `entra_ai.py` | Catalog-matched AI enterprise apps, service principals, grants, app roles, sign-ins, and application-management audits. |
-| Runtime imports | `activity_json.py`, `aws_bedrock_activity.py`, `aws_agent_runtime_activity.py`, `azure_agent_runtime_activity.py`, `openshell.py`, `runtime_sensor.py`, `agent_beacon.py` | Provider-neutral Bedrock, Vertex, Workspace Gemini, and Entra activity; provider-native AgentCore and Azure Foundry spans; loss-aware OpenShell OCSF, policy, and prover evidence; metadata-only OCSF process/network sensor bundles; and the dark compatibility reader for metadata-only Agent Beacon harness projections. |
+| Runtime imports | `activity_json.py`, `aws_bedrock_activity.py`, `aws_agent_runtime_activity.py`, `azure_agent_runtime_activity.py`, `openshell.py`, `runtime_sensor.py`, `agent_beacon.py` | Provider-neutral Bedrock, Vertex, Workspace Gemini, and Entra activity; provider-native AgentCore and Azure Foundry spans; loss-aware OpenShell OCSF, policy, and prover evidence; metadata-only OCSF process/network sensor bundles; and the metadata-only Agent Beacon harness projection activated by Release B. |
 | Software supply chain | `syft_json.py`, `grype_json.py` | Component occurrences, scan subject identity, vulnerabilities, fixes, and exact component correlation. |
 | External findings | `ocsf_findings.py` | Scanner-neutral finding import without invented graph identity. |
 | Kubernetes | `kubernetes.py` | Bounded workload identity import shared across EKS, GKE, and AKS. |

@@ -123,10 +123,11 @@ export type CreatedOrganizationUser = {
 };
 
 export type RuntimeEvidenceSourceContract = "agent_beacon" | "openshell" | "otlp_genai" | "runtime_sensor";
-export type RuntimeEvidenceEnrollmentSourceContract = Exclude<
-  RuntimeEvidenceSourceContract,
-  "agent_beacon"
->;
+export type RuntimeEvidenceEnrollmentSourceContract =
+  | "agent_beacon"
+  | "openshell"
+  | "otlp_genai"
+  | "runtime_sensor";
 
 export type RuntimeEvidenceSensor = {
   id: string;

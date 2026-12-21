@@ -41,9 +41,9 @@ test("machine enrollment, signatures, and upload URLs are not browser API method
   ]) assert.equal(source.includes(forbidden), false, forbidden);
 });
 
-test("Agent Beacon remains outside the browser enrollment contract", () => {
+test("Agent Beacon uses the tenant-implicit browser enrollment contract", () => {
   assert.ok(source.includes(
-    'export type RuntimeEvidenceEnrollmentSourceContract = Exclude<\n  RuntimeEvidenceSourceContract,\n  "agent_beacon"\n>;',
+    'export type RuntimeEvidenceEnrollmentSourceContract =\n  | "agent_beacon"\n  | "openshell"\n  | "otlp_genai"\n  | "runtime_sensor";',
   ));
   assert.ok(source.includes(
     "source_contract: RuntimeEvidenceEnrollmentSourceContract;",

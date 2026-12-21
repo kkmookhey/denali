@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "add",
+  "reason": "Activate the separately deployed MESH-003 Agent Beacon compatibility reader through the existing Organization-admin, tenant-implicit runtime-evidence enrollment route and browser. The package-local adapter projects customer-managed Beacon JSONL into the reviewed metadata-only profile before spooling and uses the existing source-bound Ed25519 archive transport, durable receipt, normalization, evaluation, health, lifecycle and cleanup contracts. Activation is not hosted acceptance and adds no provider grant or response authority.",
+  "capabilities": [
+    {
+      "name": "agent_beacon_sensor_enrollment",
+      "kind": "not_externally_exposed",
+      "scopes": []
+    },
+    {
+      "name": "agent_beacon_machine_ingestion",
+      "kind": "not_externally_exposed",
+      "scopes": []
+    }
+  ],
+  "contract_files": [
+    "docs/development/capability-surface.json"
+  ],
+  "documentation_files": [
+    "docs/architecture/runtime-evidence-sensor-protocol-v1.md",
+    "docs/development/agent-beacon-hosted-sender.md"
+  ],
+  "test_files": [
+    "tests/test_agent_beacon_distribution.py",
+    "tests/test_runtime_evidence_api.py"
+  ],
+  "cli": {
+    "impact": "none",
+    "reason": "The package-local denali-agent-beacon-sender is a dedicated sensor adapter, not a shared Transilience CLI operation, typed verb, login scope or generic capability."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "Enrollment stays on the existing same-origin Denali route and machine ingestion stays outside Platform REST and MCP adapters. No generic gateway authorization or MCP schema changes."
+  }
+}

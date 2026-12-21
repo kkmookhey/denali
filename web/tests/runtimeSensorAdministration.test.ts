@@ -68,7 +68,7 @@ const createdOtlp: RuntimeSensorEnrollment = {
   enrollment_token: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 };
 
-const unexpectedAgentBeaconEnrollment: RuntimeSensorEnrollment = {
+const createdAgentBeacon: RuntimeSensorEnrollment = {
   ...created,
   display_name: "Eiger Agent Beacon adapter",
   source_contract: "agent_beacon",
@@ -266,7 +266,7 @@ test("an administrator can enroll the metadata-only OTLP sender without exposing
     const selects = container.querySelectorAll<HTMLSelectElement>(".runtime-enrollment-form select");
     assert.ok(name);
     assert.match(selects[0]?.textContent ?? "", /OTLP GenAI · OpenTelemetry and OpenInference metadata/);
-    assert.equal(selects[0]?.querySelector('option[value="agent_beacon"]'), null);
+    assert.ok(selects[0]?.querySelector('option[value="agent_beacon"]'));
     await inputValue(name, "Eiger OTLP exporter");
     await selectValue(selects[0]!, "otlp_genai");
     assert.match(container.querySelector(".runtime-enrollment-privacy")?.textContent ?? "", /accepts only a closed metadata recipe/i);
@@ -314,14 +314,14 @@ test("an administrator can enroll the metadata-only OTLP sender without exposing
   }
 });
 
-test("Agent Beacon cannot be selected or activated from sender enrollment", async () => {
+test("an administrator can enroll the metadata-only Agent Beacon adapter", async () => {
   const originalHealth = client.runtimeEvidenceHealth;
   const originalCreate = client.createRuntimeSensorEnrollment;
   const requests: Array<Record<string, unknown>> = [];
   client.runtimeEvidenceHealth = async () => emptyHealth;
   client.createRuntimeSensorEnrollment = async (input) => {
     requests.push(input);
-    return unexpectedAgentBeaconEnrollment;
+    return createdAgentBeacon;
   };
 
   try {
@@ -339,9 +339,13 @@ test("Agent Beacon cannot be selected or activated from sender enrollment", asyn
       "runtime_sensor",
       "openshell",
       "otlp_genai",
+      "agent_beacon",
     ]);
-    assert.doesNotMatch(container.textContent ?? "", /Agent Beacon · agent harness metadata/);
-    await inputValue(name, "Eiger runtime sensor");
+    assert.match(container.textContent ?? "", /Agent Beacon · agent harness metadata/);
+    await inputValue(name, "Eiger Agent Beacon adapter");
+    await selectValue(contract, "agent_beacon");
+    assert.match(container.querySelector(".runtime-enrollment-privacy")?.textContent ?? "", /rebuilds customer-managed Agent Beacon JSONL/i);
+    assert.match(container.querySelector(".runtime-enrollment-privacy")?.textContent ?? "", /Raw Beacon records, prompts, responses/i);
 
     const form = container.querySelector<HTMLFormElement>(".runtime-enrollment-form");
     assert.ok(form);
@@ -351,14 +355,27 @@ test("Agent Beacon cannot be selected or activated from sender enrollment", asyn
     });
 
     assert.deepEqual(requests, [{
-      display_name: "Eiger runtime sensor",
-      source_contract: "runtime_sensor",
+      display_name: "Eiger Agent Beacon adapter",
+      source_contract: "agent_beacon",
       expected_cadence_seconds: 60,
       workload_asset_id: null,
     }]);
-    assert.match(container.querySelector("[role='alert']")?.textContent ?? "", /Agent Beacon enrollment and installation are not available yet/);
-    assert.equal(container.querySelector("[data-sensitive='true']"), null);
-    assert.doesNotMatch(container.textContent ?? "", /denali-agent-beacon-sender|denali-ai-security\[sensor\]/);
+    const commands = [
+      ...container.querySelectorAll(".runtime-enrollment-result code:not([data-sensitive])"),
+    ].map((item) => item.textContent ?? "");
+    assert.ok(commands.includes("python -m pip install 'denali-ai-security[sensor] @ https://github.com/transilienceai/denali/archive/b7643ca3a4095823c9a1d9714a71dcf5657e3e1d.zip#sha256=21db08eea8b39428e41d4f4bc86756c34d37c307b92107cf2f6173e5429ef227'"));
+    assert.match(container.textContent ?? "", /immutable GitHub revision and SHA-256/);
+    assert.match(container.textContent ?? "", /Do not shorten it to the unclaimed PyPI project name/);
+    assert.ok(commands.includes("install -d -m 0700 /var/lib/denali/agent-beacon-sender"));
+    const sender = commands.find((item) => item.startsWith("denali-agent-beacon-sender ")) ?? "";
+    assert.match(sender, /denali-agent-beacon-sender --state-dir \/var\/lib\/denali\/agent-beacon-sender enroll/);
+    const project = readFileSync(new URL("../../pyproject.toml", import.meta.url), "utf8");
+    assert.match(project, /denali-agent-beacon-sender\s*=\s*"denali\.agent_beacon_sender:main"/);
+    assert.ok(commands.every((command) => !command.includes(createdAgentBeacon.enrollment_token)));
+    assert.equal(container.querySelector("[data-sensitive='true']")?.textContent, createdAgentBeacon.enrollment_token);
+
+    await act(async () => button("Close").click());
+    assert.doesNotMatch(container.textContent ?? "", new RegExp(createdAgentBeacon.enrollment_token));
   } finally {
     await act(async () => root.unmount());
     container.remove();

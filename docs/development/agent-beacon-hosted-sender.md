@@ -1,32 +1,30 @@
 # Hosted Agent Beacon metadata sender
 
-Status: MESH-003 Release A compatibility implementation. The package-local sender is present for
-review, but Denali does not create Agent Beacon enrollments in this release. Do not operate it
-against a hosted environment until the separate Release B activation is reviewed, merged,
-protected-deployed, and announced. Automated verification is not hosted acceptance.
+Status: MESH-003 Release B activation. An Organization administrator can create the source-bound
+one-time enrollment after this revision is protected-deployed. Operate it only on an isolated,
+customer-controlled adapter host. Automated verification and activation are not hosted acceptance.
 
 The `denali-agent-beacon-sender` command projects customer-managed Agent Beacon JSONL into
 Denali's closed metadata-only profile. Beacon remains the collector. Denali does not install,
 replace, fork, or duplicate Beacon's harness integrations.
 
-## Dark-release boundary
+## Hosted activation boundary
 
 ```text
 customer-managed Beacon JSONL
   -> strict local metadata projection
   -> deterministic manifest.json + events.jsonl archive
   -> package-local owner-only spool and signed archive transport
-  -X- no server-created agent_beacon enrollment in Release A
+  -> administrator-created, source-bound one-time enrollment
 ```
 
-Release A keeps the profile, archive reader, worker, persistence constraints, health projection,
-and package entrypoint compatible while the product writer is closed. The human enrollment API
-rejects `agent_beacon`, and the browser does not offer it. An operator therefore cannot obtain the
-source-bound one-time token needed to create a valid Agent Beacon sensor identity. Do not reuse a
-token or state directory issued for `openshell`, `runtime_sensor`, or `otlp_genai`; the sender and
-server both reject a different source contract.
+Release A deployed the profile, archive reader, worker, persistence constraints, health projection,
+and package entrypoint before activation. Release B adds `agent_beacon` to the existing admin-only,
+tenant-implicit enrollment route and browser. Do not reuse a token or state directory issued for
+`openshell`, `runtime_sensor`, or `otlp_genai`; the sender and server both reject a different source
+contract.
 
-The future active path remains the existing hosted topology:
+The active path uses the existing hosted topology:
 
 ```text
 Beacon export on the operator-owned host
@@ -61,8 +59,9 @@ is exact:
 The archive manifest records the observed endpoint-agent and harness versions, accepted schema,
 source/mapped/skipped counts, closed skip reasons, known unmapped field names, unknown-field count,
 removed-content count, redacted-metadata count, capture interval, completeness, and closed loss
-signals. The hosted worker recomputes these claims from the projected events. Version strings are
-provenance, not permission to accept an unreviewed schema or field.
+signals. The hosted worker recomputes retained-record claims from projected events and verifies the
+signed total as retained plus the bounded skipped-record provenance sub-summary. Version strings
+are provenance, not permission to accept an unreviewed schema or field.
 
 ## Metadata-only projection
 
@@ -85,21 +84,26 @@ inferred fidelity make coverage partial. Expected content exclusion remains coun
 turning the metadata-only source into a content-coverage claim. If every source record is
 unsupported, projection fails instead of reporting an empty complete capture.
 
-## Release B operating sequence
+## Operating sequence
 
-The following sequence is documentation for the separately gated activation release. It is not
-an instruction to create or operate a hosted source during Release A.
-
-After Release B exposes `agent_beacon` enrollment, an Organization administrator creates the
-one-time enrollment in Denali. On the isolated adapter host, as its dedicated service account:
+An Organization administrator creates the one-time `agent_beacon` enrollment in Denali. On the
+isolated adapter host, as its dedicated service account:
 
 ```bash
-python -m pip install 'denali-ai-security[sensor]'
+python -m pip install \
+  'denali-ai-security[sensor] @ https://github.com/transilienceai/denali/archive/b7643ca3a4095823c9a1d9714a71dcf5657e3e1d.zip#sha256=21db08eea8b39428e41d4f4bc86756c34d37c307b92107cf2f6173e5429ef227'
 install -d -m 0700 /var/lib/denali/agent-beacon-sender
 denali-agent-beacon-sender \
   --state-dir /var/lib/denali/agent-beacon-sender \
   enroll --origin https://denali.transilience.cloud
 ```
+
+The install command is intentionally bound to the immutable Release A source revision and its
+download SHA-256. The `denali-ai-security` name is not published on the public Python Package
+Index in this release; do not shorten the command to a name-only PyPI install or substitute an
+unreviewed branch, tag, fork, archive, or digest. The gated clean-environment acceptance test in
+`tests/test_agent_beacon_distribution.py` installs this exact artifact and verifies the executable,
+distribution version, source revision, and archive hash.
 
 The token is read from a non-echoing prompt and is never placed in argv or persisted. The sender
 generates the Ed25519 private key locally and sends only the public key. Identity, key, checkpoint,
@@ -160,11 +164,11 @@ state is invalid. Deleting the checkpoint or archive is not a supported way to c
 
 ## Activation, acceptance, and rollback
 
-Release B must activate the administrator-only enrollment writer and browser option in the same
-reviewed change, then deploy the exact merged revision through the protected workflow. The source
+Release B activates the administrator-only enrollment writer and browser option in the same
+reviewed change, then deploys the exact merged revision through the protected workflow. The source
 is accepted only after the positive and negative hosted matrix in ADR 0048 passes against an
 isolated Eiger source. A package entrypoint, successful local projection, durable unit test,
-healthy badge, preview, or one uploaded archive is not acceptance.
+healthy badge, preview, activation deploy, or one uploaded archive is not acceptance.
 
 To roll back an activated source, first close and hide new enrollment, disable or revoke existing
 Agent Beacon sensors, stop senders, let accepted jobs and object cleanup converge, and verify

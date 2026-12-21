@@ -2,10 +2,10 @@
 
 ## Status
 
-Proposed implementation boundary for MESH-003. Release A compatibility is implemented in this
-revision, but the revision is not yet reviewed, merged, protected-deployed, activated, or hosted
-accepted. Release A cannot create an Agent Beacon enrollment through the human API or browser.
-Release B activation and hosted acceptance require a separate reviewed change.
+Accepted design boundary for MESH-003. Release A compatibility and migration 040 were deployed to
+production at `b7643ca3a4095823c9a1d9714a71dcf5657e3e1d`. Release B adds the separately reviewed
+administrator enrollment writer and browser operating guidance. Activation, even after protected
+deployment, is not hosted acceptance; the isolated Eiger positive/negative matrix remains required.
 
 ## Context
 
@@ -127,8 +127,8 @@ rows exist. Migration 040 is never reversed or edited.
 
 ### Release B: activation and acceptance
 
-A separate release may activate MESH-003 only after Release A has been reviewed, merged, migrated,
-and rolled through the hosted fleet. Release B must:
+Release B activates MESH-003 after Release A was reviewed, merged, migrated, and rolled through the
+hosted fleet. It:
 
 - add `agent_beacon` to the administrator-only enrollment request contract and browser selection;
 - expose the source-specific installation and one-time enrollment guidance only after the writer
@@ -138,8 +138,8 @@ and rolled through the hosted fleet. Release B must:
   disable, rotation, delete, retention, and cleanup contracts without accepting a tenant selector;
 - prove that the package-local adapter consumes customer-managed Beacon JSONL and does not install,
   fork, or duplicate Beacon collectors; and
-- complete hosted positive and negative acceptance before Agent Beacon is described as a
-  production source.
+- keeps hosted positive and negative acceptance as a separate gate before Agent Beacon is
+  described as an accepted production source.
 
 Activation acceptance requires an isolated Eiger source and a separately controlled signed
 negative harness. Evidence must cover valid enrollment and key lifecycle; invalid, expired,
@@ -186,6 +186,7 @@ normalization, health compatibility, migration clean install and upgrade, and ab
 browser enrollment activation. The Platform declaration remains `no_external_change` because the
 shared CLI/MCP surface and supported external capability set do not change.
 
-These checks are review evidence only. Release B and the hosted acceptance record remain required
-before MESH-003 can become `deployed` or `accepted` or Agent Beacon can be called a production
-source.
+Release B additionally requires admin/member authorization, server-resolved tenant/environment,
+browser contract, one-time-token clearing, sender command, privacy wording, lifecycle, and rollback
+tests. These checks are review evidence only. Protected deployment may move MESH-003 to `deployed`;
+the hosted acceptance record remains required before it can become `accepted`.
