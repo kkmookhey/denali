@@ -257,7 +257,7 @@ Current delivery ledger:
 | ID | State | Evidence and remaining gate |
 | --- | --- | --- |
 | MESH-001 | `deployed` | PR 181; production SHA `91d5e142876dc00252de4d1f7fc4f3bb7cbe3f37`; profile only, not a hosted source |
-| MESH-002 | `deployed` | PR 183; protected production deployment of merge SHA `b957d9685ed00a597033a88fd969dcba50b03c9f`. The receiver and package-local sender are deployed. A fixed development-only signed negative verifier now covers an auth/replay/framing/malformed-input subset, but a real isolated Eiger instrumentation bridge and the complete hosted positive/negative acceptance matrix remain required. OTLP is not an accepted production source. |
+| MESH-002 | `deployed` | PR 183; protected production deployment of merge SHA `b957d9685ed00a597033a88fd969dcba50b03c9f`. The receiver and package-local sender are deployed. [PR 192](https://github.com/transilienceai/denali/pull/192) adds a fixed development-only signed negative-verifier subset but remains under review and is not deployed in this snapshot. A real isolated Eiger instrumentation bridge and the complete hosted positive/negative acceptance matrix remain required. OTLP is not an accepted production source. |
 | MESH-003 | `deployed` | Release A and migration 040 were deployed at `b7643ca3a4095823c9a1d9714a71dcf5657e3e1d`; Release B from PR 185 is protected-deployed in production revision `bfa70721d8f521b114c94e8d5a9c148d7de5d902`. The [activation record](agent-beacon-activation-deployment-2026-12-21.md) does not claim acceptance; the hosted positive/negative Eiger matrix remains required. |
 
 Tetragon is the first reference sensor. Falco follows only when a customer profile or coverage gap

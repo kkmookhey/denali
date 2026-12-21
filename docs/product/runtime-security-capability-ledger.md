@@ -50,7 +50,7 @@ exactly-once effects, coverage degradation, and exact-or-explicitly-unresolved c
 | ID | State | Evidence | Remaining gate |
 | --- | --- | --- | --- |
 | MESH-001 metadata-only OTLP profile | `deployed` | [PR 181](https://github.com/transilienceai/denali/pull/181), merge `91d5e14` | Profile only; no live source claim |
-| MESH-002 OTLP GenAI receiver | `deployed` | [PR 182](https://github.com/transilienceai/denali/pull/182) and [PR 183](https://github.com/transilienceai/denali/pull/183), production merge `b957d96`; fixed development negative-verifier implementation | Real isolated Eiger instrumentation plus the complete hosted signed-negative matrix; the development subset is not acceptance |
+| MESH-002 OTLP GenAI receiver | `deployed` | [PR 182](https://github.com/transilienceai/denali/pull/182) and [PR 183](https://github.com/transilienceai/denali/pull/183), production merge `b957d96`; [PR 192](https://github.com/transilienceai/denali/pull/192) development negative verifier is under review and not deployed in this snapshot | Real isolated Eiger instrumentation plus the complete hosted signed-negative matrix; the development subset is not acceptance |
 | MESH-003 Agent Beacon adapter | `deployed` | [PR 184](https://github.com/transilienceai/denali/pull/184), [PR 185](https://github.com/transilienceai/denali/pull/185), and the [activation deployment record](agent-beacon-activation-deployment-2026-12-21.md); included in production `19fc10b` | Full ADR 0048 isolated Eiger positive/negative matrix; no source is called accepted yet |
 | MESH-004 Tetragon mapping/reference deployment | `planned` | [ADR 0043](../architecture/0043-runtime-sensors-and-governed-skills.md) names the sensor boundary | Implement after the hosted evidence path has an acceptance record; do not build a kernel driver |
 | MESH-005 exact workload binding | `planned` | Existing exact/inferred/unresolved evidence model | Requires MESH-004 and one supported Eiger workload identity |
@@ -65,6 +65,7 @@ Open work is not silently treated as shipped:
 
 | PR | Disposition |
 | --- | --- |
+| [192](https://github.com/transilienceai/denali/pull/192) bounded OTLP negative verifier | Development-only signed subset under review; not deployed and makes no hosted-acceptance claim |
 | [145](https://github.com/transilienceai/denali/pull/145) local sales demo ignore | Non-product local-artifact hygiene; no runtime capability claim |
 | [89](https://github.com/transilienceai/denali/pull/89) GitHub remediation contract | Design proposal only; ordered behind the converged response-control phase |
 | [66](https://github.com/transilienceai/denali/pull/66) final P0 external gates | Operator evidence remains relevant; the stale branch is not proof that those gates passed |
