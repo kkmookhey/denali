@@ -125,7 +125,7 @@ after(async () => {
   }
 });
 
-function Harness({ initialConnections = [], initialQuery = { new: "1", provider: "github" }, canWrite = true, temporaryReadOnly = false, onChangedOverride }: { initialConnections?: Connection[]; initialQuery?: Record<string, string>; canWrite?: boolean; temporaryReadOnly?: boolean; onChangedOverride?: () => Promise<void> }) {
+function Harness({ initialConnections = [], initialQuery = { new: "1", provider: "github" }, canWrite = true, temporaryReadOnly = false, onChangedOverride, onShowCreateOverride }: { initialConnections?: Connection[]; initialQuery?: Record<string, string>; canWrite?: boolean; temporaryReadOnly?: boolean; onChangedOverride?: () => Promise<void>; onShowCreateOverride?: (visible: boolean) => void }) {
   const [rows, setRows] = useState(initialConnections);
   const [query, setQuery] = useState(initialQuery);
   const update = (values: Record<string, string | null | undefined>) => setQuery((previous) => {
@@ -140,7 +140,7 @@ function Harness({ initialConnections = [], initialQuery = { new: "1", provider:
     connections: rows, selectedId: query.connection, showCreate: query.new === "1" || Boolean(query.onboarding), canWrite, temporaryReadOnly,
     navigation: { values: query, set: (key, value, defaultValue = "") => update({ [key]: value === defaultValue ? null : value }), clear: (keys) => update(Object.fromEntries(keys.map((key) => [key, null]))), update },
     onSelect: (id) => setQuery(id ? { connection: id } : {}),
-    onShowCreate: (visible) => update({ new: visible ? "1" : null, manage: null, onboarding: null }),
+    onShowCreate: (visible) => { onShowCreateOverride?.(visible); update({ new: visible ? "1" : null, manage: null, onboarding: null }); },
     onChanged: async () => { await onChangedOverride?.(); setRows([...initialConnections.filter((row) => row.id !== nextAttachment.id), nextAttachment]); }, onOperationAccepted: (id, kind) => { acceptedOperations.push({ id, kind }); },
     entraSetupReturn: null, githubSetupReturn: null, azureReposSetupReturn: null,
   });
@@ -439,6 +439,19 @@ test("closing native setup during its refresh does not select the completed plan
   assert.equal(document.activeElement,button("Add connection"));
 });
 
+test("successful native creation selects the plan with one atomic navigation transition", async () => {
+  pageApi.connectionCatalog = async () => ({ ...catalog, items: [{ ...catalog.items.find((item) => item.provider === "aws")!, onboarding_path: "native", shared_enabled: false }] });
+  const created = { ...detailFixture("aws", false), id: "created-native", display_name: "Created native plan" };
+  nextAttachment = created;
+  pageApi.createConnection = async () => created;
+  let showCreateMutations = 0;
+  await mount({ initialQuery: { new: "1", provider: "aws" }, onShowCreateOverride: () => { showCreateMutations += 1; } });
+  await act(async () => { container.querySelector<HTMLFormElement>("form.connection-create")!.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true })); });
+  assert.equal(showCreateMutations, 0, "Selection must clear the wizard in the same query transition instead of applying a stale second mutation");
+  assert.equal(container.querySelector('[aria-label="Connect an evidence source"]'), null);
+  assert.match(container.querySelector(".connection-detail-head")?.textContent ?? "", /Created native plan/);
+});
+
 test("a new provider does not mislabel an abandoned native request as its own creation", async () => {
   pageApi.connectionCatalog = async () => ({...catalog,items:catalog.items.map((item)=>({...item,onboarding_path:"native" as const,shared_enabled:false}))});
   let finish!: (value: Connection) => void;
@@ -581,8 +594,8 @@ test("Azure Repos blocks competing submissions while collecting and restores the
   assert.match(container.textContent ?? "", /Unable to queue collection/);
 });
 
-function previouslyValidated(provider: Connection["provider"]) {
-  const row = detailFixture(provider, false);
+function previouslyValidated(provider: Connection["provider"], shared = false) {
+  const row = detailFixture(provider, shared);
   row.last_validation = {
     started_at: row.created_at, completed_at: row.updated_at, health_state: "healthy", credential_state: "passed",
     account_id_observed: null, results: [], summary: "Previous validation passed",
@@ -599,15 +612,89 @@ function timelineState() {
   return timeline.slice(-3).map((step) => step.className);
 }
 
-for (const provider of ["aws", "azure", "gcp", "entra", "google_workspace", "github", "azure_repos"] as const) {
-  test(`${provider} restored validation keeps the previous result but removes stale completion markers`, async () => {
-    const row = previouslyValidated(provider);
+for (const shared of [true, false]) for (const provider of ["aws", "azure", "gcp", "entra", "google_workspace", "github", "azure_repos"] as const) {
+  test(`${shared ? "shared" : "native"} ${provider} restored validation presents the previous result only as historical evidence`, async () => {
+    const row = previouslyValidated(provider, shared);
     row.validation_state = "running";
     await mount({ initialConnections: [row], initialQuery: { connection: row.id } });
-    assert.deepEqual(timelineState(), ["complete", "current", "pending"]);
-    assert.match(container.textContent ?? "", /Previous validation passed/);
+    if (!shared) assert.deepEqual(timelineState(), ["complete", "current", "pending"]);
+    const active = container.querySelector<HTMLElement>(".connection-validation-active")!;
+    assert.ok(active);
+    assert.equal(container.querySelectorAll('[aria-label="Current connection validation status"]').length, 1);
+    const directValidationSections = [...container.querySelectorAll<HTMLElement>(".connection-detail > .connection-section")]
+      .filter((section) => section.querySelector(":scope > h4")?.textContent === "Validation coverage");
+    assert.deepEqual(directValidationSections, [active], "Only the current validation container may be mounted at the detail level");
+    assert.match(active.querySelector('[role="status"]')?.textContent ?? "", /Current validation in progress.*historical evidence, not proof of current access/);
+    const history = active.querySelector<HTMLDetailsElement>(".connection-validation-history")!;
+    assert.ok(history);
+    assert.equal(history.open, false);
+    assert.match(history.querySelector("summary")?.textContent ?? "", /Previous validation result.*historical, not current proof/);
+    assert.match(history.textContent ?? "", /Previous validation passed/);
   });
 }
+
+test("AWS revalidation keeps Region discovery and exclusions inside the collapsed historical result", async () => {
+  const row = previouslyValidated("aws");
+  row.validation_state = "running";
+  row.last_validation!.results = [
+    { scope: "aws.account", plane: "aws_region_discovery", label: "AWS Region discovery", region: "global", state: "passed", detail: "Enabled Regions discovered", coverage_mode: "selected", discovered_regions: ["us-east-1", "us-west-2"], excluded_enabled_regions: ["us-west-2"] },
+    { scope: "aws.bedrock_agents", plane: "bedrock_agents", label: "Bedrock agents", region: "us-east-1", state: "passed", detail: "Read access verified" },
+  ];
+  await mount({ initialConnections: [row], initialQuery: { connection: row.id } });
+  const history = container.querySelector<HTMLElement>(".connection-validation-history")!;
+  assert.ok(history.querySelector(".region-discovery"));
+  assert.match(history.querySelector(".excluded-regions")?.textContent ?? "", /Outside declared scope: us-west-2/);
+  assert.equal(container.querySelector(".connection-detail > .region-discovery"), null);
+});
+
+test("GitHub revalidation keeps repository rollups and exact-plane evidence inside the collapsed historical result", async () => {
+  const row = previouslyValidated("github");
+  row.validation_state = "running";
+  row.last_validation!.results = repositories.slice(0, 2).flatMap((repository, repositoryIndex) => ["repository_metadata", "repository_contents", "repository_actions"].map((plane, planeIndex) => ({
+    scope: `github.${plane}`,
+    plane,
+    label: `Repository ${plane.replace("repository_", "")}`,
+    region: "global",
+    repository_id: repository.id,
+    repository_full_name: repository.full_name,
+    state: repositoryIndex === 0 && planeIndex === 1 ? "failed" as const : "passed" as const,
+    detail: repositoryIndex === 0 && planeIndex === 1 ? "Fixture denied" : "Fixture passed",
+  })));
+  await mount({ initialConnections: [row], initialQuery: { connection: row.id } });
+  const history = container.querySelector<HTMLElement>(".connection-validation-history")!;
+  assert.ok(history.querySelector(".github-validation-overview"));
+  assert.ok(history.querySelector(".github-repository-validations"));
+  assert.match(history.textContent ?? "", new RegExp(repositories[0]!.full_name));
+  assert.equal(container.querySelector(".connection-detail > .github-validation-overview"), null);
+});
+
+for (const provider of ["aws", "azure", "gcp", "entra", "google_workspace", "github", "azure_repos"] as const) {
+  test(`${provider} revalidation removes the earlier pass from current proof before the first poll`, async () => {
+    const row = previouslyValidated(provider);
+    let rejectRequest!: (reason: Error) => void;
+    pageApi.validateConnection = () => new Promise((_resolve, reject) => { rejectRequest = reject; });
+    await mount({ initialConnections: [row], initialQuery: { connection: row.id } });
+    await click(button("Validate again"));
+    const active = container.querySelector<HTMLElement>(".connection-validation-active")!;
+    assert.ok(active);
+    assert.match(active.querySelector('[role="status"]')?.textContent ?? "", /Current validation in progress/);
+    assert.equal(active.querySelector<HTMLDetailsElement>(".connection-validation-history")!.open, false);
+    if (provider === "aws") {
+      assert.ok(button("Verifying AWS access…").matches(":disabled"));
+      assert.doesNotMatch(container.textContent ?? "", /Waiting for AWS role|CloudFormation may need several minutes/);
+    }
+    await act(async () => rejectRequest(new Error("Unable to queue validation")));
+  });
+}
+
+test("AWS parallel onboarding preserves existing stacks and requires an exact operator identity policy boundary", async () => {
+  const row = detailFixture("aws", false);
+  await mount({ initialConnections: [row], initialQuery: { connection: row.id } });
+  assert.doesNotMatch(container.textContent ?? "", /delete that stack|wait for its role to be removed/i);
+  assert.match(container.textContent ?? "", /Do not delete or replace an existing Denali stack/);
+  assert.match(container.textContent ?? "", /separate stack.*unique reader-role name.*operator principal.*identity policy.*sts:AssumeRole.*exact new role ARN/s);
+  assert.doesNotMatch(container.textContent ?? "", /operator trust policy/i);
+});
 
 test("AWS waits for role deployment before marking validation as current", async () => {
   const row = detailFixture("aws", false);
@@ -615,7 +702,22 @@ test("AWS waits for role deployment before marking validation as current", async
   row.validation_state = "running";
   await mount({ initialConnections: [row], initialQuery: { connection: row.id } });
   assert.deepEqual(timelineState(), ["current", "pending", "pending"]);
+  assert.ok(button("Waiting for AWS role…").matches(":disabled"));
+  assert.match(container.textContent ?? "", /CloudFormation may need several minutes/);
 });
+
+for (const priorState of ["passed", "failed"] as const) {
+  test(`a durable AWS revalidation with a prior ${priorState} result is not presented as CloudFormation onboarding`, async () => {
+    const row = previouslyValidated("aws");
+    row.last_validation!.credential_state = priorState;
+    row.last_validation!.health_state = priorState === "passed" ? "healthy" : "unhealthy";
+    row.last_validation!.summary = `Previous validation ${priorState}`;
+    row.validation_state = "running";
+    await mount({ initialConnections: [row], initialQuery: { connection: row.id } });
+    assert.ok(button("Verifying AWS access…").matches(":disabled"));
+    assert.doesNotMatch(container.textContent ?? "", /Waiting for AWS role|CloudFormation may need several minutes|retries role assumption every 10 seconds/);
+  });
+}
 
 test("the selected connection journey reflects a pending revalidation before the first poll", async () => {
   const row = previouslyValidated("azure_repos");

@@ -2,10 +2,10 @@
 
 Evidence snapshot: 2026-12-21
 
-Production evidence snapshot revision: `297114f13bc60d95d6481dad78bdc9eccc2c172c`
+Production evidence snapshot revision: `5b0fe370714aa012a1a484d2e2e0ee510ee26305`
 
 Protected production workflow:
-[run 50760175312](https://github.com/transilienceai/denali/actions/runs/50760175312)
+[run 50764707592](https://github.com/transilienceai/denali/actions/runs/50764707592)
 
 This is the claim boundary for the runtime-security roadmap. `Deployed` means the exact merged
 implementation reached the protected production environment. It does not mean that the capability
@@ -23,7 +23,7 @@ summary when a conflict exists.
 | P0-005 Eiger detect-to-investigate acceptance | `blocked` | [Dated blocker record](eiger-hosted-acceptance-blocker-2026-12-21.md) | Security-validation owner needs an authenticated isolated Eiger Organization/enrollment and dated evidence; Anna, customer systems, HubSpot, Microsoft Graph, and production provider connections remain prohibited targets; review 2026-12-22 UTC |
 | P0-006 architecture truth sync | `deployed` | [PR 165](https://github.com/transilienceai/denali/pull/165), merge `059007c` | Continue append-only corrections when later release records change |
 | P0-007 external operations gates | `blocked` | [P0 closeout](p0-closeout-2026-09-17.md) | SRE owner must provide Neon backup/alert/restore, Vercel monitoring, remaining Clerk matrix, and incomplete provider lifecycle/retirement evidence; review 2026-12-22 UTC |
-| P0-008 product runtime coverage | `deployed` | [PR 176](https://github.com/transilienceai/denali/pull/176), [PR 177](https://github.com/transilienceai/denali/pull/177), and evidence-authority correction [PR 188](https://github.com/transilienceai/denali/pull/188); production `297114f` | Dated hosted source acceptance; source health remains separate from rule applicability and detections |
+| P0-008 product runtime coverage | `deployed` | [PR 176](https://github.com/transilienceai/denali/pull/176), [PR 177](https://github.com/transilienceai/denali/pull/177), and evidence-authority correction [PR 188](https://github.com/transilienceai/denali/pull/188); production `5b0fe37` | Dated hosted source acceptance; source health remains separate from rule applicability and detections |
 
 Phase 0 is not accepted while P0-005 and P0-007 are blocked.
 
@@ -65,9 +65,8 @@ Open work is not silently treated as shipped:
 
 | PR | Disposition |
 | --- | --- |
-| [189](https://github.com/transilienceai/denali/pull/189) tenant evidence integrity | Focused current-main successor to PR 127's integrity work; migration 041 and defensive reads are under review and not deployed; retention is intentionally excluded |
+| [190](https://github.com/transilienceai/denali/pull/190) connector validation truth | Focused current-main replacement for PR 121; all native/shared providers separate an active validation from collapsed historical evidence, creation navigation is atomic, and AWS guidance preserves existing stacks; under review and not deployed |
 | [145](https://github.com/transilienceai/denali/pull/145) local sales demo ignore | Non-product local-artifact hygiene; no runtime capability claim |
-| [121](https://github.com/transilienceai/denali/pull/121) connector retry safety | Reconcile against the substantially changed connection UI; do not merge the stale branch directly |
 | [89](https://github.com/transilienceai/denali/pull/89) GitHub remediation contract | Design proposal only; ordered behind the converged response-control phase |
 | [66](https://github.com/transilienceai/denali/pull/66) final P0 external gates | Operator evidence remains relevant; the stale branch is not proof that those gates passed |
 
@@ -75,10 +74,14 @@ PR 151 was closed without merge on 2026-12-21 and explicitly superseded by PR 18
 branch must not be reopened or merged after the replacement review.
 
 PR 127 was closed without merge on 2026-12-21. Its integrity intent is reimplemented by focused
-PR 189 from current main; its stale migration number, obsolete schema inventory, and incomplete
-retention framing must not be reused. PR 92 was also closed without merge as already superseded by
+PR 189 from current main and deployed at production revision `5b0fe37`; its stale migration number,
+obsolete schema inventory, and incomplete retention framing must not be reused. PR 92 was also
+closed without merge as already superseded by
 PRs 95 and 97; the remaining connection-job recovery and publication-fencing gaps require new,
 focused work from current main.
+
+PR 121 was closed without merge on 2026-12-21 and explicitly superseded by focused PR 190 from
+current main. Its older implementation must not be reopened or merged after the replacement review.
 
 ## Next review order
 

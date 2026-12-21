@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Correct existing connector UI truth semantics during durable validation reruns, remove a duplicate post-create navigation mutation, and replace destructive AWS replacement guidance with a separate-stack and exact-role-trust boundary. No HTTP route, response schema, named capability, provider execution, CLI, gateway, persistence, retention, or evidence-policy contract changes.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "No command, option, output schema, or local workflow changes."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No Platform adapter, MCP schema, receiver, sender, or public API change."
+  }
+}
