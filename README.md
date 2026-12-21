@@ -189,12 +189,12 @@ The OTLP sender is a closed metadata-recipe utility rather than a generic export
 installation, queue, loss, and hosted-acceptance boundaries are documented in the
 [hosted OTLP GenAI sender runbook](docs/development/otlp-genai-hosted-sender.md).
 
-The Agent Beacon entrypoint is a dark MESH-003 compatibility artifact in this revision. It
-projects customer-managed Beacon JSONL into `denali.agent_beacon.metadata.v1`; Beacon remains the
-collector. The human enrollment API and browser do not offer `agent_beacon`, so the sender cannot
-be enrolled or operated as a hosted source until a separate reviewed activation release. Its
-profile, upstream-version and unmapped-field provenance, privacy boundary, future operating
-sequence, and rollback gate are documented in the
+The Agent Beacon entrypoint is the MESH-003 package-local adapter. It projects customer-managed
+Beacon JSONL into `denali.agent_beacon.metadata.v1`; Beacon remains the collector. An Organization
+administrator can create a one-time `agent_beacon` enrollment from Sources & coverage, while the
+sender retains its own private key and uses the existing signed durable evidence path. Its profile,
+upstream-version and unmapped-field provenance, privacy boundary, operating sequence, acceptance,
+and rollback gates are documented in the
 [Agent Beacon sender runbook](docs/development/agent-beacon-hosted-sender.md).
 
 ## Provider onboarding
@@ -273,12 +273,11 @@ Pending acceptance is not the same as planned implementation:
 
 - Azure needs the remaining human browser, unselected-scope, partial-state, disable, and
   delete acceptance checks.
+- Agent Beacon Release B activates administrator enrollment and hosted ingestion, but the isolated
+  Eiger positive/negative matrix in ADR 0048 remains required before the source is accepted.
 
 Documented planned or deferred capabilities are not shipped:
 
-- Agent Beacon enrollment and hosted ingestion activation. MESH-003 Release A includes only the
-  metadata profile, package-local sender, reader/worker/health compatibility, and migration needed
-  for a later rollout; it creates no enrollment and carries no deployment or acceptance claim.
 - Complete hosted create, setup/callback, validate, collect, disable, and delete acceptance for
   every enabled provider; the individual production records remain authoritative.
 - Complete the shared P0 operating gate in the

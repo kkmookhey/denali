@@ -343,7 +343,7 @@ test("OTLP metadata health remains explicit without embedding enrollment control
   } finally { rendered.close(); }
 });
 
-test("Agent Beacon health remains readable as compatibility-only metadata", () => {
+test("Agent Beacon health remains explicit about its active metadata boundary", () => {
   const beacon = sensor({
     id: "66666666-6666-4666-8666-666666666666",
     source_contract: "agent_beacon",
@@ -375,8 +375,8 @@ test("Agent Beacon health remains readable as compatibility-only metadata", () =
     assert.equal(card.getAttribute("aria-labelledby"), heading?.id);
     assert.equal(heading?.textContent, "Eiger Agent Beacon adapter");
     assert.match(card.textContent ?? "", /Agent Beacon harness metadata/);
-    assert.match(card.textContent ?? "", /Existing sources only/);
-    assert.match(card.textContent ?? "", /New enrollment and installation are not available/);
+    assert.match(card.textContent ?? "", /Customer-managed collector/);
+    assert.match(card.textContent ?? "", /does not install, fork, or replace Beacon harness collectors/);
     assert.match(card.textContent ?? "", /Denali may retain harness, action, model, tool, decision, timing, status and destination metadata/);
     assert.match(card.textContent ?? "", /Prompts, responses, command lines, tool arguments\/results, file paths, local identities and arbitrary fields are excluded before transport/);
     assert.match(rendered.document.querySelector(".runtime-pending-enrollment")?.textContent ?? "", /Existing Agent Beacon expectationAgent Beacon/);

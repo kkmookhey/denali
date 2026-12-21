@@ -1073,8 +1073,8 @@ def test_human_routes_preserve_clerk_role_and_server_resolved_tenant() -> None:
             "/v1/runtime-evidence/enrollments",
             headers={"Authorization": "Bearer member"},
             json={
-                "display_name": "Eiger",
-                "source_contract": "runtime_sensor",
+                "display_name": "Eiger Agent Beacon",
+                "source_contract": "agent_beacon",
                 "expected_cadence_seconds": 60,
             },
         )
@@ -1091,7 +1091,7 @@ def test_human_routes_preserve_clerk_role_and_server_resolved_tenant() -> None:
         )
         assert invalid.status_code == 422
         assert "bbbbbbbb" not in invalid.text
-        beacon_not_activated = client.post(
+        beacon_created = client.post(
             "/v1/runtime-evidence/enrollments",
             headers={"Authorization": "Bearer admin"},
             json={
@@ -1100,8 +1100,15 @@ def test_human_routes_preserve_clerk_role_and_server_resolved_tenant() -> None:
                 "expected_cadence_seconds": 60,
             },
         )
-        assert beacon_not_activated.status_code == 422
-        assert repository.enrollments == {}
+        assert beacon_created.status_code == 201
+        assert beacon_created.json()["source_contract"] == "agent_beacon"
+        beacon_rows = [
+            row
+            for row in repository.enrollments.values()
+            if row["source_contract"] == "agent_beacon"
+        ]
+        assert len(beacon_rows) == 1
+        assert beacon_rows[0]["environment"] == "denali-prod"
         otlp_created = client.post(
             "/v1/runtime-evidence/enrollments",
             headers={"Authorization": "Bearer admin"},

@@ -253,7 +253,7 @@ Current delivery ledger:
 | --- | --- | --- |
 | MESH-001 | `deployed` | PR 181; production SHA `91d5e142876dc00252de4d1f7fc4f3bb7cbe3f37`; profile only, not a hosted source |
 | MESH-002 | `deployed` | PR 183; protected production deployment of merge SHA `b957d9685ed00a597033a88fd969dcba50b03c9f`. The receiver and package-local sender are deployed, but a real isolated Eiger instrumentation bridge and hosted positive/negative acceptance through a separate signed harness remain required. OTLP is not an accepted production source. |
-| MESH-003 | `in_progress` | ADR 0048 Release A metadata profile, package-local sender, worker/read-model compatibility, and migration 040 are implemented in this focused revision. Human API and browser enrollment remain closed, so this is compatibility only: review, merge, protected migration/deployment, a separate activation release, and hosted positive/negative acceptance remain required. Agent Beacon is not a reachable or accepted production source. |
+| MESH-003 | `in_progress` | Release A and migration 040 are protected-deployed at `b7643ca3a4095823c9a1d9714a71dcf5657e3e1d`. ADR 0048 Release B adds the admin-only enrollment writer, browser option, source-specific setup, and privacy guidance in this revision. Review, protected deployment, and hosted positive/negative Eiger acceptance remain required; activation is not acceptance. |
 
 Tetragon is the first reference sensor. Falco follows only when a customer profile or coverage gap
 justifies a second adapter. Denali does not build a kernel driver.
