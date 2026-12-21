@@ -4,7 +4,7 @@
 
 Accepted and deployed for the invitation-only pilot on 2026-09-01. The last dated production
 migration record is through migration 020 on 2026-09-14; the repository's append-only schema now
-continues through migration 033. Capabilities backed by later migrations require the protected
+continues through migration 041. Capabilities backed by later migrations require the protected
 migration workflow and their own deployment and acceptance evidence before they are described as
 live. The web application, same-origin API proxy, Clerk Organization authorization, Modal API,
 durable connection-validation worker, durable provider-collection workers, and Neon system of
@@ -157,6 +157,12 @@ authenticated, tenant-scoped API. Azure's metadata-only contract and production 
 - A schema change always adds a new numbered SQL migration. Applied migrations are immutable.
 - Tenant-owned tables, jobs, connections, inventory, findings, and governance records must retain
   database-enforced tenant relationships where practical and tenant predicates in every query.
+- Migration 041 replaces the remaining reviewed legacy ID-only evidence relationships with
+  validated `(tenant_id, id)` foreign keys while preserving their original delete behavior. It
+  aborts atomically when historical rows disagree about tenant ownership; it does not move,
+  repair, delete, or reassign evidence. Defensive repository joins also qualify both tenant and
+  identifier so a malformed pre-migration row cannot disclose or influence another tenant's
+  inventory, runtime correlation, or issue graph while an operator investigates it.
 
 ## Configuration and secret ownership
 

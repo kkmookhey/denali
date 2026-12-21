@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "product": "denali",
+  "change": "no_external_change",
+  "reason": "Harden existing tenant-owned evidence relationships and defensive repository joins. The migration preserves data and delete semantics, fails atomically on historical tenant mismatches, and does not alter HTTP routes, response schemas, named capabilities, provider execution, CLI behavior, gateway receivers, retention, or evidence policy.",
+  "capabilities": [],
+  "contract_files": [],
+  "documentation_files": [],
+  "test_files": [],
+  "cli": {
+    "impact": "none",
+    "reason": "No command, option, output schema, or local workflow changes."
+  },
+  "gateway": {
+    "impact": "none",
+    "reason": "No Platform adapter, MCP schema, receiver, sender, or public API change."
+  }
+}
