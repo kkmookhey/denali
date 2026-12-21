@@ -1,8 +1,9 @@
 # Hosted Agent Beacon metadata sender
 
-Status: MESH-003 Release B activation. An Organization administrator can create the source-bound
-one-time enrollment after this revision is protected-deployed. Operate it only on an isolated,
-customer-controlled adapter host. Automated verification and activation are not hosted acceptance.
+Status: MESH-003 Release B is protected-deployed in production revision
+`bfa70721d8f521b114c94e8d5a9c148d7de5d902`. An Organization administrator can create the
+source-bound one-time enrollment. Operate it only on an isolated, customer-controlled adapter
+host. Automated verification and activation are not hosted acceptance.
 
 The `denali-agent-beacon-sender` command projects customer-managed Agent Beacon JSONL into
 Denali's closed metadata-only profile. Beacon remains the collector. Denali does not install,

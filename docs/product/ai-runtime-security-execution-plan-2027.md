@@ -9,6 +9,11 @@ Parent strategy:
 
 Status: execution baseline; dates are sequencing targets, not release claims
 
+Current claim boundary:
+[`runtime-security-capability-ledger.md`](runtime-security-capability-ledger.md). The ledger records
+the exact deployed state and remaining hosted gates; this execution plan retains sequencing and
+acceptance criteria.
+
 ## Outcome
 
 At the end of this plan, Denali should prove one production-shaped, metadata-only path from a
@@ -120,14 +125,14 @@ depend on an unmerged sibling branch.
 
 | ID | Work package | Initial state | Depends on | Acceptance evidence |
 | --- | --- | --- | --- | --- |
-| P0-001 | Restore deterministic dependency and CI compatibility | `in_progress` | none | Clerk SDK major bounded; real session category fixture; invalid category rejected; full Python, Ruff, npm install/test/build checks green in PR |
-| P0-002 | Publish one capability and PR ledger | `planned` | P0-001 | Each capability and overlapping PR has one state; stale work is closed or names its replacement; no deployed/accepted overclaim |
-| P0-003 | Review behavioral reasoner PR #162 | `implemented` | P0-001 | Privacy allowlist, prompt-content exclusion, tenant isolation, durable worker failure/retry/timeout/stale-lease tests, abstention/coverage behavior, model revision and circuit breaker reviewed |
-| P0-004 | Reconcile Eiger replay PR #153 | `implemented` | P0-001, P0-003 | Branch current with `main`; no Anna/customer route; immutable scenario ID; deterministic positive and negative replay; cleanup and isolation evidence |
-| P0-005 | Execute the Eiger detect-to-investigate acceptance | `planned` | P0-003, P0-004 | Dated record contains exact build SHA, environment, evidence IDs, rule/reasoner versions, coverage, detection/candidate, investigation, latency, abstention and cleanup |
-| P0-006 | Correct architecture and acceptance documentation drift | `planned` | none | Migrations 021-032, deferred-link migration 030, Neon role split, provider acceptance, and hosted topology agree across system map, ADRs, README, and release docs |
-| P0-007 | Close external operations gates | `blocked` until operator evidence | SRE access | Neon backup/alert/restore, Vercel monitoring, Clerk admin/member/org-switch matrix, and incomplete provider lifecycle/retirement records have dated evidence or an explicit blocker |
-| P0-008 | Product-level runtime coverage view | `planned` | P0-002 | Provider runtime, OpenShell, process/network sensor, inventory/IAM/source, and reasoner show expected/reporting/fresh/stale/loss/contradiction/unsupported without conflating rule applicability |
+| P0-001 | Restore deterministic dependency and CI compatibility | `deployed` | none | PR 164 is merged and included in protected production revision `bfa7072`; preserve the full auth and release matrix |
+| P0-002 | Publish one capability and PR ledger | `in_progress` | P0-001 | The current branch publishes the evidence ledger and names a disposition for every open PR; merge/deploy remain separate states |
+| P0-003 | Review behavioral reasoner PR #162 | `deployed` | P0-001 | PR 162 is merged and deployed; isolated Eiger shadow calibration and hosted acceptance remain |
+| P0-004 | Reconcile Eiger replay PR #153 | `deployed` | P0-001, P0-003 | PR 153 is merged and deployed as an explicitly synthetic local workflow; it is not hosted evidence |
+| P0-005 | Execute the Eiger detect-to-investigate acceptance | `blocked` | P0-003, P0-004 | Requires an authenticated isolated Eiger environment and validation owner; dated evidence must include exact build, evidence IDs, rule/reasoner versions, coverage, detection/candidate, investigation, latency, abstention and cleanup |
+| P0-006 | Correct architecture and acceptance documentation drift | `deployed` | none | PR 165 is merged and deployed; continue append-only corrections as later capabilities move state |
+| P0-007 | Close external operations gates | `blocked` | SRE access | Neon backup/alert/restore, Vercel monitoring, Clerk admin/member/org-switch matrix, and incomplete provider lifecycle/retirement records have dated evidence or an explicit blocker |
+| P0-008 | Product-level runtime coverage view | `deployed` | P0-002 | PRs 176-177 are merged and deployed; hosted source acceptance remains and rule applicability stays separate from source health |
 
 ### P0-001 pull-request acceptance
 
@@ -253,7 +258,7 @@ Current delivery ledger:
 | --- | --- | --- |
 | MESH-001 | `deployed` | PR 181; production SHA `91d5e142876dc00252de4d1f7fc4f3bb7cbe3f37`; profile only, not a hosted source |
 | MESH-002 | `deployed` | PR 183; protected production deployment of merge SHA `b957d9685ed00a597033a88fd969dcba50b03c9f`. The receiver and package-local sender are deployed, but a real isolated Eiger instrumentation bridge and hosted positive/negative acceptance through a separate signed harness remain required. OTLP is not an accepted production source. |
-| MESH-003 | `in_progress` | Release A and migration 040 are protected-deployed at `b7643ca3a4095823c9a1d9714a71dcf5657e3e1d`. ADR 0048 Release B adds the admin-only enrollment writer, browser option, source-specific setup, and privacy guidance in this revision. Review, protected deployment, and hosted positive/negative Eiger acceptance remain required; activation is not acceptance. |
+| MESH-003 | `deployed` | Release A and migration 040 were deployed at `b7643ca3a4095823c9a1d9714a71dcf5657e3e1d`; Release B from PR 185 is protected-deployed in production revision `bfa70721d8f521b114c94e8d5a9c148d7de5d902`. The [activation record](agent-beacon-activation-deployment-2026-12-21.md) does not claim acceptance; the hosted positive/negative Eiger matrix remains required. |
 
 Tetragon is the first reference sensor. Falco follows only when a customer profile or coverage gap
 justifies a second adapter. Denali does not build a kernel driver.
@@ -396,17 +401,20 @@ Stop the train and repair the boundary when any of these occur:
 Proceed to the next increment only when the prior exit evidence is attached and limitations are
 explicit. Calendar pressure does not convert `implemented` into `accepted`.
 
-## Immediate execution order
+## Current execution order
 
-Work starts in this order:
+The original immediate sequence through Agent Beacon activation is merged and protected-deployed.
+The next evidence-gated order is:
 
-1. Finish P0-001 and open its focused PR.
-2. Add this plan to the existing roadmap PR without mixing the CI fix into it.
-3. Publish the current capability/PR ledger and correct architecture drift.
-4. Complete the P0-003 review of PR #162.
-5. After the CI baseline reaches `main`, reconcile PR #153 and run the isolated Eiger acceptance.
-6. Design REG-001 from the accepted evidence and failure cases, then implement the durable receipt
-   slice before any new transport adapter.
+1. Merge and deploy the current capability/PR ledger without upgrading any hosted claim.
+2. Run P0-005 in an authenticated isolated Eiger environment and retain a dated success or exact
+   failed gate; never route the replay to Anna, a customer system, or production provider access.
+3. Complete the operator-owned P0-007 operations evidence instead of simulating it in code.
+4. Complete I1 continuity, replacement, exactly-once, coverage, and exact-or-unresolved
+   correlation acceptance for the hosted OpenShell and process/network senders.
+5. Complete the MESH-002 and MESH-003 hosted positive/negative source matrices.
+6. Implement the Tetragon MESH-004 reference adapter, then exact workload binding and the first
+   independent-evidence detections.
 
 The first engineering milestone is not a larger feature count. It is a truthful, repeatable Eiger
 proof followed by a durable hosted path that makes Denali's already-implemented evidence and

@@ -3,9 +3,10 @@
 ## Status
 
 Accepted design boundary for MESH-003. Release A compatibility and migration 040 were deployed to
-production at `b7643ca3a4095823c9a1d9714a71dcf5657e3e1d`. Release B adds the separately reviewed
-administrator enrollment writer and browser operating guidance. Activation, even after protected
-deployment, is not hosted acceptance; the isolated Eiger positive/negative matrix remains required.
+production at `b7643ca3a4095823c9a1d9714a71dcf5657e3e1d`. Release B from PR 185 is included in the
+protected production deployment of `bfa70721d8f521b114c94e8d5a9c148d7de5d902`; see the
+[activation deployment record](../product/agent-beacon-activation-deployment-2026-12-21.md).
+Activation is not hosted acceptance; the isolated Eiger positive/negative matrix remains required.
 
 ## Context
 
