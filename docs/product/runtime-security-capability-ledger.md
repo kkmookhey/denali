@@ -65,6 +65,7 @@ Open work is not silently treated as shipped:
 
 | PR | Disposition |
 | --- | --- |
+| [193](https://github.com/transilienceai/denali/pull/193) production-truth reconciliation | Documentation-only reconciliation under review; not merged or deployed and makes no capability or hosted-acceptance claim |
 | [145](https://github.com/transilienceai/denali/pull/145) local sales demo ignore | Non-product local-artifact hygiene; no runtime capability claim |
 | [89](https://github.com/transilienceai/denali/pull/89) GitHub remediation contract | Design proposal only; ordered behind the converged response-control phase |
 | [66](https://github.com/transilienceai/denali/pull/66) final P0 external gates | Operator evidence remains relevant; the stale branch is not proof that those gates passed |
