@@ -126,7 +126,7 @@ depend on an unmerged sibling branch.
 | ID | Work package | Initial state | Depends on | Acceptance evidence |
 | --- | --- | --- | --- | --- |
 | P0-001 | Restore deterministic dependency and CI compatibility | `deployed` | none | PR 164 is merged and included in protected production revision `bfa7072`; preserve the full auth and release matrix |
-| P0-002 | Publish one capability and PR ledger | `in_progress` | P0-001 | The current branch publishes the evidence ledger and names a disposition for every open PR; merge/deploy remain separate states |
+| P0-002 | Publish one capability and PR ledger | `deployed` | P0-001 | PR 187 established the ledger; the current snapshot names every open PR and protected production revision `0530b13` without upgrading deployment to acceptance |
 | P0-003 | Review behavioral reasoner PR #162 | `deployed` | P0-001 | PR 162 is merged and deployed; isolated Eiger shadow calibration and hosted acceptance remain |
 | P0-004 | Reconcile Eiger replay PR #153 | `deployed` | P0-001, P0-003 | PR 153 is merged and deployed as an explicitly synthetic local workflow; it is not hosted evidence |
 | P0-005 | Execute the Eiger detect-to-investigate acceptance | `blocked` | P0-003, P0-004 | The [2026-12-21 blocker](eiger-hosted-acceptance-blocker-2026-12-21.md) records the security-validation owner, missing authenticated isolated Eiger enrollment, and 2026-12-22 UTC review; acceptance evidence must include exact build, evidence IDs, rule/reasoner versions, coverage, detection/candidate, investigation, latency, abstention and cleanup |
@@ -406,14 +406,13 @@ explicit. Calendar pressure does not convert `implemented` into `accepted`.
 The original immediate sequence through Agent Beacon activation is merged and protected-deployed.
 The next evidence-gated order is:
 
-1. Merge and deploy the current capability/PR ledger without upgrading any hosted claim.
-2. Run P0-005 in an authenticated isolated Eiger environment and retain a dated success or exact
+1. Run P0-005 in an authenticated isolated Eiger environment and retain a dated success or exact
    failed gate; never route the replay to Anna, a customer system, or production provider access.
-3. Complete the operator-owned P0-007 operations evidence instead of simulating it in code.
-4. Complete I1 continuity, replacement, exactly-once, coverage, and exact-or-unresolved
+2. Complete the operator-owned P0-007 operations evidence instead of simulating it in code.
+3. Complete I1 continuity, replacement, exactly-once, coverage, and exact-or-unresolved
    correlation acceptance for the hosted OpenShell and process/network senders.
-5. Complete the MESH-002 and MESH-003 hosted positive/negative source matrices.
-6. Implement the Tetragon MESH-004 reference adapter, then exact workload binding and the first
+4. Complete the MESH-002 and MESH-003 hosted positive/negative source matrices.
+5. Implement the Tetragon MESH-004 reference adapter, then exact workload binding and the first
    independent-evidence detections.
 
 The first engineering milestone is not a larger feature count. It is a truthful, repeatable Eiger
