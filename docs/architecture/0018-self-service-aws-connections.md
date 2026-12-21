@@ -26,8 +26,8 @@ customer to delete or replace an existing stack merely to add another connection
 connection uses its own connection-derived stack name and a customer-selected unique reader-role
 name. Before launch, the operator must extend the Denali principal policy with only that exact new
 role ARN as an `sts:AssumeRole` resource; a wildcard role resource is not an acceptable shortcut.
-If that explicit trust update is not available, the customer must retain or reuse the original
-connection instead of disrupting it. Denali surfaces an `AlreadyExists` stack or role failure
+If that explicit principal-policy update is not available, the customer must retain or reuse the
+original connection instead of disrupting it. Denali surfaces an `AlreadyExists` stack or role failure
 rather than implying that validation can repair a collision.
 
 The primary hosted onboarding path is CloudFormation Quick Create, not a shell installer.
